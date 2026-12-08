@@ -49,12 +49,17 @@ import {
 import { isEditableContextMenuTarget } from "../utils/editableTarget";
 import {
   analyzeRectangularSelection,
+  applyCtrlClickSelection,
+  applyDragRectSelection,
+  applyShiftClickSelection,
   CellCoord,
   cellKeyOf,
   computeRectSelectionKeys,
+  createGridClickSuppressionController,
   fromVisualPos,
   getRegionEdgeFlags,
   getVisualGridDimensions,
+  GridSelectionState,
   parseCellKey,
   toVisualPos,
 } from "../utils/gridSelection";
@@ -321,8 +326,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const activeClipboardRef = cellClipboardRef ?? localClipboardRef;
   const editTokenRef = useRef(1);
   const dragSelectCleanupRef = useRef<(() => void) | null>(null);
-  const suppressNextClickRef = useRef(false);
-  const suppressClickTimerRef = useRef<number | null>(null);
+  const modifierReleaseCleanupRef = useRef<(() => void) | null>(null);
+  const clickSuppressionRef = useRef(createGridClickSuppressionController());
   const cellRefs = useRef<Map<string, HTMLTableCellElement>>(new Map());
   const theadRef = useRef<HTMLTableSectionElement>(null);
 
@@ -1013,26 +1018,48 @@ export const DataGrid: React.FC<DataGridProps> = ({
     visibleFieldIndexMap,
   ]);
 
-  // Cleanup drag-select & click suppression timers on unmount
+  // Cleanup drag-select, modifier release listeners & click suppression timers on unmount
   useEffect(() => {
+    const controller = clickSuppressionRef.current;
     return () => {
       dragSelectCleanupRef.current?.();
       dragSelectCleanupRef.current = null;
-      if (suppressClickTimerRef.current) {
-        window.clearTimeout(suppressClickTimerRef.current);
-      }
+      modifierReleaseCleanupRef.current?.();
+      modifierReleaseCleanupRef.current = null;
+      controller.dispose();
     };
   }, []);
 
-  const scheduleClearSuppressClick = useCallback(() => {
-    suppressNextClickRef.current = true;
-    if (suppressClickTimerRef.current) {
-      window.clearTimeout(suppressClickTimerRef.current);
-    }
-    suppressClickTimerRef.current = window.setTimeout(() => {
-      suppressNextClickRef.current = false;
-      suppressClickTimerRef.current = null;
-    }, 60);
+  const armModifierClickSuppression = useCallback(() => {
+    dragSelectCleanupRef.current?.();
+    dragSelectCleanupRef.current = null;
+    modifierReleaseCleanupRef.current?.();
+    modifierReleaseCleanupRef.current = null;
+
+    const controller = clickSuppressionRef.current;
+    controller.beginModifierMouseDown();
+
+    const onRelease = () => {
+      window.removeEventListener("mouseup", onRelease, true);
+      window.removeEventListener("blur", onRelease);
+      modifierReleaseCleanupRef.current = null;
+      controller.endModifierRelease();
+    };
+
+    modifierReleaseCleanupRef.current = () => {
+      window.removeEventListener("mouseup", onRelease, true);
+      window.removeEventListener("blur", onRelease);
+    };
+
+    window.addEventListener("mouseup", onRelease, true);
+    window.addEventListener("blur", onRelease);
+  }, []);
+
+  const applySelectionState = useCallback((next: GridSelectionState) => {
+    setSelectedCell(next.selectedCell);
+    setSelectionAnchor(next.anchor);
+    setSelectionCursor(next.cursor);
+    setSelectedCellKeys(next.selectedKeys);
   }, []);
 
   // Register synchronous active-cell commit handler for global Ctrl+S
@@ -2050,15 +2077,28 @@ export const DataGrid: React.FC<DataGridProps> = ({
     performPasteSelection,
   ]);
 
+  const handleGridMouseDownCapture = useCallback((e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if (!modifierReleaseCleanupRef.current && !dragSelectCleanupRef.current) {
+      clickSuppressionRef.current.onPlainMouseDown(e.detail);
+    }
+  }, []);
+
   const handleGridClickCapture = useCallback((e: React.MouseEvent) => {
-    if (suppressNextClickRef.current) {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('[role="menu"]')) return;
+    if (clickSuppressionRef.current.consumeClickCapture()) {
       e.preventDefault();
       e.stopPropagation();
-      suppressNextClickRef.current = false;
-      if (suppressClickTimerRef.current) {
-        window.clearTimeout(suppressClickTimerRef.current);
-        suppressClickTimerRef.current = null;
-      }
+    }
+  }, []);
+
+  const handleGridDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+    const hasModifier = e.shiftKey || e.ctrlKey || e.metaKey;
+    if (clickSuppressionRef.current.consumeDoubleClickCapture(hasModifier)) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   }, []);
 
@@ -2066,9 +2106,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     (
       e: React.MouseEvent<HTMLTableCellElement>,
       row: LoadedTresRow,
-      item: FieldItem,
-      rowIdx: number,
-      fieldIdx: number
+      item: FieldItem
     ) => {
       if (e.button !== 0) return;
       if (
@@ -2097,32 +2135,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
       const key = cellKeyOf(row.resPath, item.key);
+      const currentSelectionState: GridSelectionState = {
+        selectedCell,
+        anchor: selectionAnchor,
+        cursor: selectionCursor,
+        selectedKeys: selectedCellKeys,
+      };
 
       // 1. Shift + Click: rectangular range from anchor to clicked cell
       if (e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
-        scheduleClearSuppressClick();
+        armModifierClickSuppression();
         blurGridControlFocus();
         setEditingCell(null);
 
-        const anchor = selectionAnchor ?? selectedCell ?? coord;
-        const anchorRowIdx = rowIndexMap.get(anchor.rowResPath) ?? rowIdx;
-        const anchorFieldIdx = visibleFieldIndexMap.get(anchor.fieldKey) ?? fieldIdx;
-        const anchorPos = toVisualPos(anchorRowIdx, anchorFieldIdx, viewMode);
-        const endPos = toVisualPos(rowIdx, fieldIdx, viewMode);
-        const rectKeys = computeRectSelectionKeys(
-          anchorPos,
-          endPos,
+        const next = applyShiftClickSelection(
+          currentSelectionState,
+          coord,
           rowResPaths,
           visibleFieldKeys,
           viewMode
         );
-        setSelectionAnchor(anchor);
-        setSelectionCursor(coord);
-        setSelectedCell(anchor);
-        setSelectedCellKeys(rectKeys);
-        if (rectKeys.size > 1 || !isDrawerSubResourceField(item)) {
+        applySelectionState(next);
+        if (next.selectedKeys.size > 1 || !isDrawerSubResourceField(item)) {
           onSelectNonSubResource();
         }
         return;
@@ -2132,35 +2168,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         e.stopPropagation();
-        scheduleClearSuppressClick();
+        armModifierClickSuppression();
         blurGridControlFocus();
         setEditingCell(null);
 
-        const nextKeys = new Set(selectedCellKeys);
-        if (nextKeys.has(key)) {
-          nextKeys.delete(key);
-          if (nextKeys.size === 0) {
-            setSelectedCell(null);
-            setSelectionAnchor(null);
-            setSelectionCursor(null);
-          } else if (
-            selectedCell?.rowResPath === coord.rowResPath &&
-            selectedCell?.fieldKey === coord.fieldKey
-          ) {
-            const arr = Array.from(nextKeys);
-            const fallback = parseCellKey(arr[arr.length - 1]);
-            setSelectedCell(fallback);
-            setSelectionAnchor(fallback);
-            setSelectionCursor(fallback);
-          }
-        } else {
-          nextKeys.add(key);
-          setSelectedCell(coord);
-          setSelectionAnchor(coord);
-          setSelectionCursor(coord);
-        }
-        setSelectedCellKeys(nextKeys);
-        if (nextKeys.size > 1 || !isDrawerSubResourceField(item)) {
+        const next = applyCtrlClickSelection(
+          currentSelectionState,
+          coord,
+          rowResPaths,
+          visibleFieldKeys
+        );
+        applySelectionState(next);
+        if (next.selectedKeys.size > 1 || !isDrawerSubResourceField(item)) {
           onSelectNonSubResource();
         }
         return;
@@ -2173,7 +2192,6 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       // 4. Plain left mousedown: track mouse drag across cells for Excel-style box selection
       dragSelectCleanupRef.current?.();
-      const startPos = toVisualPos(rowIdx, fieldIdx, viewMode);
       let isDragging = false;
       let lastHoverKey = key;
       const prevUserSelect = document.body.style.userSelect;
@@ -2223,49 +2241,50 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (hoverKey && hoverKey !== lastHoverKey) {
           const parsed = parseCellKey(hoverKey);
           if (!parsed) return;
-          const hRowIdx = rowIndexMap.get(parsed.rowResPath);
-          const hFieldIdx = visibleFieldIndexMap.get(parsed.fieldKey);
-          if (hRowIdx === undefined || hFieldIdx === undefined) return;
-          const endPos = toVisualPos(hRowIdx, hFieldIdx, viewMode);
-          const rectKeys = computeRectSelectionKeys(
-            startPos,
-            endPos,
+          if (
+            !rowIndexMap.has(parsed.rowResPath) ||
+            !visibleFieldIndexMap.has(parsed.fieldKey)
+          ) {
+            return;
+          }
+          const next = applyDragRectSelection(
+            coord,
+            parsed,
             rowResPaths,
             visibleFieldKeys,
             viewMode
           );
-          setSelectedCell(coord);
-          setSelectionAnchor(coord);
-          setSelectionCursor(parsed);
-          setSelectedCellKeys(rectKeys);
+          applySelectionState(next);
           lastHoverKey = hoverKey;
         }
       };
 
       const cleanup = () => {
         window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("mouseup", cleanup, true);
         window.removeEventListener("blur", cleanup);
         document.body.style.userSelect = prevUserSelect;
         dragSelectCleanupRef.current = null;
         if (isDragging) {
-          scheduleClearSuppressClick();
+          clickSuppressionRef.current.armAfterDragMouseUp();
         }
       };
 
       dragSelectCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("mouseup", cleanup, true);
       window.addEventListener("blur", cleanup);
     },
     [
       contextMenu,
       fieldContextMenu,
       groupContextMenu,
+      cellContextMenu,
       editingAlias,
       editingGroupName,
       editingCell,
       selectionAnchor,
+      selectionCursor,
       selectedCell,
       selectedCellKeys,
       rowIndexMap,
@@ -2275,10 +2294,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
       viewMode,
       propColWidth,
       columnWidths,
+      applySelectionState,
+      armModifierClickSuppression,
       blurGridControlFocus,
       isDrawerSubResourceField,
       onSelectNonSubResource,
-      scheduleClearSuppressClick,
     ]
   );
 
@@ -2288,6 +2308,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     item: FieldItem
   ) => {
     e.stopPropagation();
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
     selectCell(row, item);
   };
 
@@ -2297,6 +2318,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     item: FieldItem
   ) => {
     e.stopPropagation();
+    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
     if (
       isDirectTypeEditableField(item.field) ||
       isCompositeFocusableField(item.field)
@@ -2814,8 +2836,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
         ref={scrollContainerRef}
         data-grid-scroll
         onScroll={handleGridScroll}
+        onMouseDownCapture={handleGridMouseDownCapture}
         onMouseDown={handleMiddleDragStart}
         onClickCapture={handleGridClickCapture}
+        onDoubleClickCapture={handleGridDoubleClickCapture}
         onClick={handleBlankAreaClick}
         className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
       >
@@ -3254,13 +3278,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                   maxWidth: colW,
                                 }}
                                 onMouseDownCapture={(e) =>
-                                  handleCellMouseDownCapture(
-                                    e,
-                                    row,
-                                    item,
-                                    rowIdx,
-                                    fieldIdx
-                                  )
+                                  handleCellMouseDownCapture(e, row, item)
                                 }
                                 onClick={(e) => handleCellClick(e, row, item)}
                                 onDoubleClick={(e) =>
@@ -3400,8 +3418,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
       ref={scrollContainerRef}
       data-grid-scroll
       onScroll={handleGridScroll}
+      onMouseDownCapture={handleGridMouseDownCapture}
       onMouseDown={handleMiddleDragStart}
       onClickCapture={handleGridClickCapture}
+      onDoubleClickCapture={handleGridDoubleClickCapture}
       onClick={handleBlankAreaClick}
       className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
     >
@@ -3792,13 +3812,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         }
                         style={{ width, minWidth: width, maxWidth: width }}
                         onMouseDownCapture={(e) =>
-                          handleCellMouseDownCapture(
-                            e,
-                            row,
-                            item,
-                            rowIdx,
-                            fieldIdx
-                          )
+                          handleCellMouseDownCapture(e, row, item)
                         }
                         onClick={(e) => handleCellClick(e, row, item)}
                         onDoubleClick={(e) =>

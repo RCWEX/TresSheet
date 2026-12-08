@@ -46,6 +46,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         opacity: pos ? 1 : 0,
       }}
       onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
