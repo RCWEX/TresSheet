@@ -35,7 +35,7 @@
 - **灵活的 SubResource 编辑**：内联子资源既支持**直接平铺展开到主表格**，像普通字段一样跨文件横向对比与批量复制粘贴；也支持点击打开**右侧抽屉面板**专注编辑单项，按需切换。
 - **高效的配表排版**：支持「属性竖排 / 文件横排」与行列转置切换、自定义属性别名、自定义文件排序，并将脚本默认值（暗灰）与已覆盖值（高亮）做视觉层级区分，一眼看清核心配置。
 - **类 Excel 表格交互**：
-  - **键盘导航**：单击选中焦点格，双击 / `F2` / `Enter` 进入编辑，方向键与 `Tab` 丝滑移动焦点；布尔值支持“点击复选框直接切换、点击空白处仅选中”。
+  - **键盘导航**：单击选中焦点格，双击或按 `F2` 进入编辑，`Enter` 确认改动并下移焦点，方向键与 `Tab` 丝滑移动焦点；布尔值支持“点击复选框直接切换、点击空白处仅选中”。
   - **丝滑视图滚动**：支持滚轮纵向滚动、`Shift + 滚轮` 横向滚动，以及取消焦点格（按 `Esc`）后通过方向键平滑浏览表格。
   - **自由多选与批量粘贴**：支持鼠标框选、`Shift` 连选、`Ctrl` 离散多选；支持 **1 对多广播粘贴** 与 **块对块粘贴**，粘贴时自动执行严格的类型校验（不兼容字段安全跳过）与引用类型深拷贝。
   - **清晰的状态反馈**：复制源区域以翡翠绿细框高亮，`Esc` 分层退出，整次批量粘贴或重置均支持单步 `Ctrl+Z` / `Ctrl+Y` 撤销与重做。
@@ -88,7 +88,7 @@ Editing dozens of `.tres` resource files one by one inside the Godot Inspector i
 - **Flexible SubResource Editing**: Edit inline `SubResource` properties either **flattened directly into the main grid** (for side-by-side comparison and batch copy/paste) or via the **side drawer panel** for focused editing.
 - **Clean Data-First Layout**: Toggle between property-row and file-row orientations, set custom property display aliases, sort files freely, and spot overrides at a glance with dimmed default-value styling.
 - **Excel-Like Workflow**:
-  - **Keyboard & Click Ergonomics**: Click to focus, double-click / `F2` / `Enter` to edit, arrow keys & `Tab` to navigate. Boolean cells feature split hit-zones (click the checkbox to toggle immediately; click blank space/text to focus).
+  - **Keyboard Navigation**: Click to focus, double-click or press `F2` to edit, press `Enter` to confirm and move down, and navigate smoothly with Arrow keys and `Tab`; Boolean cells feature split hit-zones (click the checkbox to toggle immediately; click blank space/text to focus).
   - **Smooth Viewport Scrolling**: Supports vertical wheel scrolling, `Shift + Wheel` horizontal scrolling, and smooth arrow-key panning when no cell is focused.
   - **Multi-Selection & Batch Paste**: Supports drag-select, `Shift+Click` range select, and `Ctrl+Click` discrete selection. Supports **1-to-N broadcast paste** and **block-to-block paste** with strict type validation (incompatible cells are safely skipped) and deep cloning for reference types.
   - **Safe & Clear Feedback**: Emerald highlight for copy source regions, layered `Esc` dismissal, and single-step `Ctrl+Z` / `Ctrl+Y` undo/redo for batch edits and resets.
