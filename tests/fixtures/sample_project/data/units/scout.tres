@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="UnitData" load_steps=7 format=3 uid="uid://smpldataunit1"]
+
+[ext_resource type="Script" uid="uid://smplunit00001" path="res://scripts/resources/unit_data.gd" id="1_unit"]
+[ext_resource type="Script" uid="uid://smplcost00001" path="res://scripts/resources/currency_cost.gd" id="2_cost"]
+[ext_resource type="Script" uid="uid://smpltrait0001" path="res://scripts/traits/unit_trait.gd" id="3_trait"]
+[ext_resource type="Script" uid="uid://smpltrait0002" path="res://scripts/traits/bonus_damage_trait.gd" id="4_bonus"]
+
+[sub_resource type="Resource" id="Resource_cost1"]
+script = ExtResource("2_cost")
+currency = 0
+amount = 25
+
+[sub_resource type="Resource" id="Resource_trait1"]
+script = ExtResource("4_bonus")
+bonus_damage = 8.5
+
+[resource]
+script = ExtResource("1_unit")
+unit_name = "Scout"
+max_hp = 80
+element = 2
+recruit_cost = Array[ExtResource("2_cost")]([SubResource("Resource_cost1")])
+traits = Array[ExtResource("3_trait")]([SubResource("Resource_trait1")])

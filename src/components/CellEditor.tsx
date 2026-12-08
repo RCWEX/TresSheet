@@ -1,0 +1,2666 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  FolderOpen,
+  GripVertical,
+  Lock,
+  Maximize2,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  GdEnumOption,
+  GdFieldDef,
+  GdProjectIndex,
+  TresDocument,
+  TresSubResource,
+  TresValue,
+} from "../godot/types";
+import { formatTresValue } from "../godot/tresSerializer";
+import {
+  buildTypedArrayValue,
+  createSubResourceForClass,
+  ensureExtResource,
+  getTwoFieldSubResourceSpec,
+  inferExtResourceType,
+  resolveSubResourceClass,
+  setPropertyInList,
+  TwoFieldSubResourceSpec,
+} from "../godot/subResourceOps";
+import { usePointerListReorder } from "../hooks/usePointerListReorder";
+import { RowDensity } from "../types/workspace";
+import {
+  parseStrictClampedFloat,
+  parseStrictFloat,
+  parseStrictHexColor,
+  parseStrictInt,
+} from "../utils/parsedInput";
+import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
+import { ExtResourcePicker } from "./ExtResourcePicker";
+
+export type { CellEditCompleteAction };
+
+export type CellValueUpdater =
+  | TresValue
+  | ((draftDoc: TresDocument) => TresValue);
+
+export interface CellEditRequest {
+  mode: "edit" | "replace" | "trigger";
+  initialDraft?: string;
+  token: number;
+}
+
+interface CellEditorProps {
+  projectRoot: string | null;
+  field: GdFieldDef;
+  value: TresValue | undefined;
+  doc: TresDocument;
+  index: GdProjectIndex;
+  /** Optional sibling res:// paths observed in the same column across other rows (helps detect path string arrays even when empty) */
+  columnSamplePaths?: string[];
+  onChange: (updater: CellValueUpdater) => void;
+  onMutateDoc?: (mutator: (draft: TresDocument) => void) => void;
+  onOpenSubResourceDrawer?: () => void;
+  compact?: boolean;
+  inlinePair?: boolean;
+  rowDensity?: RowDensity;
+  /** When true, CellEditor participates in DataGrid two-stage Selected/Editing mode */
+  gridManaged?: boolean;
+  /** When true (nested inside an unselected composite cell), first single click selects outer cell without focusing/opening */
+  deferSubEdit?: boolean;
+  isSelected?: boolean;
+  isEditing?: boolean;
+  editRequest?: CellEditRequest | null;
+  onSelectCell?: () => void;
+  onRequestEdit?: (mode?: "edit" | "replace", initialDraft?: string) => void;
+  onEditComplete?: (action: CellEditCompleteAction) => void;
+}
+
+const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
+const CELL_CHIP_FONT_CLS =
+  "text-[length:max(10px,calc(var(--ts-font-size,12px)*0.92))]";
+const CELL_AUX_FONT_CLS =
+  "text-[length:max(10px,calc(var(--ts-font-size,12px)*0.85))]";
+
+const MUTED_DOT_COLORS = [
+  "bg-[#5c85d6]",
+  "bg-[#6ba587]",
+  "bg-[#9a86c8]",
+  "bg-[#c49a5c]",
+  "bg-[#c47a7a]",
+  "bg-[#6c9fb0]",
+];
+
+function mutedDotClass(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) {
+    h = (h * 31 + name.charCodeAt(i)) | 0;
+  }
+  return MUTED_DOT_COLORS[Math.abs(h) % MUTED_DOT_COLORS.length];
+}
+
+function getEnumOptions(
+  field: GdFieldDef,
+  index: GdProjectIndex
+): GdEnumOption[] {
+  if (field.inlineEnumOptions) return field.inlineEnumOptions;
+  if (field.enumRef && index.enums[field.enumRef]) {
+    return index.enums[field.enumRef].values;
+  }
+  return [];
+}
+
+function clamp01(n: number): number {
+  return Math.max(0, Math.min(1, n));
+}
+
+function rgbaToHex(r: number, g: number, b: number): string {
+  const toHex = (v: number) =>
+    Math.round(clamp01(v) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return [
+    Number(r.toFixed(4)),
+    Number(g.toFixed(4)),
+    Number(b.toFixed(4)),
+  ];
+}
+
+function shortenClassNameForChip(className: string): string {
+  const stripped = className.replace(
+    /(SkillAction|Condition|Feature|Modifier)$/,
+    ""
+  );
+  if (stripped.length >= 4 && stripped !== "Resource") {
+    return stripped;
+  }
+  return className;
+}
+
+export function summarizeSubResource(
+  doc: TresDocument,
+  sub: TresSubResource,
+  index: GdProjectIndex
+): { className: string; summary: string } {
+  const cls = resolveSubResourceClass(doc, sub, index);
+  const className = cls?.className ?? sub.type;
+
+  const interesting: string[] = [];
+  const fieldsToInspect = cls?.allFields ?? [];
+
+  if (fieldsToInspect.length > 0 && fieldsToInspect.length <= 2) {
+    for (const fDef of fieldsToInspect) {
+      const prop = sub.properties.find((p) => p.key === fDef.name);
+      const val = prop?.value ?? fDef.defaultValue;
+      if (!val) continue;
+      if (fDef.kind === "enum" && val.kind === "int") {
+        const opts = getEnumOptions(fDef, index);
+        const hit = opts.find((o) => o.value === val.value);
+        interesting.push(hit ? hit.name : String(val.value));
+      } else if (val.kind === "string" || val.kind === "string_name") {
+        if (val.value) interesting.push(val.value.slice(0, 14));
+      } else if (val.kind === "int" || val.kind === "float") {
+        interesting.push(String(val.value));
+      } else if (val.kind === "bool") {
+        interesting.push(`${fDef.name}:${val.value ? "✓" : "✗"}`);
+      }
+    }
+    return { className, summary: interesting.join(" · ") };
+  }
+
+  const explicitProps = sub.properties.filter(
+    (p) => p.key !== "script" && !p.key.startsWith("metadata/")
+  );
+
+  for (const prop of explicitProps.slice(0, 2)) {
+    const fDef = fieldsToInspect.find((f) => f.name === prop.key);
+    let rendered = "";
+    if (fDef && fDef.kind === "enum" && prop.value.kind === "int") {
+      const enumVal = prop.value.value;
+      const opts = getEnumOptions(fDef, index);
+      const hit = opts.find((o) => o.value === enumVal);
+      rendered = hit ? hit.name : String(enumVal);
+    } else if (prop.value.kind === "string" || prop.value.kind === "string_name") {
+      rendered = prop.value.value.slice(0, 14);
+    } else if (prop.value.kind === "int" || prop.value.kind === "float") {
+      rendered = String(prop.value.value);
+    } else if (prop.value.kind === "bool") {
+      rendered = `${prop.key}:${prop.value.value ? "✓" : "✗"}`;
+    } else if (prop.value.kind === "vector2" || prop.value.kind === "vector2i") {
+      rendered = `(${prop.value.x},${prop.value.y})`;
+    } else if (prop.value.kind === "typed_array" || prop.value.kind === "array") {
+      rendered = `${prop.key}[${prop.value.items.length}]`;
+    } else if (prop.value.kind === "sub_resource") {
+      rendered = `${prop.key}:Sub`;
+    }
+    if (rendered) interesting.push(rendered);
+  }
+
+  if (interesting.length === 0 && fieldsToInspect.length > 0) {
+    for (const f of fieldsToInspect.slice(0, 2)) {
+      if (f.kind === "enum" && f.defaultValue?.kind === "int") {
+        const defVal = f.defaultValue.value;
+        const opts = getEnumOptions(f, index);
+        const hit = opts.find((o) => o.value === defVal);
+        if (hit) interesting.push(hit.name);
+      } else if (f.defaultValue?.kind === "int" || f.defaultValue?.kind === "float") {
+        interesting.push(`${f.defaultValue.value}`);
+      }
+    }
+  }
+
+  return {
+    className,
+    summary: interesting.join(" · "),
+  };
+}
+
+function getCompactHeightClass(rowDensity: RowDensity): string {
+  switch (rowDensity) {
+    case "compact":
+      return "h-[22px]";
+    case "relaxed":
+      return "h-[30px]";
+    default:
+      return "h-[26px]";
+  }
+}
+
+/**
+ * Clean custom enum dropdown:
+ * - Closed trigger displays ONLY the clean enum name (e.g. `WOOD`)
+ * - Open dropdown menu lists every option with name on left and numeric value on right
+ */
+interface CompactEnumSelectProps {
+  options: GdEnumOption[];
+  value: number;
+  isImplicitDefault: boolean;
+  compact: boolean;
+  minimalChevron?: boolean;
+  controlH: string;
+  fontCls: string;
+  onChange: (nextVal: number) => void;
+  triggerOpenToken?: number;
+  onTriggerClick?: () => void;
+  deferOpenUntilSelected?: boolean;
+}
+
+const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
+  options,
+  value,
+  isImplicitDefault,
+  compact,
+  minimalChevron = false,
+  controlH,
+  fontCls,
+  onChange,
+  triggerOpenToken = 0,
+  onTriggerClick,
+  deferOpenUntilSelected = false,
+}) => {
+  const [open, setOpen] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const lastTriggerTokenRef = useRef(triggerOpenToken);
+  const deferredOnMouseDownRef = useRef(false);
+  const [pos, setPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  }>({ top: 0, left: 0, width: 140 });
+
+  useEffect(() => {
+    if (triggerOpenToken !== lastTriggerTokenRef.current) {
+      lastTriggerTokenRef.current = triggerOpenToken;
+      if (triggerOpenToken > 0) {
+        const curIdx = options.findIndex((o) => o.value === value);
+        setHighlightIdx(curIdx >= 0 ? curIdx : 0);
+        setOpen(true);
+      }
+    }
+  }, [triggerOpenToken, options, value]);
+
+  useEffect(() => {
+    if (!open) return;
+    const curIdx = options.findIndex((o) => o.value === value);
+    setHighlightIdx(curIdx >= 0 ? curIdx : 0);
+    if (btnRef.current) {
+      const r = btnRef.current.getBoundingClientRect();
+      const width = Math.max(140, r.width);
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+      const estH = Math.min(240, options.length * 28 + 12);
+      if (window.innerHeight - r.bottom < estH + 8 && r.top > estH + 8) {
+        setPos({ bottom: window.innerHeight - r.top + 3, left, width });
+      } else {
+        setPos({ top: r.bottom + 3, left, width });
+      }
+    }
+    const onDown = (e: MouseEvent) => {
+      if (
+        popRef.current &&
+        !popRef.current.contains(e.target as Node) &&
+        btnRef.current &&
+        !btnRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setOpen(false);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setHighlightIdx((i) =>
+          options.length > 0 ? (i + 1) % options.length : 0
+        );
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setHighlightIdx((i) =>
+          options.length > 0 ? (i - 1 + options.length) % options.length : 0
+        );
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setHighlightIdx((cur) => {
+          const picked = options[cur];
+          if (picked) onChange(picked.value);
+          return cur;
+        });
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open, options, value, onChange]);
+
+  const currentOpt = options.find((o) => o.value === value);
+  const displayLabel = currentOpt ? currentOpt.name : String(value);
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        onMouseDown={(e) => {
+          if (deferOpenUntilSelected && e.button === 0 && e.detail === 1) {
+            deferredOnMouseDownRef.current = true;
+            e.preventDefault();
+            e.stopPropagation();
+            if (document.activeElement instanceof HTMLElement) {
+              document.activeElement.blur();
+            }
+            onTriggerClick?.();
+          } else {
+            deferredOnMouseDownRef.current = false;
+          }
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (deferredOnMouseDownRef.current) {
+            deferredOnMouseDownRef.current = false;
+            return;
+          }
+          onTriggerClick?.();
+          setOpen((v) => !v);
+        }}
+        data-tooltip={currentOpt ? `${currentOpt.name} (${currentOpt.value})` : String(value)}
+        className={`group/enum relative w-full rounded ${fontCls} text-left flex items-center justify-between gap-1 cursor-pointer transition-colors ${controlH} ${
+          compact
+            ? "px-1.5 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+            : "px-2 bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
+        } ${
+          open ? "border-[#5c85d6]" : ""
+        } ${isImplicitDefault ? "text-[#9a9aa6]" : "text-[#e4e4e7]"}`}
+      >
+        <span className="truncate flex-1 min-w-0">{displayLabel}</span>
+        {minimalChevron ? (
+          <ChevronDown
+            className={`w-2.5 h-2.5 text-[#8a8a96] pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 bg-[#25252a]/85 rounded-sm transition-opacity ${
+              open
+                ? "opacity-100"
+                : "opacity-0 group-hover/enum:opacity-100 group-focus-visible/enum:opacity-100"
+            }`}
+          />
+        ) : (
+          <ChevronDown className="w-3 h-3 text-[#71717a] shrink-0" />
+        )}
+      </button>
+
+      {open &&
+        createPortal(
+          <div
+            ref={popRef}
+            role="listbox"
+            data-popover-open="true"
+            style={{
+              top: pos.top,
+              bottom: pos.bottom,
+              left: pos.left,
+              minWidth: pos.width,
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 max-h-60 overflow-y-auto rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 py-1"
+          >
+            {options.map((opt, idx) => {
+              const selected = opt.value === value;
+              const highlighted = idx === highlightIdx;
+              return (
+                <button
+                  key={`${opt.name}_${opt.value}`}
+                  type="button"
+                  onMouseEnter={() => setHighlightIdx(idx)}
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-3 transition-colors ${
+                    highlighted
+                      ? "bg-[#2e3444] text-[#f4f4f5]"
+                      : selected
+                      ? "bg-[#2b2f3a] text-[#f4f4f5] font-medium"
+                      : "text-[#d4d4d8] hover:bg-[#2a2a31]"
+                  } ${selected ? "font-medium" : ""}`}
+                >
+                  <span className="truncate">{opt.name}</span>
+                  <span className="text-[10px] font-mono tabular-nums text-[#71717a] shrink-0">
+                    ({opt.value})
+                  </span>
+                </button>
+              );
+            })}
+            {!currentOpt && (
+              <div className="px-2.5 py-1.5 text-xs text-[#e58585] flex items-center justify-between">
+                <span>未知</span>
+                <span className="text-[10px] font-mono tabular-nums">({value})</span>
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+};
+
+function isNumericField(f: GdFieldDef): boolean {
+  return f.kind === "int" || f.kind === "float";
+}
+
+function getTwoFieldSlotClasses(
+  fieldA: GdFieldDef,
+  fieldB: GdFieldDef
+): [string, string] {
+  const aNum = isNumericField(fieldA);
+  const bNum = isNumericField(fieldB);
+  if (!aNum && bNum) {
+    return ["flex-1 min-w-0", "w-[46px] min-w-0 shrink-0"];
+  }
+  if (aNum && !bNum) {
+    return ["w-[46px] min-w-0 shrink-0", "flex-1 min-w-0"];
+  }
+  return ["flex-1 min-w-0", "flex-1 min-w-0"];
+}
+
+function shouldFlipFloatingActionsTop(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  const scrollParent = el.closest("[data-grid-scroll]");
+  const bottomBound = scrollParent
+    ? scrollParent.getBoundingClientRect().bottom
+    : window.innerHeight;
+  return bottomBound - rect.bottom < 36;
+}
+
+/**
+ * Inline single 2-field SubResource editor (e.g. FaithCost):
+ * - Zero permanent chrome width; hover floats `×` at row end and compact `[>]` pill at bottom/top-right.
+ */
+interface SingleTwoFieldInlineEditorProps {
+  projectRoot: string | null;
+  field: GdFieldDef;
+  spec: TwoFieldSubResourceSpec;
+  sub: TresSubResource | undefined;
+  doc: TresDocument;
+  index: GdProjectIndex;
+  controlH: string;
+  rowDensity: RowDensity;
+  onMutateDoc: (mutator: (draft: TresDocument) => void) => void;
+  onOpenSubResourceDrawer?: () => void;
+  onSelectCell?: () => void;
+  deferSubEdit?: boolean;
+}
+
+const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
+  projectRoot,
+  field,
+  spec,
+  sub,
+  doc,
+  index,
+  controlH,
+  rowDensity,
+  onMutateDoc,
+  onOpenSubResourceDrawer,
+  onSelectCell,
+  deferSubEdit = false,
+}) => {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [hovered, setHovered] = useState(false);
+  const [flipTop, setFlipTop] = useState(false);
+
+  if (!sub) {
+    return (
+      <div className={`w-full flex items-center justify-end gap-0.5 ${controlH} px-1`}>
+        <button
+          type="button"
+          data-tooltip="添加"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+            onMutateDoc((draft) => {
+              const created = createSubResourceForClass(
+                draft,
+                spec.cls.className,
+                index
+              );
+              setPropertyInList(draft.resource.properties, field.name, {
+                kind: "sub_resource",
+                id: created.id,
+              });
+            });
+          }}
+          className="p-0.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          data-tooltip="在右侧抽屉查看详情"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+            onOpenSubResourceDrawer?.();
+          }}
+          className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
+        >
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  const propA = sub.properties.find((p) => p.key === spec.fieldA.name);
+  const propB = sub.properties.find((p) => p.key === spec.fieldB.name);
+  const [slotACls, slotBCls] = getTwoFieldSlotClasses(spec.fieldA, spec.fieldB);
+
+  const updateSubField = (propKey: string, updater: CellValueUpdater) => {
+    onMutateDoc((draft) => {
+      const targetSub = draft.subResources.find((s) => s.id === sub.id);
+      if (!targetSub) return;
+      const nextVal = typeof updater === "function" ? updater(draft) : updater;
+      setPropertyInList(targetSub.properties, propKey, nextVal);
+    });
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      onMouseEnter={() => {
+        setFlipTop(shouldFlipFloatingActionsTop(rootRef.current));
+        setHovered(true);
+      }}
+      onMouseLeave={() => setHovered(false)}
+      className="group/item relative w-full min-w-0 flex items-center"
+    >
+      <div
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
+        }}
+        className="flex items-center gap-1 flex-1 min-w-0"
+      >
+        <div className={slotACls}>
+          <CellEditor
+            projectRoot={projectRoot}
+            field={spec.fieldA}
+            value={propA?.value}
+            doc={doc}
+            index={index}
+            compact
+            inlinePair
+            rowDensity={rowDensity}
+            deferSubEdit={deferSubEdit}
+            onSelectCell={onSelectCell}
+            onChange={(upd) => updateSubField(spec.fieldA.name, upd)}
+          />
+        </div>
+        <div className={slotBCls}>
+          <CellEditor
+            projectRoot={projectRoot}
+            field={spec.fieldB}
+            value={propB?.value}
+            doc={doc}
+            index={index}
+            compact
+            inlinePair
+            rowDensity={rowDensity}
+            deferSubEdit={deferSubEdit}
+            onSelectCell={onSelectCell}
+            onChange={(upd) => updateSubField(spec.fieldB.name, upd)}
+          />
+        </div>
+      </div>
+
+      <button
+        type="button"
+        data-tooltip="清空"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
+          setHovered(false);
+          onMutateDoc((draft) => {
+            setPropertyInList(draft.resource.properties, field.name, {
+              kind: "null",
+            });
+          });
+        }}
+        className="absolute right-0.5 top-1/2 -translate-y-1/2 z-[5] w-4 h-4 rounded flex items-center justify-center bg-[#23232a]/90 text-[#8a8a96] hover:text-[#f08c8c] hover:bg-[#35262a] opacity-0 pointer-events-none group-hover/item:opacity-100 group-hover/item:pointer-events-auto transition-opacity"
+      >
+        <X className="w-2.5 h-2.5" />
+      </button>
+
+      {hovered && onOpenSubResourceDrawer && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute right-0 z-[9] flex items-center rounded border border-[#3d3d47] bg-[#1d1d22] shadow-lg shadow-black/60 overflow-hidden ${
+            flipTop ? "bottom-[calc(100%-1px)]" : "top-[calc(100%-1px)]"
+          }`}
+        >
+          <button
+            type="button"
+            data-tooltip="在右侧抽屉查看详情"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+              onOpenSubResourceDrawer();
+            }}
+            className="h-[20px] px-1.5 flex items-center justify-center text-[#8a8a96] hover:text-[#f4f4f5] hover:bg-[#2d2d36] transition-colors"
+          >
+            <ChevronRight className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/**
+ * Inline 2-field SubResource array editor using Pointer Events for WebView2-safe drag-to-reorder.
+ */
+interface TwoFieldInlineArrayEditorProps {
+  projectRoot: string | null;
+  field: GdFieldDef;
+  spec: TwoFieldSubResourceSpec;
+  items: TresValue[];
+  doc: TresDocument;
+  index: GdProjectIndex;
+  controlH: string;
+  rowDensity: RowDensity;
+  onMutateDoc: (mutator: (draft: TresDocument) => void) => void;
+  onOpenSubResourceDrawer?: () => void;
+  onSelectCell?: () => void;
+  deferSubEdit?: boolean;
+}
+
+const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
+  projectRoot,
+  field,
+  spec,
+  items,
+  doc,
+  index,
+  controlH,
+  rowDensity,
+  onMutateDoc,
+  onOpenSubResourceDrawer,
+  onSelectCell,
+  deferSubEdit = false,
+}) => {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [hovered, setHovered] = useState(false);
+  const [flipTop, setFlipTop] = useState(false);
+
+  const handleQuickAppend = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    onSelectCell?.();
+    onMutateDoc((draft) => {
+      const created = createSubResourceForClass(draft, spec.cls.className, index);
+      const curProp = draft.resource.properties.find((p) => p.key === field.name);
+      const curItems =
+        curProp?.value.kind === "typed_array" || curProp?.value.kind === "array"
+          ? [...curProp.value.items]
+          : [];
+      curItems.push({ kind: "sub_resource", id: created.id });
+      const typedVal = buildTypedArrayValue(draft, field, curItems, index);
+      setPropertyInList(draft.resource.properties, field.name, typedVal);
+    });
+  };
+
+  const handleQuickDelete = (e: React.MouseEvent, targetIdx: number) => {
+    e.stopPropagation();
+    onSelectCell?.();
+    if (items.length <= 1) setHovered(false);
+    onMutateDoc((draft) => {
+      const curProp = draft.resource.properties.find((p) => p.key === field.name);
+      const curItems =
+        curProp?.value.kind === "typed_array" || curProp?.value.kind === "array"
+          ? curProp.value.items.filter((_, i) => i !== targetIdx)
+          : [];
+      const typedVal = buildTypedArrayValue(draft, field, curItems, index);
+      setPropertyInList(draft.resource.properties, field.name, typedVal);
+    });
+  };
+
+  const handleReorder = (fromIdx: number, toIdx: number) => {
+    onMutateDoc((draft) => {
+      const curProp = draft.resource.properties.find((p) => p.key === field.name);
+      const curItems =
+        curProp?.value.kind === "typed_array" || curProp?.value.kind === "array"
+          ? [...curProp.value.items]
+          : [];
+      if (
+        fromIdx < 0 ||
+        toIdx < 0 ||
+        fromIdx >= curItems.length ||
+        toIdx >= curItems.length
+      ) {
+        return;
+      }
+      const [moved] = curItems.splice(fromIdx, 1);
+      curItems.splice(toIdx, 0, moved);
+      const typedVal = buildTypedArrayValue(draft, field, curItems, index);
+      setPropertyInList(draft.resource.properties, field.name, typedVal);
+    });
+  };
+
+  const reorder = usePointerListReorder(items.length, handleReorder);
+  const [slotACls, slotBCls] = getTwoFieldSlotClasses(spec.fieldA, spec.fieldB);
+
+  if (items.length === 0) {
+    return (
+      <div className={`w-full flex items-center justify-end gap-0.5 ${controlH} px-1`}>
+        <button
+          type="button"
+          data-tooltip="添加"
+          onClick={handleQuickAppend}
+          className="p-0.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          data-tooltip="在右侧抽屉查看详情"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+            onOpenSubResourceDrawer?.();
+          }}
+          className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
+        >
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={rootRef}
+      onMouseEnter={() => {
+        setFlipTop(shouldFlipFloatingActionsTop(rootRef.current));
+        setHovered(true);
+      }}
+      onMouseLeave={() => setHovered(false)}
+      className="relative w-full min-w-0 flex flex-col gap-1"
+    >
+      {items.map((item, idx) => {
+        if (item.kind !== "sub_resource") return null;
+        const sub = doc.subResources.find((s) => s.id === item.id);
+        if (!sub) return null;
+
+        const propA = sub.properties.find((p) => p.key === spec.fieldA.name);
+        const propB = sub.properties.find((p) => p.key === spec.fieldB.name);
+
+        const updateSubField = (propKey: string, updater: CellValueUpdater) => {
+          onMutateDoc((draft) => {
+            const targetSub = draft.subResources.find((s) => s.id === sub.id);
+            if (!targetSub) return;
+            const nextVal =
+              typeof updater === "function" ? updater(draft) : updater;
+            setPropertyInList(targetSub.properties, propKey, nextVal);
+          });
+        };
+
+        const isDragging = reorder.draggingIdx === idx;
+        const isDropAbove =
+          reorder.draggingIdx !== null &&
+          reorder.overIdx === idx &&
+          reorder.draggingIdx > idx;
+        const isDropBelow =
+          reorder.draggingIdx !== null &&
+          reorder.overIdx === idx &&
+          reorder.draggingIdx < idx;
+
+        return (
+          <div
+            key={`${item.id}_${idx}`}
+            ref={reorder.setItemRef(idx)}
+            className={`group/item relative flex items-center w-full min-w-0 rounded transition-colors ${
+              isDragging ? "opacity-50 bg-[#2a2d38]" : ""
+            } ${
+              isDropAbove
+                ? "shadow-[inset_0_2px_0_#5c85d6]"
+                : isDropBelow
+                ? "shadow-[inset_0_-2px_0_#5c85d6]"
+                : ""
+            }`}
+          >
+            {items.length > 1 && (
+              <span
+                data-no-cell-select="true"
+                onPointerDown={(e) => reorder.startDrag(idx, e)}
+                data-tooltip="拖拽排序"
+                className={`absolute -left-[6px] top-0 bottom-0 w-[10px] z-[4] flex items-center justify-center rounded-l bg-[#1e1e23]/95 text-[#7a7a88] hover:text-[#e4e4e7] cursor-grab active:cursor-grabbing touch-none transition-opacity ${
+                  isDragging
+                    ? "opacity-100 pointer-events-auto"
+                    : "opacity-0 pointer-events-none group-hover/item:opacity-100 group-hover/item:pointer-events-auto"
+                }`}
+              >
+                <GripVertical className="w-2.5 h-2.5" />
+              </span>
+            )}
+
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectCell?.();
+              }}
+              className="flex items-center gap-1 flex-1 min-w-0"
+            >
+              <div className={slotACls}>
+                <CellEditor
+                  projectRoot={projectRoot}
+                  field={spec.fieldA}
+                  value={propA?.value}
+                  doc={doc}
+                  index={index}
+                  compact
+                  inlinePair
+                  rowDensity={rowDensity}
+                  deferSubEdit={deferSubEdit}
+                  onSelectCell={onSelectCell}
+                  onChange={(upd) => updateSubField(spec.fieldA.name, upd)}
+                />
+              </div>
+              <div className={slotBCls}>
+                <CellEditor
+                  projectRoot={projectRoot}
+                  field={spec.fieldB}
+                  value={propB?.value}
+                  doc={doc}
+                  index={index}
+                  compact
+                  inlinePair
+                  rowDensity={rowDensity}
+                  deferSubEdit={deferSubEdit}
+                  onSelectCell={onSelectCell}
+                  onChange={(upd) => updateSubField(spec.fieldB.name, upd)}
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-tooltip="删除"
+              onClick={(e) => handleQuickDelete(e, idx)}
+              className="absolute right-0.5 top-1/2 -translate-y-1/2 z-[5] w-4 h-4 rounded flex items-center justify-center bg-[#23232a]/90 text-[#8a8a96] hover:text-[#f08c8c] hover:bg-[#35262a] opacity-0 pointer-events-none group-hover/item:opacity-100 group-hover/item:pointer-events-auto transition-opacity"
+            >
+              <X className="w-2.5 h-2.5" />
+            </button>
+          </div>
+        );
+      })}
+
+      {hovered && reorder.draggingIdx === null && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute right-0 z-[9] flex items-center rounded border border-[#3d3d47] bg-[#1d1d22] shadow-lg shadow-black/60 overflow-hidden ${
+            flipTop ? "bottom-[calc(100%-1px)]" : "top-[calc(100%-1px)]"
+          }`}
+        >
+          <button
+            type="button"
+            data-tooltip="添加"
+            onClick={handleQuickAppend}
+            className="h-[20px] px-1.5 flex items-center justify-center text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#2d2d36] transition-colors"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+          <div className="w-px h-3 bg-[#33333c]" />
+          <button
+            type="button"
+            data-tooltip="在右侧抽屉查看详情"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+              onOpenSubResourceDrawer?.();
+            }}
+            className="h-[20px] px-1.5 flex items-center justify-center text-[#8a8a96] hover:text-[#f4f4f5] hover:bg-[#2d2d36] transition-colors"
+          >
+            <ChevronRight className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/**
+ * Anchored popover editor for Array[String | enum | int | float | Vector2i],
+ * with Pointer Events drag-to-reorder AND searchable project-file picker for path string arrays.
+ */
+interface PrimitiveOrPathArrayEditorProps {
+  field: GdFieldDef;
+  items: TresValue[];
+  index: GdProjectIndex;
+  columnSamplePaths?: string[];
+  compact: boolean;
+  controlH: string;
+  fontCls: string;
+  onUpdateItems: (nextItems: TresValue[]) => void;
+  triggerOpenToken?: number;
+  onTriggerClick?: () => void;
+}
+
+const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
+  field,
+  items,
+  index,
+  columnSamplePaths = [],
+  compact,
+  controlH,
+  fontCls,
+  onUpdateItems,
+  triggerOpenToken = 0,
+  onTriggerClick,
+}) => {
+  const [open, setOpen] = useState(false);
+  const lastTriggerTokenRef = useRef(triggerOpenToken);
+  useEffect(() => {
+    if (triggerOpenToken !== lastTriggerTokenRef.current) {
+      lastTriggerTokenRef.current = triggerOpenToken;
+      if (triggerOpenToken > 0) setOpen(true);
+    }
+  }, [triggerOpenToken]);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+  }>({ top: 0, left: 0 });
+
+  // Path-picker state inside popover (for res:// string arrays)
+  const [pickingForIdx, setPickingForIdx] = useState<number | "new" | null>(null);
+  const [fileQuery, setFileQuery] = useState("");
+  const [showAllProjectFiles, setShowAllProjectFiles] = useState(false);
+  const [manualTextRows, setManualTextRows] = useState<Record<number, boolean>>({});
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const enumOpts =
+    field.elementKind === "enum" ? getEnumOptions(field, index) : [];
+
+  const allResPathsInContext = useMemo(() => {
+    const paths: string[] = [];
+    for (const it of items) {
+      if (it.kind === "string" && it.value.startsWith("res://")) {
+        paths.push(it.value);
+      }
+    }
+    for (const p of columnSamplePaths) {
+      if (p.startsWith("res://")) paths.push(p);
+    }
+    return paths;
+  }, [items, columnSamplePaths]);
+
+  const isPathStringArray = useMemo(() => {
+    if (field.elementKind !== "String") return false;
+    if (field.fileFilters && field.fileFilters.length > 0) return true;
+    if (allResPathsInContext.length > 0) return true;
+    return false;
+  }, [field.elementKind, field.fileFilters, allResPathsInContext]);
+
+  // Preferred directory & extension inferred from existing res:// items or filters
+  const { preferredDirs, preferredExts } = useMemo(() => {
+    const dirs = new Set<string>();
+    const exts = new Set<string>();
+    for (const p of allResPathsInContext) {
+      const slash = p.lastIndexOf("/");
+      if (slash > 6) dirs.add(p.slice(0, slash + 1).toLowerCase());
+      const dot = p.lastIndexOf(".");
+      if (dot > slash) exts.add(p.slice(dot).toLowerCase());
+    }
+    if (field.fileFilters) {
+      for (const f of field.fileFilters) {
+        const clean = f.trim().toLowerCase();
+        if (clean.startsWith("*.")) exts.add(clean.slice(1));
+      }
+    }
+    return { preferredDirs: dirs, preferredExts: exts };
+  }, [allResPathsInContext, field.fileFilters]);
+
+  const fileCandidates = useMemo(() => {
+    if (pickingForIdx === null) return [];
+    let list = index.projectFiles;
+    if (!showAllProjectFiles && preferredExts.size > 0) {
+      list = list.filter((p) => {
+        const lower = p.toLowerCase();
+        for (const ext of preferredExts) {
+          if (lower.endsWith(ext)) return true;
+        }
+        return false;
+      });
+    }
+    const q = fileQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((p) => p.toLowerCase().includes(q));
+    }
+    // Sort: same-directory files first, then alphabetical
+    return [...list]
+      .sort((a, b) => {
+        const aDir = a.slice(0, a.lastIndexOf("/") + 1).toLowerCase();
+        const bDir = b.slice(0, b.lastIndexOf("/") + 1).toLowerCase();
+        const aPref = preferredDirs.has(aDir) ? 0 : 1;
+        const bPref = preferredDirs.has(bDir) ? 0 : 1;
+        if (aPref !== bPref) return aPref - bPref;
+        return a.localeCompare(b);
+      })
+      .slice(0, 120);
+  }, [
+    pickingForIdx,
+    index.projectFiles,
+    showAllProjectFiles,
+    preferredExts,
+    preferredDirs,
+    fileQuery,
+  ]);
+
+  const handleReorder = (fromIdx: number, toIdx: number) => {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= items.length ||
+      toIdx >= items.length
+    ) {
+      return;
+    }
+    const next = [...items];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    onUpdateItems(next);
+  };
+
+  const reorder = usePointerListReorder(items.length, handleReorder);
+
+  useEffect(() => {
+    if (!open) {
+      setPickingForIdx(null);
+      setFileQuery("");
+      return;
+    }
+    if (btnRef.current) {
+      const r = btnRef.current.getBoundingClientRect();
+      const popW = isPathStringArray ? 360 : 320;
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - popW - 8));
+      const spaceBelow = window.innerHeight - r.bottom;
+      if (spaceBelow < 270 && r.top > 240) {
+        setPos({ bottom: window.innerHeight - r.top + 4, left });
+      } else {
+        setPos({ top: r.bottom + 4, left });
+      }
+    }
+
+    const onDown = (e: MouseEvent) => {
+      if (
+        popRef.current &&
+        !popRef.current.contains(e.target as Node) &&
+        btnRef.current &&
+        !btnRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (pickingForIdx !== null) {
+          setPickingForIdx(null);
+        } else {
+          setOpen(false);
+        }
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open, isPathStringArray, pickingForIdx]);
+
+  useEffect(() => {
+    if (pickingForIdx !== null) {
+      setTimeout(() => searchInputRef.current?.focus(), 0);
+    }
+  }, [pickingForIdx]);
+
+  const formatItemChip = (it: TresValue): string => {
+    if (field.elementKind === "enum" && it.kind === "int") {
+      return (
+        enumOpts.find((o) => o.value === it.value)?.name ?? String(it.value)
+      );
+    }
+    if (it.kind === "string") return it.value.split("/").pop() || it.value;
+    if (it.kind === "int" || it.kind === "float") return String(it.value);
+    if (it.kind === "vector2i") return `(${it.x},${it.y})`;
+    return formatTresValue(it);
+  };
+
+  const handleChooseFile = (resPath: string) => {
+    if (pickingForIdx === "new") {
+      onUpdateItems([...items, { kind: "string", value: resPath }]);
+    } else if (typeof pickingForIdx === "number") {
+      const next = [...items];
+      next[pickingForIdx] = { kind: "string", value: resPath };
+      onUpdateItems(next);
+    }
+    setPickingForIdx(null);
+    setFileQuery("");
+  };
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onTriggerClick?.();
+          setOpen((v) => !v);
+        }}
+        className={`w-full flex items-center gap-1 px-1.5 rounded border ${fontCls} overflow-hidden text-left transition-all ${controlH} ${
+          items.length === 0
+            ? compact
+              ? "justify-end border-transparent opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:border-[#383842] hover:bg-[#25252b]"
+              : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
+            : compact
+            ? "justify-start border-transparent hover:border-[#383842] hover:bg-[#25252b]"
+            : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
+        }`}
+      >
+        {items.length === 0 ? (
+          <Plus className="w-3 h-3 text-[#71717a]" />
+        ) : (
+          <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+            <span
+              className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+            >
+              {items.length}
+            </span>
+            {items.slice(0, 3).map((it, idx) => (
+              <span
+                key={idx}
+                className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
+              >
+                {formatItemChip(it)}
+              </span>
+            ))}
+            {items.length > 3 && (
+              <span
+                className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+              >
+                +{items.length - 3}
+              </span>
+            )}
+          </div>
+        )}
+      </button>
+
+      {open &&
+        createPortal(
+          <div
+            ref={popRef}
+            data-popover-open="true"
+            style={{
+              top: pos.top,
+              bottom: pos.bottom,
+              left: pos.left,
+              width: isPathStringArray ? 360 : 320,
+            }}
+            className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-2xl shadow-black/70 p-2.5 flex flex-col gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-[#303036] pb-1.5">
+              <span className="text-xs font-medium text-[#e4e4e7] font-mono">
+                {field.name} ({items.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="text-[#8a8a96] hover:text-[#e4e4e7]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Items List with Pointer Events Drag-to-Reorder */}
+            {items.length > 0 && (
+              <div className="max-h-52 overflow-y-auto flex flex-col gap-1">
+                {items.map((it, idx) => {
+                  const isDragging = reorder.draggingIdx === idx;
+                  const isDropAbove =
+                    reorder.draggingIdx !== null &&
+                    reorder.overIdx === idx &&
+                    reorder.draggingIdx > idx;
+                  const isDropBelow =
+                    reorder.draggingIdx !== null &&
+                    reorder.overIdx === idx &&
+                    reorder.draggingIdx < idx;
+                  const isManual = !!manualTextRows[idx];
+
+                  return (
+                    <div
+                      key={idx}
+                      ref={reorder.setItemRef(idx)}
+                      className={`flex items-center gap-1 rounded py-0.5 ${
+                        isDragging ? "opacity-50 bg-[#2a2d38]" : ""
+                      } ${
+                        isDropAbove
+                          ? "shadow-[inset_0_2px_0_#5c85d6]"
+                          : isDropBelow
+                          ? "shadow-[inset_0_-2px_0_#5c85d6]"
+                          : ""
+                      }`}
+                    >
+                      {items.length > 1 && (
+                        <span
+                          onPointerDown={(e) => reorder.startDrag(idx, e)}
+                          data-tooltip="拖拽排序"
+                          className="text-[#63636e] hover:text-[#b4b4be] cursor-grab active:cursor-grabbing shrink-0 touch-none px-0.5"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </span>
+                      )}
+
+                      {field.elementKind === "enum" ? (
+                        <div className="flex-1 min-w-0">
+                          <CompactEnumSelect
+                            options={enumOpts}
+                            value={it.kind === "int" ? it.value : 0}
+                            isImplicitDefault={false}
+                            compact={false}
+                            controlH="h-7"
+                            fontCls="text-xs"
+                            onChange={(nextVal) => {
+                              const next = [...items];
+                              next[idx] = { kind: "int", value: nextVal };
+                              onUpdateItems(next);
+                            }}
+                          />
+                        </div>
+                      ) : isPathStringArray && !isManual ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <button
+                            type="button"
+                            data-tooltip={it.kind === "string" ? it.value : ""}
+                            onClick={() => {
+                              setPickingForIdx(pickingForIdx === idx ? null : idx);
+                              setFileQuery("");
+                            }}
+                            className={`flex-1 min-w-0 h-7 px-2 rounded border text-xs text-left flex items-center gap-1.5 transition-colors ${
+                              pickingForIdx === idx
+                                ? "bg-[#2b2f3a] border-[#5c85d6] text-[#f4f4f5]"
+                                : "bg-[#2a2a2f] border-[#36363e] hover:border-[#4b4b56] text-[#e4e4e7]"
+                            }`}
+                          >
+                            <FileCode2 className="w-3.5 h-3.5 text-[#8a8a96] shrink-0" />
+                            <span className="truncate">
+                              {it.kind === "string" && it.value
+                                ? it.value.split("/").pop() ?? it.value
+                                : "选择文件…"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-tooltip="手动编辑文本"
+                            onClick={() =>
+                              setManualTextRows((p) => ({ ...p, [idx]: true }))
+                            }
+                            className="p-1 text-[#71717a] hover:text-[#d4d4d8] rounded shrink-0"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : field.elementKind === "String" ? (
+                        <input
+                          type="text"
+                          value={it.kind === "string" ? it.value : ""}
+                          onChange={(e) => {
+                            const next = [...items];
+                            next[idx] = { kind: "string", value: e.target.value };
+                            onUpdateItems(next);
+                          }}
+                          className="flex-1 min-w-0 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs text-left text-[#e4e4e7] font-mono"
+                        />
+                      ) : field.elementKind === "Vector2i" ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <DraftParsedInput
+                            value={it.kind === "vector2i" ? it.x : 0}
+                            format={String}
+                            parse={parseStrictInt}
+                            inputMode="numeric"
+                            onCommit={(nx) => {
+                              const next = [...items];
+                              const y = it.kind === "vector2i" ? it.y : 0;
+                              next[idx] = { kind: "vector2i", x: nx, y };
+                              onUpdateItems(next);
+                            }}
+                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                          />
+                          <DraftParsedInput
+                            value={it.kind === "vector2i" ? it.y : 0}
+                            format={String}
+                            parse={parseStrictInt}
+                            inputMode="numeric"
+                            onCommit={(ny) => {
+                              const next = [...items];
+                              const x = it.kind === "vector2i" ? it.x : 0;
+                              next[idx] = { kind: "vector2i", x, y: ny };
+                              onUpdateItems(next);
+                            }}
+                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                          />
+                        </div>
+                      ) : (
+                        <DraftParsedInput
+                          value={
+                            it.kind === "int" || it.kind === "float" ? it.value : 0
+                          }
+                          format={String}
+                          parse={
+                            field.elementKind === "float"
+                              ? parseStrictFloat
+                              : parseStrictInt
+                          }
+                          inputMode={
+                            field.elementKind === "float" ? "decimal" : "numeric"
+                          }
+                          onCommit={(v) => {
+                            const next = [...items];
+                            next[idx] =
+                              field.elementKind === "float"
+                                ? { kind: "float", value: v }
+                                : { kind: "int", value: v };
+                            onUpdateItems(next);
+                          }}
+                          className="flex-1 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        data-tooltip="删除"
+                        onClick={() =>
+                          onUpdateItems(items.filter((_, i) => i !== idx))
+                        }
+                        className="p-1 text-[#71717a] hover:text-[#e58585] rounded shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Inline Project File Search Picker for Path String Arrays */}
+            {pickingForIdx !== null && (
+              <div className="rounded border border-[#383842] bg-[#18181b] overflow-hidden flex flex-col">
+                <div className="p-1.5 border-b border-[#303036] flex items-center gap-1.5 bg-[#222226]">
+                  <Search className="w-3.5 h-3.5 text-[#71717a] shrink-0" />
+                  <input
+                    ref={searchInputRef}
+                    value={fileQuery}
+                    onChange={(e) => setFileQuery(e.target.value)}
+                    placeholder="搜索项目文件…"
+                    className="w-full bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
+                  />
+                  {preferredExts.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllProjectFiles((v) => !v)}
+                      className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${
+                        showAllProjectFiles
+                          ? "bg-[#2e3240] border-[#5c85d6]/60 text-[#d4d8e8]"
+                          : "bg-[#2a2a2f] border-[#383840] text-[#a1a1aa]"
+                      }`}
+                    >
+                      {showAllProjectFiles
+                        ? "全部"
+                        : Array.from(preferredExts).join(",")}
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-44 overflow-y-auto py-1">
+                  {fileCandidates.length === 0 ? (
+                    <div className="px-3 py-3 text-center text-xs text-[#71717a]">
+                      无匹配文件
+                    </div>
+                  ) : (
+                    fileCandidates.map((resPath) => {
+                      const shortName = resPath.split("/").pop() ?? resPath;
+                      const dir = resPath.slice(
+                        6,
+                        resPath.length - shortName.length
+                      );
+                      return (
+                        <button
+                          key={resPath}
+                          type="button"
+                          onClick={() => handleChooseFile(resPath)}
+                          className="w-full px-2.5 py-1.5 text-left text-xs hover:bg-[#2a2a31] text-[#d4d4d8] flex flex-col"
+                        >
+                          <span className="font-medium truncate">
+                            {shortName}
+                          </span>
+                          <span className="text-[10px] text-[#71717a] truncate flex items-center gap-1">
+                            <FolderOpen className="w-2.5 h-2.5 shrink-0" />
+                            {dir || "/"}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Add Footer */}
+            {isPathStringArray ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickingForIdx(pickingForIdx === "new" ? null : "new");
+                    setFileQuery("");
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#e4e4e7] hover:bg-[#32323a] text-xs font-medium"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  选择文件添加
+                </button>
+                <button
+                  type="button"
+                  data-tooltip="手动输入路径"
+                  onClick={() => {
+                    const nextIdx = items.length;
+                    setManualTextRows((p) => ({ ...p, [nextIdx]: true }));
+                    onUpdateItems([...items, { kind: "string", value: "" }]);
+                  }}
+                  className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs"
+                >
+                  手动
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const newItem: TresValue =
+                      field.elementKind === "enum"
+                        ? { kind: "int", value: enumOpts[0]?.value ?? 0 }
+                        : field.elementKind === "String"
+                        ? { kind: "string", value: "" }
+                        : field.elementKind === "float"
+                        ? { kind: "float", value: 0.0 }
+                        : field.elementKind === "Vector2i"
+                        ? { kind: "vector2i", x: 0, y: 0 }
+                        : { kind: "int", value: 0 };
+                    onUpdateItems([...items, newItem]);
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#d4d4d8] hover:bg-[#32323a] text-xs font-medium"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加
+                </button>
+                {field.elementKind === "String" && (
+                  <button
+                    type="button"
+                    data-tooltip="从项目文件选择"
+                    onClick={() => {
+                      setPickingForIdx(pickingForIdx === "new" ? null : "new");
+                      setFileQuery("");
+                    }}
+                    className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs flex items-center gap-1"
+                  >
+                    <FileCode2 className="w-3 h-3" />
+                    文件
+                  </button>
+                )}
+              </div>
+            )}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+};
+
+export const CellEditor: React.FC<CellEditorProps> = ({
+  projectRoot,
+  field,
+  value,
+  doc,
+  index,
+  columnSamplePaths,
+  onChange,
+  onMutateDoc,
+  onOpenSubResourceDrawer,
+  compact = true,
+  inlinePair = false,
+  rowDensity = "standard",
+  gridManaged = false,
+  deferSubEdit = false,
+  isSelected = false,
+  isEditing = false,
+  editRequest = null,
+  onSelectCell,
+  onRequestEdit,
+  onEditComplete,
+}) => {
+  const effective = value ?? field.defaultValue;
+  const isImplicitDefault = value === undefined;
+  const compositeDefer = Boolean(deferSubEdit || (gridManaged && !isSelected));
+  const compactH = getCompactHeightClass(rowDensity);
+  const controlH = compact ? compactH : "h-7";
+  const fontCls = CELL_FONT_CLS;
+
+  const baseInputCls = compact
+    ? `w-full ${controlH} ${
+        inlinePair
+          ? "px-1 bg-[#232328]/70 border-[#303038] hover:border-[#44444e]"
+          : "px-1.5 bg-transparent border-transparent hover:bg-[#26262c]"
+      } rounded ${fontCls} text-left border focus:bg-[#2a2a2f] focus:border-[#5c85d6]/70 transition-colors`
+    : `w-full h-7 px-2 rounded ${fontCls} text-left bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] transition-colors`;
+
+  const [multilineOpen, setMultilineOpen] = useState(false);
+  const [multilineDraft, setMultilineDraft] = useState("");
+
+  const [flagsOpen, setFlagsOpen] = useState(false);
+  const flagsBtnRef = useRef<HTMLButtonElement>(null);
+  const flagsPopRef = useRef<HTMLDivElement>(null);
+  const flagsDeferredRef = useRef(false);
+  const [flagsPos, setFlagsPos] = useState({ top: 0, left: 0 });
+
+  const vecXRef = useRef<HTMLInputElement>(null);
+  const vecYRef = useRef<HTMLInputElement>(null);
+  const colorHexRef = useRef<HTMLInputElement>(null);
+  const colorAlphaRef = useRef<HTMLInputElement>(null);
+
+  const lastEditReqTokenRef = useRef<number>(editRequest?.token ?? 0);
+
+  // Programmatic trigger handling for composite cells (F2) & flags popover (Space)
+  useEffect(() => {
+    const token = editRequest?.token ?? 0;
+    if (token === lastEditReqTokenRef.current || token === 0) return;
+    lastEditReqTokenRef.current = token;
+
+    if (editRequest?.mode === "trigger" && field.kind === "flags") {
+      if (flagsBtnRef.current) {
+        const r = flagsBtnRef.current.getBoundingClientRect();
+        setFlagsPos({ top: r.bottom + 4, left: r.left });
+      }
+      setFlagsOpen(true);
+      return;
+    }
+
+    if (editRequest?.mode === "edit") {
+      if (field.kind === "Vector2" || field.kind === "Vector2i") {
+        const el = vecXRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (field.kind === "Color") {
+        const el = colorHexRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }, [editRequest, field.kind]);
+
+  useEffect(() => {
+    if (!multilineOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setMultilineOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [multilineOpen]);
+
+  useEffect(() => {
+    if (!flagsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        flagsPopRef.current &&
+        !flagsPopRef.current.contains(e.target as Node) &&
+        flagsBtnRef.current &&
+        !flagsBtnRef.current.contains(e.target as Node)
+      ) {
+        setFlagsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setFlagsOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [flagsOpen]);
+
+  const triggerOpenToken =
+    editRequest?.mode === "trigger" ? editRequest.token : 0;
+
+  // 1. BOOL
+  if (field.kind === "bool") {
+    const checked = effective?.kind === "bool" ? effective.value : false;
+    if (gridManaged) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`flex items-center justify-start gap-1.5 w-full cursor-default select-none ${controlH} ${
+            compact ? "px-1.5" : "px-0.5"
+          }`}
+        >
+          <input
+            type="checkbox"
+            data-bool-checkbox="true"
+            tabIndex={-1}
+            checked={checked}
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+            onChange={(e) => {
+              onSelectCell?.();
+              onChange({ kind: "bool", value: e.target.checked });
+              e.currentTarget.blur();
+            }}
+            className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6] shrink-0"
+          />
+          <span
+            className={`${fontCls} cursor-default ${
+              checked ? "text-[#d4d4d8]" : "text-[#71717a]"
+            }`}
+          >
+            {checked ? "true" : "false"}
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <label
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
+        }}
+        className={`flex items-center justify-start gap-1.5 w-full cursor-pointer select-none ${controlH} ${
+          compact ? "px-1.5" : "px-0.5"
+        }`}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => {
+            onSelectCell?.();
+            onChange({ kind: "bool", value: e.target.checked });
+          }}
+          className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6]"
+        />
+        <span
+          className={`${fontCls} ${
+            checked ? "text-[#d4d4d8]" : "text-[#71717a]"
+          }`}
+        >
+          {checked ? "true" : "false"}
+        </span>
+      </label>
+    );
+  }
+
+  // 2. INT / FLOAT
+  if (field.kind === "int" || field.kind === "float") {
+    const numVal =
+      effective?.kind === "int" || effective?.kind === "float"
+        ? effective.value
+        : 0;
+    const outOfRange =
+      field.range &&
+      !field.range.hints.includes("or_greater") &&
+      !field.range.hints.includes("or_less") &&
+      (numVal < field.range.min || numVal > field.range.max);
+    const rangeTitle = field.range
+      ? `${field.range.min} ~ ${field.range.max}${
+          field.range.step ? ` (步长 ${field.range.step})` : ""
+        }`
+      : undefined;
+    const colorCls = outOfRange
+      ? "text-[#e58585] border-[#7a3e3e]"
+      : isImplicitDefault
+      ? "text-[#71717a]"
+      : "text-[#e4e4e7]";
+
+    if (gridManaged && !isEditing) {
+      return (
+        <div
+          data-tooltip={rangeTitle}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isSelected) {
+              onRequestEdit?.("edit");
+            } else {
+              onSelectCell?.();
+            }
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            onRequestEdit?.("edit");
+          }}
+          className={`${baseInputCls} flex items-center font-mono tabular-nums select-none cursor-default truncate ${colorCls}`}
+        >
+          <span className="truncate">{String(numVal)}</span>
+        </div>
+      );
+    }
+
+    return (
+      <DraftParsedInput
+        key={gridManaged ? `edit_${editRequest?.token ?? 0}` : undefined}
+        value={numVal}
+        format={String}
+        parse={field.kind === "int" ? parseStrictInt : parseStrictFloat}
+        inputMode={field.kind === "int" ? "numeric" : "decimal"}
+        tooltip={rangeTitle}
+        autoFocus={Boolean(gridManaged && isEditing)}
+        initialDraft={
+          gridManaged && editRequest?.mode === "replace"
+            ? editRequest.initialDraft
+            : undefined
+        }
+        caretAtEnd={Boolean(gridManaged && isEditing)}
+        interceptTab={Boolean(gridManaged)}
+        deferFocusUntilSelected={!gridManaged && deferSubEdit}
+        onDeferSelectCell={onSelectCell}
+        onEditComplete={gridManaged ? onEditComplete : undefined}
+        onCommit={(parsed) => {
+          onChange(
+            field.kind === "int"
+              ? { kind: "int", value: parsed }
+              : { kind: "float", value: parsed }
+          );
+        }}
+        className={`${baseInputCls} font-mono tabular-nums ${colorCls} ${
+          gridManaged && isEditing ? "!bg-[#2a2a2f] !border-[#5c85d6]/80" : ""
+        }`}
+      />
+    );
+  }
+
+  // 3. STRING / STRINGNAME
+  if (field.kind === "String" || field.kind === "StringName") {
+    const strVal =
+      effective?.kind === "string" || effective?.kind === "string_name"
+        ? effective.value
+        : "";
+    const makeVal = (v: string): TresValue =>
+      field.kind === "StringName"
+        ? { kind: "string_name", value: v }
+        : { kind: "string", value: v };
+
+    return (
+      <div className="flex items-center w-full gap-1 min-w-0">
+        {field.multiline && !compact ? (
+          <textarea
+            value={strVal}
+            rows={3}
+            onChange={(e) => onChange(makeVal(e.target.value))}
+            className={`w-full rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] px-2 py-1.5 ${fontCls} text-left text-[#e4e4e7] resize-y leading-relaxed`}
+          />
+        ) : (
+          <>
+            {gridManaged && !isEditing ? (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isSelected) {
+                    onRequestEdit?.("edit");
+                  } else {
+                    onSelectCell?.();
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onRequestEdit?.("edit");
+                }}
+                data-tooltip={strVal || undefined}
+                data-tooltip-overflow="true"
+                className={`${baseInputCls} flex items-center min-w-0 truncate select-none cursor-default ${
+                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
+                }`}
+              >
+                <span data-tooltip-overflow-target className="truncate">
+                  {strVal}
+                </span>
+              </div>
+            ) : gridManaged ? (
+              <DraftParsedInput<string>
+                key={`edit_${editRequest?.token ?? 0}`}
+                value={strVal}
+                format={(v) => v}
+                parse={(d) => d}
+                isEqual={(a, b) => a === b}
+                autoFocus
+                initialDraft={
+                  editRequest?.mode === "replace"
+                    ? editRequest.initialDraft
+                    : undefined
+                }
+                caretAtEnd
+                interceptTab
+                onEditComplete={onEditComplete}
+                onCommit={(nextStr) => onChange(makeVal(nextStr))}
+                className={`${baseInputCls} min-w-0 !bg-[#2a2a2f] !border-[#5c85d6]/80 ${
+                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
+                }`}
+              />
+            ) : inlinePair ? (
+              <DraftParsedInput<string>
+                value={strVal}
+                format={(v) => v}
+                parse={(d) => d}
+                isEqual={(a, b) => a === b}
+                deferFocusUntilSelected={deferSubEdit}
+                onDeferSelectCell={onSelectCell}
+                onCommit={(nextStr) => onChange(makeVal(nextStr))}
+                className={`${baseInputCls} min-w-0 truncate ${
+                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
+                }`}
+              />
+            ) : (
+              <input
+                type="text"
+                value={strVal}
+                onChange={(e) => onChange(makeVal(e.target.value))}
+                className={`${baseInputCls} min-w-0 truncate ${
+                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
+                }`}
+              />
+            )}
+            {field.multiline && (
+              <button
+                type="button"
+                data-tooltip="多行编辑"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCell?.();
+                  setMultilineDraft(strVal);
+                  setMultilineOpen(true);
+                }}
+                className="p-1 text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2e2e36] rounded shrink-0 opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity"
+              >
+                <Maximize2 className="w-3 h-3" />
+              </button>
+            )}
+          </>
+        )}
+
+        {multilineOpen &&
+          createPortal(
+            <div
+              role="dialog"
+              data-popover-open="true"
+              className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+              onClick={() => setMultilineOpen(false)}
+            >
+              <div
+                className="w-full max-w-lg rounded-lg border border-[#3a3a42] bg-[#1e1e21] shadow-2xl p-4 flex flex-col gap-3"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between">
+                  <div className="text-sm font-semibold text-[#e4e4e7] font-mono">
+                    {field.name}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMultilineOpen(false)}
+                    className="p-1 text-[#8a8a96] hover:text-[#e4e4e7] rounded"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <textarea
+                  autoFocus
+                  rows={8}
+                  value={multilineDraft}
+                  onChange={(e) => setMultilineDraft(e.target.value)}
+                  className="w-full rounded border border-[#36363e] bg-[#18181b] p-3 text-sm text-[#e4e4e7] focus:border-[#5c85d6] leading-relaxed text-left"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMultilineOpen(false)}
+                    className="px-3 py-1.5 text-xs rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#32323a]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChange(makeVal(multilineDraft));
+                      setMultilineOpen(false);
+                    }}
+                    className="px-3 py-1.5 text-xs rounded bg-[#5c85d6] text-white hover:bg-[#6b91dd] font-medium"
+                  >
+                    确认
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )}
+      </div>
+    );
+  }
+
+  // 4. ENUM
+  if (field.kind === "enum") {
+    const options = getEnumOptions(field, index);
+    const curInt =
+      effective?.kind === "int" ? effective.value : options[0]?.value ?? 0;
+
+    return (
+      <CompactEnumSelect
+        options={options}
+        value={curInt}
+        isImplicitDefault={isImplicitDefault}
+        compact={compact}
+        minimalChevron={inlinePair}
+        controlH={controlH}
+        fontCls={fontCls}
+        triggerOpenToken={triggerOpenToken}
+        onTriggerClick={onSelectCell}
+        deferOpenUntilSelected={deferSubEdit}
+        onChange={(nextVal) => onChange({ kind: "int", value: nextVal })}
+      />
+    );
+  }
+
+  // 5. FLAGS
+  if (field.kind === "flags") {
+    const options = getEnumOptions(field, index);
+    const mask = effective?.kind === "int" ? effective.value : 0;
+    const activeNames = options
+      .filter((o) => (mask & o.value) !== 0)
+      .map((o) => o.name);
+
+    return (
+      <>
+        <button
+          ref={flagsBtnRef}
+          type="button"
+          onMouseDown={(e) => {
+            if (deferSubEdit && e.button === 0 && e.detail === 1) {
+              flagsDeferredRef.current = true;
+              e.preventDefault();
+              e.stopPropagation();
+              if (document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              onSelectCell?.();
+            } else {
+              flagsDeferredRef.current = false;
+            }
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (flagsDeferredRef.current) {
+              flagsDeferredRef.current = false;
+              return;
+            }
+            onSelectCell?.();
+            if (flagsBtnRef.current) {
+              const r = flagsBtnRef.current.getBoundingClientRect();
+              setFlagsPos({ top: r.bottom + 4, left: r.left });
+            }
+            setFlagsOpen((v) => !v);
+          }}
+          className={`w-full min-w-0 text-left rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#484852] ${fontCls} text-[#d4d4d8] truncate ${controlH} ${
+            compact ? "px-1.5" : "px-2"
+          }`}
+        >
+          {activeNames.length > 0 ? activeNames.join(" | ") : "0"}
+        </button>
+        {flagsOpen &&
+          createPortal(
+            <div
+              ref={flagsPopRef}
+              data-popover-open="true"
+              style={{ top: flagsPos.top, left: flagsPos.left }}
+              className="fixed z-50 w-52 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl p-2 flex flex-col gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[11px] font-medium text-[#8a8a96] px-1 pb-1 border-b border-[#303036] tabular-nums">
+                Mask = {mask}
+              </div>
+              {options.map((opt) => {
+                const checked = (mask & opt.value) !== 0;
+                return (
+                  <label
+                    key={opt.name}
+                    className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-[#2a2a2f] cursor-pointer text-xs text-[#d4d4d8]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => {
+                        const nextMask = checked
+                          ? mask & ~opt.value
+                          : mask | opt.value;
+                        onChange({ kind: "int", value: nextMask });
+                      }}
+                      className="accent-[#5c85d6]"
+                    />
+                    <span className="flex-1 text-left">{opt.name}</span>
+                    <span className="text-[10px] font-mono tabular-nums text-[#71717a]">
+                      {opt.value}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>,
+            document.body
+          )}
+      </>
+    );
+  }
+
+  // 6. VECTOR2 / VECTOR2I
+  if (field.kind === "Vector2" || field.kind === "Vector2i") {
+    const isInt = field.kind === "Vector2i";
+    const x =
+      effective?.kind === "vector2" || effective?.kind === "vector2i"
+        ? effective.x
+        : 0;
+    const y =
+      effective?.kind === "vector2" || effective?.kind === "vector2i"
+        ? effective.y
+        : 0;
+    const vecInputCls = `w-full min-w-0 ${controlH} ${
+      compact ? "px-1" : "px-1.5"
+    } rounded bg-[#25252a] border border-[#33333b] focus:border-[#5c85d6] ${fontCls} font-mono tabular-nums text-left text-[#e4e4e7]`;
+
+    return (
+      <div className="flex items-center justify-start gap-1 w-full min-w-0">
+        <div className="flex items-center gap-0.5 flex-1 min-w-0">
+          <span
+            className={`${CELL_AUX_FONT_CLS} leading-none text-[#71717a] font-mono shrink-0 select-none`}
+          >
+            X
+          </span>
+          <DraftParsedInput
+            inputRefExternal={vecXRef}
+            value={x}
+            format={String}
+            parse={isInt ? parseStrictInt : parseStrictFloat}
+            inputMode={isInt ? "numeric" : "decimal"}
+            interceptTab={Boolean(gridManaged)}
+            deferFocusUntilSelected={compositeDefer}
+            onDeferSelectCell={onSelectCell}
+            onFocusEdit={() => {
+              onSelectCell?.();
+              onRequestEdit?.("edit");
+            }}
+            onEditComplete={
+              gridManaged
+                ? (action) => {
+                    if (action === "tab") {
+                      vecYRef.current?.focus({ preventScroll: true });
+                      return;
+                    }
+                    onEditComplete?.(action);
+                  }
+                : undefined
+            }
+            onCommit={(nx) => {
+              onChange(
+                isInt
+                  ? { kind: "vector2i", x: nx, y }
+                  : { kind: "vector2", x: nx, y }
+              );
+            }}
+            className={vecInputCls}
+          />
+        </div>
+        <div className="flex items-center gap-0.5 flex-1 min-w-0">
+          <span
+            className={`${CELL_AUX_FONT_CLS} leading-none text-[#71717a] font-mono shrink-0 select-none`}
+          >
+            Y
+          </span>
+          <DraftParsedInput
+            inputRefExternal={vecYRef}
+            value={y}
+            format={String}
+            parse={isInt ? parseStrictInt : parseStrictFloat}
+            inputMode={isInt ? "numeric" : "decimal"}
+            interceptTab={Boolean(gridManaged)}
+            deferFocusUntilSelected={compositeDefer}
+            onDeferSelectCell={onSelectCell}
+            onFocusEdit={() => {
+              onSelectCell?.();
+              onRequestEdit?.("edit");
+            }}
+            onEditComplete={
+              gridManaged
+                ? (action) => {
+                    if (action === "shift-tab") {
+                      vecXRef.current?.focus({ preventScroll: true });
+                      return;
+                    }
+                    onEditComplete?.(action);
+                  }
+                : undefined
+            }
+            onCommit={(ny) => {
+              onChange(
+                isInt
+                  ? { kind: "vector2i", x, y: ny }
+                  : { kind: "vector2", x, y: ny }
+              );
+            }}
+            className={vecInputCls}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // 7. COLOR
+  if (field.kind === "Color") {
+    const col =
+      effective?.kind === "color"
+        ? effective
+        : { kind: "color" as const, r: 1, g: 1, b: 1, a: 1 };
+    const hex = rgbaToHex(col.r, col.g, col.b);
+    return (
+      <div className="flex items-center justify-start gap-1 w-full min-w-0 overflow-hidden">
+        <label
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`relative ${
+            compact ? "w-4 h-4" : "w-5 h-5"
+          } rounded border border-[#45454f] shrink-0 cursor-pointer overflow-hidden`}
+        >
+          <span
+            className="block w-full h-full"
+            style={{
+              backgroundColor: `rgba(${Math.round(col.r * 255)}, ${Math.round(
+                col.g * 255
+              )}, ${Math.round(col.b * 255)}, ${col.a})`,
+            }}
+          />
+          <input
+            type="color"
+            value={hex}
+            onChange={(e) => {
+              const [r, g, b] = hexToRgb(e.target.value);
+              onChange({ kind: "color", r, g, b, a: col.a });
+            }}
+            className="absolute inset-0 opacity-0 cursor-pointer"
+          />
+        </label>
+        <DraftParsedInput<[number, number, number]>
+          inputRefExternal={colorHexRef}
+          value={[col.r, col.g, col.b]}
+          format={([r, g, b]) => rgbaToHex(r, g, b).toUpperCase()}
+          parse={parseStrictHexColor}
+          isEqual={(a, b) =>
+            rgbaToHex(a[0], a[1], a[2]) === rgbaToHex(b[0], b[1], b[2])
+          }
+          tooltip="Hex 色号（如 #FFFFFF）"
+          interceptTab={Boolean(gridManaged)}
+          deferFocusUntilSelected={compositeDefer}
+          onDeferSelectCell={onSelectCell}
+          onFocusEdit={() => {
+            onSelectCell?.();
+            onRequestEdit?.("edit");
+          }}
+          onEditComplete={
+            gridManaged
+              ? (action) => {
+                  if (action === "tab") {
+                    colorAlphaRef.current?.focus({ preventScroll: true });
+                    return;
+                  }
+                  onEditComplete?.(action);
+                }
+              : undefined
+          }
+          onCommit={([r, g, b]) =>
+            onChange({ kind: "color", r, g, b, a: col.a })
+          }
+          className={`flex-1 min-w-0 bg-transparent hover:bg-[#26262c] focus:bg-[#2a2a2f] border border-transparent focus:border-[#5c85d6] rounded px-1 ${fontCls} font-mono tabular-nums text-left text-[#d4d4d8] transition-colors ${controlH}`}
+        />
+        <DraftParsedInput
+          inputRefExternal={colorAlphaRef}
+          value={Number(col.a.toFixed(2))}
+          format={String}
+          parse={(raw) => parseStrictClampedFloat(raw, 0, 1)}
+          isEqual={(a, b) => Math.abs(a - b) < 1e-6}
+          inputMode="decimal"
+          tooltip="Alpha (0 ~ 1)"
+          interceptTab={Boolean(gridManaged)}
+          deferFocusUntilSelected={compositeDefer}
+          onDeferSelectCell={onSelectCell}
+          onFocusEdit={() => {
+            onSelectCell?.();
+            onRequestEdit?.("edit");
+          }}
+          onEditComplete={
+            gridManaged
+              ? (action) => {
+                  if (action === "shift-tab") {
+                    colorHexRef.current?.focus({ preventScroll: true });
+                    return;
+                  }
+                  onEditComplete?.(action);
+                }
+              : undefined
+          }
+          onCommit={(a) =>
+            onChange({
+              kind: "color",
+              r: col.r,
+              g: col.g,
+              b: col.b,
+              a,
+            })
+          }
+          className={`w-[3.1em] min-w-[30px] max-w-[46px] shrink-0 bg-[#2a2a2f] border border-[#36363e] rounded px-1 ${fontCls} font-mono tabular-nums text-left text-[#d4d4d8] focus:border-[#5c85d6] ${controlH}`}
+        />
+      </div>
+    );
+  }
+
+  // 8. @export_file
+  if (field.kind === "file") {
+    const curPath = effective?.kind === "string" ? effective.value : "";
+    return (
+      <ExtResourcePicker
+        projectRoot={projectRoot}
+        currentPath={curPath}
+        fileFilters={field.fileFilters}
+        index={index}
+        compact={compact}
+        controlHeightClass={controlH}
+        fontCls={fontCls}
+        triggerOpenToken={triggerOpenToken}
+        onTriggerClick={onSelectCell}
+        deferOpenUntilSelected={deferSubEdit}
+        onSelect={(resPath) =>
+          onChange({ kind: "string", value: resPath ?? "" })
+        }
+      />
+    );
+  }
+
+  // 9. EXT_RESOURCE
+  if (field.kind === "ext_resource") {
+    let curPath = "";
+    if (effective?.kind === "ext_resource") {
+      const ext = doc.extResources.find((e) => e.id === effective.id);
+      if (ext) curPath = ext.path;
+    }
+    return (
+      <ExtResourcePicker
+        projectRoot={projectRoot}
+        currentPath={curPath}
+        resourceType={field.resourceType}
+        index={index}
+        compact={compact}
+        controlHeightClass={controlH}
+        fontCls={fontCls}
+        triggerOpenToken={triggerOpenToken}
+        onTriggerClick={onSelectCell}
+        deferOpenUntilSelected={deferSubEdit}
+        onSelect={(resPath) => {
+          if (!resPath) {
+            onChange({ kind: "null" });
+            return;
+          }
+          const resType = inferExtResourceType(resPath, field.resourceType);
+          onChange((draftDoc) => {
+            const extId = ensureExtResource(draftDoc, resPath, resType, index);
+            return { kind: "ext_resource", id: extId };
+          });
+        }}
+      />
+    );
+  }
+
+  // 10. SINGLE SUB_RESOURCE
+  if (field.kind === "sub_resource") {
+    const twoFieldSpec =
+      compact && onMutateDoc ? getTwoFieldSubResourceSpec(field, index) : null;
+
+    if (twoFieldSpec && onMutateDoc) {
+      const sub =
+        effective?.kind === "sub_resource"
+          ? doc.subResources.find((s) => s.id === effective.id)
+          : undefined;
+
+      return (
+        <SingleTwoFieldInlineEditor
+          projectRoot={projectRoot}
+          field={field}
+          spec={twoFieldSpec}
+          sub={sub}
+          doc={doc}
+          index={index}
+          controlH={controlH}
+          rowDensity={rowDensity}
+          onMutateDoc={onMutateDoc}
+          onOpenSubResourceDrawer={onOpenSubResourceDrawer}
+          onSelectCell={onSelectCell}
+          deferSubEdit={compositeDefer}
+        />
+      );
+    }
+
+    let label = "";
+    let dotCls: string | null = null;
+    if (effective?.kind === "sub_resource") {
+      const sub = doc.subResources.find((s) => s.id === effective.id);
+      if (sub) {
+        const { className, summary } = summarizeSubResource(doc, sub, index);
+        label = summary ? `${className}: ${summary}` : className;
+        dotCls = mutedDotClass(className);
+      } else {
+        label = `SubResource(${effective.id})`;
+        dotCls = "bg-[#71717a]";
+      }
+    } else if (effective?.kind === "ext_resource") {
+      const ext = doc.extResources.find((e) => e.id === effective.id);
+      label = ext ? `${ext.path.split("/").pop()}` : `Ext(${effective.id})`;
+      dotCls = "bg-[#6ba587]";
+    }
+
+    if (!label) {
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+            onOpenSubResourceDrawer?.();
+          }}
+          className={`w-full flex items-center justify-end gap-1 rounded border border-transparent hover:border-[#34343c] hover:bg-[#25252a] ${controlH} px-1.5 opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity`}
+        >
+          <Plus className="w-3 h-3 text-[#71717a]" />
+          <ChevronRight className="w-3.5 h-3.5 text-[#71717a]" />
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
+          onOpenSubResourceDrawer?.();
+        }}
+        className={`w-full min-w-0 overflow-hidden flex items-center justify-between gap-1.5 rounded border ${fontCls} text-left transition-colors ${controlH} ${
+          compact ? "px-1.5" : "px-2"
+        } bg-[#25252a] border-[#35353d] text-[#d4d4d8] hover:border-[#4b4b56] hover:bg-[#2a2a31]`}
+      >
+        <span className="truncate flex items-center gap-1.5 min-w-0">
+          {dotCls && <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />}
+          <span className="truncate">{label}</span>
+        </span>
+        <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
+      </button>
+    );
+  }
+
+  // 11. ARRAY[SUB_RESOURCE]
+  if (field.kind === "array" && field.elementKind === "sub_resource") {
+    const items =
+      effective?.kind === "typed_array" || effective?.kind === "array"
+        ? effective.items
+        : [];
+
+    const twoFieldSpec =
+      compact && onMutateDoc ? getTwoFieldSubResourceSpec(field, index) : null;
+
+    if (twoFieldSpec && onMutateDoc) {
+      return (
+        <TwoFieldInlineArrayEditor
+          projectRoot={projectRoot}
+          field={field}
+          spec={twoFieldSpec}
+          items={items}
+          doc={doc}
+          index={index}
+          controlH={controlH}
+          rowDensity={rowDensity}
+          onMutateDoc={onMutateDoc}
+          onOpenSubResourceDrawer={onOpenSubResourceDrawer}
+          onSelectCell={onSelectCell}
+          deferSubEdit={compositeDefer}
+        />
+      );
+    }
+
+    if (items.length === 0) {
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+            onOpenSubResourceDrawer?.();
+          }}
+          className={`w-full ${controlH} flex items-center justify-end gap-1 px-1.5 rounded border border-transparent hover:border-[#383842] hover:bg-[#25252b] opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity`}
+        >
+          <Plus className="w-3 h-3 text-[#71717a]" />
+          <ChevronRight className="w-3.5 h-3.5 text-[#71717a]" />
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
+          onOpenSubResourceDrawer?.();
+        }}
+        className={`w-full ${controlH} flex items-center justify-start gap-1 px-1.5 rounded border border-transparent hover:border-[#383842] hover:bg-[#25252b] transition-colors overflow-hidden text-left`}
+      >
+        <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+          <span
+            className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+          >
+            {items.length}
+          </span>
+          {items.slice(0, 2).map((item, idx) => {
+            if (item.kind === "sub_resource") {
+              const sub = doc.subResources.find((s) => s.id === item.id);
+              const info = sub
+                ? summarizeSubResource(doc, sub, index)
+                : { className: "Sub", summary: item.id };
+              const shortCls = shortenClassNameForChip(info.className);
+              return (
+                <span
+                  key={idx}
+                  data-tooltip={`${info.className}${
+                    info.summary ? ": " + info.summary : ""
+                  }`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[140px]`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${mutedDotClass(
+                      info.className
+                    )}`}
+                  />
+                  <span className="truncate">
+                    {info.summary
+                      ? `${shortCls}: ${info.summary}`
+                      : info.className}
+                  </span>
+                </span>
+              );
+            }
+            if (item.kind === "ext_resource") {
+              const ext = doc.extResources.find((e) => e.id === item.id);
+              const short = ext?.path.split("/").pop() ?? item.id;
+              return (
+                <span
+                  key={idx}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[120px]`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
+                  <span className="truncate">{short}</span>
+                </span>
+              );
+            }
+            return null;
+          })}
+          {items.length > 2 && (
+            <span
+              className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+            >
+              +{items.length - 2}
+            </span>
+          )}
+        </div>
+        <ChevronRight className="w-3.5 h-3.5 text-[#71717a] shrink-0 ml-auto" />
+      </button>
+    );
+  }
+
+  // 12. ARRAY[ENUM / STRING / INT / FLOAT / VECTOR2I] (anchored + path picker + Pointer Events reorder)
+  if (
+    field.kind === "array" &&
+    (field.elementKind === "enum" ||
+      field.elementKind === "String" ||
+      field.elementKind === "int" ||
+      field.elementKind === "float" ||
+      field.elementKind === "Vector2i")
+  ) {
+    const items =
+      effective?.kind === "typed_array" || effective?.kind === "array"
+        ? effective.items
+        : [];
+    const updateItems = (nextItems: TresValue[]) => {
+      const elemName =
+        field.elementKind === "enum"
+          ? "int"
+          : field.elementRawType || "Variant";
+      onChange({
+        kind: "typed_array",
+        elementType: { kind: "builtin", name: elemName },
+        items: nextItems,
+      });
+    };
+
+    return (
+      <PrimitiveOrPathArrayEditor
+        field={field}
+        items={items}
+        index={index}
+        columnSamplePaths={columnSamplePaths}
+        compact={compact}
+        controlH={controlH}
+        fontCls={fontCls}
+        triggerOpenToken={triggerOpenToken}
+        onTriggerClick={onSelectCell}
+        onUpdateItems={updateItems}
+      />
+    );
+  }
+
+  // 13. READONLY COMPLEX BUILT-IN TYPES
+  if (!effective || effective.kind === "null") {
+    return <div className={controlH} />;
+  }
+  if (
+    (effective.kind === "typed_array" || effective.kind === "array") &&
+    effective.items.length === 0
+  ) {
+    return <div className={controlH} />;
+  }
+
+  let readonlyLabel = field.rawType || "只读";
+  if (effective.kind === "sub_resource") {
+    const sub = doc.subResources.find((s) => s.id === effective.id);
+    readonlyLabel = sub ? sub.type : `SubResource(${effective.id})`;
+  } else if (effective.kind === "typed_array" || effective.kind === "array") {
+    readonlyLabel = `${field.rawType} [${effective.items.length}]`;
+  } else if (effective.kind === "dict") {
+    readonlyLabel = `${field.rawType} {${effective.entries.length}}`;
+  }
+
+  return (
+    <div
+      className={`w-full min-w-0 flex items-center justify-start gap-1.5 px-1.5 rounded bg-[#232328] border border-[#303036] ${CELL_CHIP_FONT_CLS} text-[#8a8a96] select-none truncate ${controlH}`}
+    >
+      <Lock className="w-3 h-3 shrink-0 text-[#71717a]" />
+      <span className="truncate">{readonlyLabel}</span>
+    </div>
+  );
+};

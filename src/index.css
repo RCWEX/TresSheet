@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #18181b;
+    color: #e4e4e7;
+    font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+
+  button:focus,
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+  }
+}
+
+/* Understated thin-looking scrollbars with generous 13px hit area & hover thickening */
+::-webkit-scrollbar {
+  width: 13px;
+  height: 13px;
+}
+::-webkit-scrollbar-track {
+  background: #18181b;
+}
+::-webkit-scrollbar-thumb {
+  background-color: #3a3a43;
+  background-clip: content-box;
+  border: 4px solid transparent;
+  border-radius: 9999px;
+  min-width: 36px;
+  min-height: 36px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: #555563;
+  border: 2px solid transparent;
+}
+::-webkit-scrollbar-thumb:active {
+  background-color: #6a6a7b;
+  border: 2px solid transparent;
+}
+::-webkit-scrollbar-corner {
+  background: #18181b;
+}
+
+/* Clean numeric inputs */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle neutral checkerboard for transparent Texture2D previews */
+.ts-checkerboard {
+  background-color: #232328;
+  background-image:
+    linear-gradient(45deg, #2e2e35 25%, transparent 25%),
+    linear-gradient(-45deg, #2e2e35 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2e2e35 75%),
+    linear-gradient(-45deg, transparent 75%, #2e2e35 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+.ts-checkerboard-lg {
+  background-color: #202025;
+  background-image:
+    linear-gradient(45deg, #2b2b32 25%, transparent 25%),
+    linear-gradient(-45deg, #2b2b32 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2b2b32 75%),
+    linear-gradient(-45deg, transparent 75%, #2b2b32 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+@keyframes ts-copy-source-flash {
+  0% {
+    background-color: rgba(52, 211, 153, 0.24);
+    border-color: rgba(110, 231, 183, 0.98);
+  }
+  100% {
+    background-color: rgba(52, 211, 153, 0.07);
+    border-color: rgba(52, 211, 153, 0.82);
+  }
+}
+
+.ts-copy-source-overlay {
+  background-color: rgba(52, 211, 153, 0.07);
+  border-color: rgba(52, 211, 153, 0.82);
+}
+
+.ts-copy-source-flash {
+  animation: ts-copy-source-flash 190ms ease-out;
+}

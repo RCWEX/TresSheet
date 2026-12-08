@@ -1,0 +1,3890 @@
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronDown,
+  ChevronRight,
+  ClipboardCopy,
+  ClipboardPaste,
+  Columns3,
+  Copy,
+  CopyPlus,
+  FileCode2,
+  Folder,
+  Pencil,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
+import {
+  GdClassDef,
+  GdFieldDef,
+  GdProjectIndex,
+  TresDocument,
+  TresValue,
+} from "../godot/types";
+import {
+  cloneTresDocument,
+  createSubResourceForClass,
+  getTwoFieldSubResourceSpec,
+  resolveRootResourceClass,
+  setPropertyInList,
+} from "../godot/subResourceOps";
+import {
+  BatchPasteRowUpdate,
+  BatchPasteTargetCell,
+  CellClipboardEntry,
+  copyCellToClipboard,
+  executeBatchPaste,
+  GridClipboardPayload,
+} from "../godot/cellClipboard";
+import {
+  BatchResetTargetCell,
+  executeBatchReset,
+} from "../godot/cellReset";
+import { isEditableContextMenuTarget } from "../utils/editableTarget";
+import {
+  analyzeRectangularSelection,
+  CellCoord,
+  cellKeyOf,
+  computeRectSelectionKeys,
+  fromVisualPos,
+  getRegionEdgeFlags,
+  getVisualGridDimensions,
+  parseCellKey,
+  toVisualPos,
+} from "../utils/gridSelection";
+import {
+  ColWidthPreset,
+  DisplaySettings,
+  LoadedTresRow,
+  RowDensity,
+  TableViewMode,
+} from "../types/workspace";
+import {
+  CellEditCompleteAction,
+  CellEditor,
+  CellEditRequest,
+  CellValueUpdater,
+} from "./CellEditor";
+import { usePointerAxisReorder } from "../hooks/usePointerListReorder";
+import {
+  ContextMenu,
+  ContextMenuHeader,
+  ContextMenuItem,
+  ContextMenuSeparator,
+} from "./ContextMenu";
+import {
+  matchesFieldSearchItem,
+  parseFieldSearch,
+} from "../utils/fieldSearch";
+import { fieldTooltipAttrs } from "../utils/tooltipAttrs";
+
+interface DataGridProps {
+  projectRoot: string | null;
+  sheetId: string;
+  viewMode: TableViewMode;
+  displaySettings: DisplaySettings;
+  fieldAliases: Record<string, Record<string, string>>;
+  groupAliases: Record<string, Record<string, string>>;
+  fileSearchQuery: string;
+  fieldSearchQuery: string;
+  fieldSearchGroupOnly: boolean;
+  baseClass: GdClassDef;
+  rows: LoadedTresRow[];
+  index: GdProjectIndex;
+  columnWidths: Record<string, number>;
+  collapsedGroups: Record<string, boolean>;
+  selectedDrawerCell: { rowResPath: string; fieldName: string } | null;
+  disableKeyboardScroll?: boolean;
+  onColumnWidthChange: (colKey: string, width: number) => void;
+  onReorderRows: (fromResPath: string, toResPath: string) => void;
+  onToggleGroup: (groupKey: string) => void;
+  onSetFieldAlias: (
+    definedInClass: string,
+    fieldName: string,
+    alias: string
+  ) => void;
+  onSetGroupAlias: (
+    className: string,
+    rawGroupName: string,
+    customName: string
+  ) => void;
+  onUpdateRowDoc: (
+    rowResPath: string,
+    nextDoc: TresDocument,
+    dirtyFieldName: string
+  ) => void;
+  onBatchUpdateRowDocs?: (updates: BatchPasteRowUpdate[]) => void;
+  onOpenSubResourceDrawer: (rowResPath: string, fieldName: string) => void;
+  onSelectNonSubResource: () => void;
+  onCloneRow: (row: LoadedTresRow) => void;
+  onCopyFullTres: (row: LoadedTresRow) => void;
+  onRevertRow: (row: LoadedTresRow) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
+  /** Optional App-level structured cell clipboard ref (persists across sheets) */
+  cellClipboardRef?: React.MutableRefObject<GridClipboardPayload | null>;
+  /** Registers a synchronous commit function so global Ctrl+S commits any active cell edit before saving */
+  onRegisterCommitActiveCell?: (commitFn: (() => void) | null) => void;
+}
+
+interface FieldItem {
+  key: string;
+  groupName: string;
+  field: GdFieldDef;
+  parentSubField?: GdFieldDef;
+  defaultWidth: number;
+}
+
+interface CellEditSession extends CellCoord, CellEditRequest {}
+
+function isDirectTypeEditableField(field: GdFieldDef): boolean {
+  return (
+    field.kind === "int" ||
+    field.kind === "float" ||
+    field.kind === "String" ||
+    field.kind === "StringName"
+  );
+}
+
+function isCompositeFocusableField(field: GdFieldDef): boolean {
+  return (
+    field.kind === "Vector2" ||
+    field.kind === "Vector2i" ||
+    field.kind === "Color"
+  );
+}
+
+function isSpaceTriggerPopoverField(field: GdFieldDef): boolean {
+  return (
+    field.kind === "enum" ||
+    field.kind === "flags" ||
+    field.kind === "file" ||
+    field.kind === "ext_resource" ||
+    (field.kind === "array" &&
+      (field.elementKind === "enum" ||
+        field.elementKind === "String" ||
+        field.elementKind === "int" ||
+        field.elementKind === "float" ||
+        field.elementKind === "Vector2i"))
+  );
+}
+
+function getFileColDefaultWidth(preset: ColWidthPreset): number {
+  switch (preset) {
+    case "compact":
+      return 134;
+    case "wide":
+      return 222;
+    default:
+      return 172;
+  }
+}
+
+function getColPresetMultiplier(preset: ColWidthPreset): number {
+  switch (preset) {
+    case "compact":
+      return 0.64;
+    case "wide":
+      return 1.0;
+    default:
+      return 0.82;
+  }
+}
+
+function getDefaultFieldWidth(field: GdFieldDef, preset: ColWidthPreset): number {
+  let base = 148;
+  let minFloor = 72;
+  switch (field.kind) {
+    case "bool":
+      base = 92;
+      minFloor = 72;
+      break;
+    case "int":
+    case "float":
+      base = 110;
+      minFloor = 72;
+      break;
+    case "enum":
+      base = 155;
+      minFloor = 96;
+      break;
+    case "Vector2":
+    case "Vector2i":
+      base = 155;
+      minFloor = 104;
+      break;
+    case "Color":
+      base = 150;
+      minFloor = 108;
+      break;
+    case "String":
+    case "StringName":
+      base = field.multiline ? 220 : 170;
+      minFloor = 96;
+      break;
+    case "ext_resource":
+    case "file":
+      base = 190;
+      minFloor = 112;
+      break;
+    case "sub_resource":
+      base = 210;
+      minFloor = 120;
+      break;
+    case "array":
+      base = field.elementKind === "sub_resource" ? 250 : 185;
+      minFloor = field.elementKind === "sub_resource" ? 136 : 112;
+      break;
+    default:
+      base = 145;
+      minFloor = 88;
+  }
+  return Math.max(minFloor, Math.round(base * getColPresetMultiplier(preset)));
+}
+
+function getDensityPadding(density: RowDensity): {
+  cellPy: string;
+  labelPy: string;
+  groupPy: string;
+} {
+  switch (density) {
+    case "compact":
+      return { cellPy: "py-[2px]", labelPy: "py-[2px]", groupPy: "py-[3px]" };
+    case "relaxed":
+      return { cellPy: "py-[7px]", labelPy: "py-[7px]", groupPy: "py-[7px]" };
+    default:
+      return { cellPy: "py-[4px]", labelPy: "py-[4px]", groupPy: "py-[5px]" };
+  }
+}
+
+function splitFileNameExt(fileName: string): { stem: string; ext: string } {
+  if (fileName.toLowerCase().endsWith(".tres")) {
+    return {
+      stem: fileName.slice(0, -5),
+      ext: fileName.slice(-5),
+    };
+  }
+  return { stem: fileName, ext: "" };
+}
+
+export const DataGrid: React.FC<DataGridProps> = ({
+  projectRoot,
+  sheetId,
+  viewMode,
+  displaySettings,
+  fieldAliases,
+  groupAliases,
+  fileSearchQuery,
+  fieldSearchQuery,
+  fieldSearchGroupOnly,
+  baseClass,
+  rows,
+  index,
+  columnWidths,
+  collapsedGroups,
+  selectedDrawerCell,
+  disableKeyboardScroll = false,
+  onColumnWidthChange,
+  onReorderRows,
+  onToggleGroup,
+  onSetFieldAlias,
+  onSetGroupAlias,
+  onUpdateRowDoc,
+  onBatchUpdateRowDocs,
+  onOpenSubResourceDrawer,
+  onSelectNonSubResource,
+  onCloneRow,
+  onCopyFullTres,
+  onRevertRow,
+  onNotify,
+  cellClipboardRef,
+  onRegisterCommitActiveCell,
+}) => {
+  const [flattenedFields, setFlattenedFields] = useState<Record<string, boolean>>({});
+  const [selectedCell, setSelectedCell] = useState<CellCoord | null>(null);
+  const [selectionAnchor, setSelectionAnchor] = useState<CellCoord | null>(null);
+  const [selectionCursor, setSelectionCursor] = useState<CellCoord | null>(null);
+  const [selectedCellKeys, setSelectedCellKeys] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [editingCell, setEditingCell] = useState<CellEditSession | null>(null);
+  const [copiedSource, setCopiedSource] = useState<{
+    keys: Set<string>;
+    flashToken: number;
+  } | null>(null);
+  const localClipboardRef = useRef<GridClipboardPayload | null>(null);
+  const activeClipboardRef = cellClipboardRef ?? localClipboardRef;
+  const editTokenRef = useRef(1);
+  const dragSelectCleanupRef = useRef<(() => void) | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const cellRefs = useRef<Map<string, HTMLTableCellElement>>(new Map());
+  const theadRef = useRef<HTMLTableSectionElement>(null);
+
+  // Row / file right-click context menu
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    row: LoadedTresRow;
+  } | null>(null);
+
+  // Field / Group right-click context menus & inline custom name editing
+  const [fieldContextMenu, setFieldContextMenu] = useState<{
+    x: number;
+    y: number;
+    field: GdFieldDef;
+    currentAlias: string;
+  } | null>(null);
+  const [groupContextMenu, setGroupContextMenu] = useState<{
+    x: number;
+    y: number;
+    rawGroupName: string;
+    currentCustomName: string;
+  } | null>(null);
+  const [cellContextMenu, setCellContextMenu] = useState<{
+    x: number;
+    y: number;
+    rowResPath: string;
+    fieldKey: string;
+  } | null>(null);
+  const [editingAlias, setEditingAlias] = useState<{
+    fieldKey: string;
+    definedIn: string;
+    fieldName: string;
+    draft: string;
+  } | null>(null);
+  const [editingGroupName, setEditingGroupName] = useState<{
+    rawGroupName: string;
+    draft: string;
+  } | null>(null);
+  const groupClickTimerRef = useRef<number | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [isScrolledX, setIsScrolledX] = useState(false);
+  const [isScrolledY, setIsScrolledY] = useState(false);
+
+  const handleGridScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const scrolledX = e.currentTarget.scrollLeft > 0;
+    const scrolledY = e.currentTarget.scrollTop > 0;
+    setIsScrolledX((prev) => (prev === scrolledX ? prev : scrolledX));
+    setIsScrolledY((prev) => (prev === scrolledY ? prev : scrolledY));
+    setContextMenu((prev) => (prev ? null : prev));
+    setFieldContextMenu((prev) => (prev ? null : prev));
+    setGroupContextMenu((prev) => (prev ? null : prev));
+    setCellContextMenu((prev) => (prev ? null : prev));
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    const scrolledX = (el?.scrollLeft ?? 0) > 0;
+    const scrolledY = (el?.scrollTop ?? 0) > 0;
+    setIsScrolledX((prev) => (prev === scrolledX ? prev : scrolledX));
+    setIsScrolledY((prev) => (prev === scrolledY ? prev : scrolledY));
+  }, [sheetId, viewMode]);
+
+  // 1. Shift + Mouse Wheel horizontal scrolling (non-passive so preventDefault works cleanly)
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.shiftKey) return;
+      let delta =
+        Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+      if (e.deltaMode === 1) delta *= 28;
+      else if (e.deltaMode === 2) delta *= el.clientWidth * 0.8;
+      e.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [viewMode]);
+
+  // 2. Middle mouse button drag-to-pan viewport
+  const middlePanCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      middlePanCleanupRef.current?.();
+      middlePanCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleMiddleDragStart = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 1) return;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      e.preventDefault();
+      middlePanCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startScrollLeft = el.scrollLeft;
+      const startScrollTop = el.scrollTop;
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = "grabbing";
+      document.body.style.userSelect = "none";
+
+      const onMove = (me: MouseEvent) => {
+        el.scrollLeft = startScrollLeft - (me.clientX - startX);
+        el.scrollTop = startScrollTop - (me.clientY - startY);
+      };
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        middlePanCleanupRef.current = null;
+      };
+      middlePanCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    []
+  );
+
+  // 3. Smooth frame-1 rAF arrow-key fine-grained scrolling (no initial jump, no hold delay, gentle damping)
+  // Automatically yields to cell navigation while any cell is in Selected state; resumes immediately after Esc.
+  const keyboardScrollDisabledRef = useRef(false);
+  keyboardScrollDisabledRef.current =
+    disableKeyboardScroll ||
+    !!selectedCell ||
+    selectedCellKeys.size > 0 ||
+    !!contextMenu ||
+    !!fieldContextMenu ||
+    !!groupContextMenu ||
+    !!cellContextMenu ||
+    !!editingAlias ||
+    !!editingGroupName;
+
+  useEffect(() => {
+    const ARROW_KEYS = new Set([
+      "ArrowUp",
+      "ArrowDown",
+      "ArrowLeft",
+      "ArrowRight",
+    ]);
+    const MAX_SPEED_X = 460; // px/s — gentle, precise horizontal pan
+    const MAX_SPEED_Y = 440; // px/s — gentle, precise vertical pan
+    const ACCEL_RATE = 18; // exponential ramp-in rate (1/s)
+    const DECEL_RATE = 16; // soft exponential damping tail (1/s)
+    const STOP_EPSILON = 4; // px/s cutoff
+
+    const heldKeys = new Set<string>();
+    let vx = 0;
+    let vy = 0;
+    let carryX = 0;
+    let carryY = 0;
+    let rafId: number | null = null;
+    let lastFrameTs = 0;
+
+    const shouldBlockArrowScroll = (e: KeyboardEvent): boolean => {
+      if (keyboardScrollDisabledRef.current) return true;
+      if (e.ctrlKey || e.metaKey || e.altKey) return true;
+      if (e.defaultPrevented || e.isComposing) return true;
+
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        const tag = active.tagName.toUpperCase();
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          active.isContentEditable
+        ) {
+          return true;
+        }
+        if (
+          active.closest(
+            '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [role="combobox"], [data-popover-open="true"]'
+          )
+        ) {
+          return true;
+        }
+      }
+
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [data-popover-open="true"]'
+        )
+      ) {
+        return true;
+      }
+
+      return false;
+    };
+
+    const hardStop = () => {
+      heldKeys.clear();
+      vx = 0;
+      vy = 0;
+      carryX = 0;
+      carryY = 0;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const tick = (now: number) => {
+      if (keyboardScrollDisabledRef.current) {
+        hardStop();
+        return;
+      }
+
+      const el = scrollContainerRef.current;
+      if (!el) {
+        hardStop();
+        return;
+      }
+
+      const dt =
+        lastFrameTs > 0
+          ? Math.min(0.05, Math.max(0.001, (now - lastFrameTs) / 1000))
+          : 1 / 60;
+      lastFrameTs = now;
+
+      let inputX =
+        (heldKeys.has("ArrowRight") ? 1 : 0) -
+        (heldKeys.has("ArrowLeft") ? 1 : 0);
+      let inputY =
+        (heldKeys.has("ArrowDown") ? 1 : 0) -
+        (heldKeys.has("ArrowUp") ? 1 : 0);
+
+      if (inputX !== 0 && inputY !== 0) {
+        inputX *= Math.SQRT1_2;
+        inputY *= Math.SQRT1_2;
+      }
+
+      const targetVx = inputX * MAX_SPEED_X;
+      const targetVy = inputY * MAX_SPEED_Y;
+
+      const alphaX = 1 - Math.exp(-(targetVx !== 0 ? ACCEL_RATE : DECEL_RATE) * dt);
+      const alphaY = 1 - Math.exp(-(targetVy !== 0 ? ACCEL_RATE : DECEL_RATE) * dt);
+
+      vx += (targetVx - vx) * alphaX;
+      vy += (targetVy - vy) * alphaY;
+
+      if (targetVx === 0 && Math.abs(vx) < STOP_EPSILON) {
+        vx = 0;
+        carryX = 0;
+      }
+      if (targetVy === 0 && Math.abs(vy) < STOP_EPSILON) {
+        vy = 0;
+        carryY = 0;
+      }
+
+      if (vx !== 0) {
+        carryX += vx * dt;
+        const stepX = Math.trunc(carryX);
+        if (stepX !== 0) {
+          const prevLeft = el.scrollLeft;
+          el.scrollLeft += stepX;
+          carryX -= stepX;
+          if (el.scrollLeft === prevLeft) {
+            vx = 0;
+            carryX = 0;
+          }
+        }
+      }
+
+      if (vy !== 0) {
+        carryY += vy * dt;
+        const stepY = Math.trunc(carryY);
+        if (stepY !== 0) {
+          const prevTop = el.scrollTop;
+          el.scrollTop += stepY;
+          carryY -= stepY;
+          if (el.scrollTop === prevTop) {
+            vy = 0;
+            carryY = 0;
+          }
+        }
+      }
+
+      if (heldKeys.size > 0 || vx !== 0 || vy !== 0) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!ARROW_KEYS.has(e.key)) return;
+      if (shouldBlockArrowScroll(e)) {
+        hardStop();
+        return;
+      }
+      if (!scrollContainerRef.current) return;
+
+      // Always prevent native WebView2 arrow scrolling (including repeats) to avoid double-scroll jitter
+      e.preventDefault();
+
+      if (!heldKeys.has(e.key)) {
+        heldKeys.add(e.key);
+        if (rafId === null) {
+          lastFrameTs = performance.now();
+          rafId = window.requestAnimationFrame(tick);
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!ARROW_KEYS.has(e.key)) return;
+      heldKeys.delete(e.key);
+    };
+
+    const onVisibilityOrBlur = () => hardStop();
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onVisibilityOrBlur);
+    document.addEventListener("visibilitychange", onVisibilityOrBlur);
+    return () => {
+      hardStop();
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onVisibilityOrBlur);
+      document.removeEventListener("visibilitychange", onVisibilityOrBlur);
+    };
+  }, []);
+
+  const densityPad = getDensityPadding(displaySettings.rowDensity);
+  const fontCls = "text-[length:var(--ts-font-size,12px)]";
+  const propColWidth = columnWidths["__prop_col__"] ?? 232;
+
+  const fileReorder = usePointerAxisReorder({
+    itemCount: rows.length,
+    axis: viewMode === "transposed" ? "horizontal" : "vertical",
+    thresholdPx: 5,
+    scrollContainerRef,
+    leadingOffsetPx: viewMode === "transposed" ? propColWidth : 64,
+    onReorder: (fromIdx, toIdx) => {
+      const fromRow = rows[fromIdx];
+      const toRow = rows[toIdx];
+      if (fromRow && toRow && fromRow.resPath !== toRow.resPath) {
+        onReorderRows(fromRow.resPath, toRow.resPath);
+      }
+    },
+  });
+
+  const frozenRightShadowCls = isScrolledX
+    ? "after:content-[''] after:pointer-events-none after:absolute after:top-0 after:-bottom-px after:-right-[10px] after:w-[10px] after:bg-gradient-to-r after:from-black/35 after:to-transparent"
+    : "";
+  const frozenBottomShadowCls = isScrolledY
+    ? "before:content-[''] before:pointer-events-none before:absolute before:left-0 before:right-0 before:-bottom-[10px] before:h-[10px] before:bg-gradient-to-b before:from-black/35 before:to-transparent"
+    : "";
+
+  const frozenRightEdgeCls = `${
+    isScrolledX
+      ? "border-r border-[#464654] shadow-[inset_-1px_0_0_#464654]"
+      : "border-r border-[#3b3b45] shadow-[inset_-1px_0_0_#3b3b45]"
+  } ${frozenRightShadowCls}`;
+
+  const frozenBottomEdgeCls = `${
+    isScrolledY
+      ? "border-b border-[#464654] shadow-[inset_0_-1px_0_#464654]"
+      : "border-b border-[#3b3b45] shadow-[inset_0_-1px_0_#3b3b45]"
+  } ${frozenBottomShadowCls}`;
+
+  const frozenCornerInsetCls =
+    isScrolledX && isScrolledY
+      ? "border-r border-b border-[#464654] shadow-[inset_-1px_0_0_#464654,inset_0_-1px_0_#464654]"
+      : isScrolledX
+      ? "border-r border-[#464654] border-b border-b-[#3b3b45] shadow-[inset_-1px_0_0_#464654,inset_0_-1px_0_#3b3b45]"
+      : isScrolledY
+      ? "border-r border-[#3b3b45] border-b border-b-[#464654] shadow-[inset_-1px_0_0_#3b3b45,inset_0_-1px_0_#464654]"
+      : "border-r border-b border-[#3b3b45] shadow-[inset_-1px_0_0_#3b3b45,inset_0_-1px_0_#3b3b45]";
+
+  const frozenCornerEdgeCls = `${frozenCornerInsetCls} ${frozenRightShadowCls} ${frozenBottomShadowCls}`;
+
+  const getAlias = useCallback(
+    (field: GdFieldDef): string => {
+      return (
+        fieldAliases[field.definedIn]?.[field.name] ??
+        fieldAliases[baseClass.className]?.[field.name] ??
+        ""
+      );
+    },
+    [fieldAliases, baseClass.className]
+  );
+
+  const getGroupCustomName = useCallback(
+    (rawGroupName: string): string => {
+      if (!rawGroupName) return "";
+      return groupAliases[baseClass.className]?.[rawGroupName] ?? "";
+    },
+    [groupAliases, baseClass.className]
+  );
+
+  // Sample res:// paths per Array[String] field across all rows (so empty cells still recognize path arrays)
+  const columnSamplePathsByField = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const row of rows) {
+      for (const prop of row.doc.resource.properties) {
+        if (
+          prop.value.kind === "typed_array" ||
+          prop.value.kind === "array"
+        ) {
+          for (const it of prop.value.items) {
+            if (it.kind === "string" && it.value.startsWith("res://")) {
+              if (!map[prop.key]) map[prop.key] = [];
+              if (map[prop.key].length < 8) map[prop.key].push(it.value);
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }, [rows]);
+
+  // Merge fields from baseClass + any subclass fields present in loaded rows
+  const allSheetFields = useMemo(() => {
+    const merged: GdFieldDef[] = [...baseClass.allFields];
+    const seen = new Set(merged.map((f) => f.name));
+    for (const row of rows) {
+      const cls = resolveRootResourceClass(row.doc, index);
+      if (cls && cls.className !== baseClass.className) {
+        for (const f of cls.allFields) {
+          if (!seen.has(f.name)) {
+            seen.add(f.name);
+            merged.push(f);
+          }
+        }
+      }
+    }
+    return merged;
+  }, [baseClass, rows, index]);
+
+  const parsedFieldSearch = useMemo(
+    () => parseFieldSearch(fieldSearchQuery, fieldSearchGroupOnly),
+    [fieldSearchQuery, fieldSearchGroupOnly]
+  );
+
+  // Expand single SubResource fields when flattened + strict property/group filter (zero auto-fallback)
+  const fieldItems = useMemo<FieldItem[]>(() => {
+    const rawList: FieldItem[] = [];
+    for (const f of allSheetFields) {
+      const groupParts = [f.category, f.group].filter(Boolean);
+      // Ungrouped top-level fields keep empty groupName (no virtual "基础字段" header)
+      const groupName = groupParts.length > 0 ? groupParts.join(" / ") : "";
+
+      if (
+        f.kind === "sub_resource" &&
+        flattenedFields[f.name] &&
+        f.resourceType &&
+        index.classes[f.resourceType] &&
+        index.classes[f.resourceType].allFields.length > 0
+      ) {
+        const subCls = index.classes[f.resourceType];
+        for (const sf of subCls.allFields) {
+          rawList.push({
+            key: `${f.name}.${sf.name}`,
+            groupName: groupName ? `${groupName} › ${f.name}` : f.name,
+            field: sf,
+            parentSubField: f,
+            defaultWidth: getDefaultFieldWidth(sf, displaySettings.defaultColWidth),
+          });
+        }
+      } else {
+        rawList.push({
+          key: f.name,
+          groupName,
+          field: f,
+          defaultWidth: getDefaultFieldWidth(f, displaySettings.defaultColWidth),
+        });
+      }
+    }
+
+    if (!parsedFieldSearch.isActive) return rawList;
+
+    return rawList.filter((item) =>
+      matchesFieldSearchItem(
+        {
+          key: item.key,
+          fieldName: item.field.name,
+          fieldAlias: getAlias(item.field),
+          groupName: item.groupName,
+          groupAlias: getGroupCustomName(item.groupName),
+        },
+        parsedFieldSearch
+      )
+    );
+  }, [
+    allSheetFields,
+    flattenedFields,
+    index,
+    displaySettings.defaultColWidth,
+    parsedFieldSearch,
+    getAlias,
+    getGroupCustomName,
+  ]);
+
+  // Group field items contiguously (auto-expand matched groups while filtering)
+  const fieldGroups = useMemo(() => {
+    const groups: {
+      groupKey: string;
+      label: string;
+      items: FieldItem[];
+      collapsed: boolean;
+    }[] = [];
+    for (const item of fieldItems) {
+      const last = groups[groups.length - 1];
+      if (last && last.label === item.groupName) {
+        last.items.push(item);
+      } else {
+        const groupKey = `${sheetId}::${item.groupName || "__ungrouped__"}`;
+        groups.push({
+          groupKey,
+          label: item.groupName,
+          items: [item],
+          collapsed: parsedFieldSearch.isActive
+            ? false
+            : item.groupName
+            ? !!collapsedGroups[groupKey]
+            : false,
+        });
+      }
+    }
+    return groups;
+  }, [fieldItems, collapsedGroups, sheetId, parsedFieldSearch.isActive]);
+
+  const startResize = useCallback(
+    (colKey: string, initialWidth: number, e: React.MouseEvent) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const onMove = (me: MouseEvent) => {
+        const nextW = Math.max(
+          72,
+          Math.min(540, initialWidth + (me.clientX - startX))
+        );
+        onColumnWidthChange(colKey, nextW);
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [onColumnWidthChange]
+  );
+
+  useEffect(() => {
+    if (
+      !contextMenu &&
+      !fieldContextMenu &&
+      !groupContextMenu &&
+      !cellContextMenu
+    ) {
+      return;
+    }
+    const close = () => {
+      setContextMenu(null);
+      setFieldContextMenu(null);
+      setGroupContextMenu(null);
+      setCellContextMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("blur", close);
+    };
+  }, [contextMenu, fieldContextMenu, groupContextMenu, cellContextMenu]);
+
+  // Flat ordered list of currently visible (non-collapsed) field items for grid navigation
+  const visibleFieldItems = useMemo<FieldItem[]>(() => {
+    const list: FieldItem[] = [];
+    for (const g of fieldGroups) {
+      if (!g.collapsed) {
+        for (const it of g.items) list.push(it);
+      }
+    }
+    return list;
+  }, [fieldGroups]);
+
+  const rowResPaths = useMemo(() => rows.map((r) => r.resPath), [rows]);
+  const visibleFieldKeys = useMemo(
+    () => visibleFieldItems.map((f) => f.key),
+    [visibleFieldItems]
+  );
+
+  const rowIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    rows.forEach((r, i) => map.set(r.resPath, i));
+    return map;
+  }, [rows]);
+
+  const visibleFieldIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    visibleFieldItems.forEach((f, i) => map.set(f.key, i));
+    return map;
+  }, [visibleFieldItems]);
+
+  // Clear selection & copy highlight when switching sheets
+  useEffect(() => {
+    setSelectedCell(null);
+    setSelectionAnchor(null);
+    setSelectionCursor(null);
+    setSelectedCellKeys(new Set());
+    setEditingCell(null);
+    setCopiedSource(null);
+  }, [sheetId]);
+
+  // Exit active edit session & copy highlight when switching viewMode, but preserve selection
+  useEffect(() => {
+    setEditingCell(null);
+    setCopiedSource(null);
+  }, [viewMode]);
+
+  // Prune selection & copy highlight if rows/fields disappear due to search, filter, or group collapse
+  useEffect(() => {
+    if (selectedCellKeys.size > 0 || selectedCell) {
+      const validKeys = new Set<string>();
+      for (const key of selectedCellKeys) {
+        const parsed = parseCellKey(key);
+        if (
+          parsed &&
+          rowIndexMap.has(parsed.rowResPath) &&
+          visibleFieldIndexMap.has(parsed.fieldKey)
+        ) {
+          validKeys.add(key);
+        }
+      }
+
+      if (validKeys.size !== selectedCellKeys.size) {
+        setSelectedCellKeys(validKeys);
+      }
+
+      const focusValid =
+        selectedCell &&
+        rowIndexMap.has(selectedCell.rowResPath) &&
+        visibleFieldIndexMap.has(selectedCell.fieldKey);
+
+      if (!focusValid) {
+        if (validKeys.size > 0) {
+          const first = parseCellKey(Array.from(validKeys)[0]);
+          setSelectedCell(first);
+          setSelectionAnchor(first);
+          setSelectionCursor(first);
+        } else {
+          setSelectedCell(null);
+          setSelectionAnchor(null);
+          setSelectionCursor(null);
+        }
+        setEditingCell(null);
+      }
+    }
+
+    if (copiedSource) {
+      let anyValid = false;
+      for (const key of copiedSource.keys) {
+        const parsed = parseCellKey(key);
+        if (
+          parsed &&
+          rowIndexMap.has(parsed.rowResPath) &&
+          visibleFieldIndexMap.has(parsed.fieldKey)
+        ) {
+          anyValid = true;
+          break;
+        }
+      }
+      if (!anyValid) {
+        setCopiedSource(null);
+      }
+    }
+  }, [
+    selectedCell,
+    selectedCellKeys,
+    copiedSource,
+    rowIndexMap,
+    visibleFieldIndexMap,
+  ]);
+
+  // Cleanup drag-select & click suppression timers on unmount
+  useEffect(() => {
+    return () => {
+      dragSelectCleanupRef.current?.();
+      dragSelectCleanupRef.current = null;
+      if (suppressClickTimerRef.current) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleClearSuppressClick = useCallback(() => {
+    suppressNextClickRef.current = true;
+    if (suppressClickTimerRef.current) {
+      window.clearTimeout(suppressClickTimerRef.current);
+    }
+    suppressClickTimerRef.current = window.setTimeout(() => {
+      suppressNextClickRef.current = false;
+      suppressClickTimerRef.current = null;
+    }, 60);
+  }, []);
+
+  // Register synchronous active-cell commit handler for global Ctrl+S
+  useEffect(() => {
+    if (!onRegisterCommitActiveCell) return;
+    const commitActive = () => {
+      const container = scrollContainerRef.current;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        container &&
+        container.contains(activeEl) &&
+        (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
+      ) {
+        activeEl.blur();
+      }
+      setEditingCell(null);
+    };
+    onRegisterCommitActiveCell(commitActive);
+    return () => onRegisterCommitActiveCell(null);
+  }, [onRegisterCommitActiveCell]);
+
+  const setCellRef = useCallback(
+    (cellKey: string) => (el: HTMLTableCellElement | null) => {
+      if (el) {
+        cellRefs.current.set(cellKey, el);
+      } else {
+        cellRefs.current.delete(cellKey);
+      }
+    },
+    []
+  );
+
+  const blurGridControlFocus = useCallback(() => {
+    const container = scrollContainerRef.current;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && container && container.contains(activeEl)) {
+      activeEl.blur();
+    }
+  }, []);
+
+  const scrollCellIntoView = useCallback(
+    (coord: CellCoord, instant = false) => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const cellEl = cellRefs.current.get(
+        cellKeyOf(coord.rowResPath, coord.fieldKey)
+      );
+      if (!cellEl) return;
+
+      const cRect = container.getBoundingClientRect();
+      const cellRect = cellEl.getBoundingClientRect();
+      const stickyLeft =
+        viewMode === "transposed"
+          ? propColWidth
+          : columnWidths["__frozen__"] ?? 210;
+      const stickyTop = theadRef.current?.getBoundingClientRect().height ?? 36;
+
+      const pad = 8;
+      const visibleLeft = cRect.left + stickyLeft + pad;
+      const visibleRight = cRect.right - pad;
+      const visibleTop = cRect.top + stickyTop + pad;
+      const visibleBottom = cRect.bottom - pad;
+
+      let nextLeft = container.scrollLeft;
+      let nextTop = container.scrollTop;
+
+      if (cellRect.left < visibleLeft) {
+        nextLeft -= visibleLeft - cellRect.left;
+      } else if (cellRect.right > visibleRight) {
+        nextLeft += cellRect.right - visibleRight;
+      }
+
+      if (cellRect.top < visibleTop) {
+        nextTop -= visibleTop - cellRect.top;
+      } else if (cellRect.bottom > visibleBottom) {
+        nextTop += cellRect.bottom - visibleBottom;
+      }
+
+      if (
+        Math.abs(nextLeft - container.scrollLeft) > 0.5 ||
+        Math.abs(nextTop - container.scrollTop) > 0.5
+      ) {
+        container.scrollTo({
+          left: Math.max(0, nextLeft),
+          top: Math.max(0, nextTop),
+          behavior: instant ? "auto" : "smooth",
+        });
+      }
+    },
+    [viewMode, propColWidth, columnWidths]
+  );
+
+  const isDrawerSubResourceField = useCallback(
+    (item: FieldItem): boolean => {
+      if (item.parentSubField) return false;
+      const isSub =
+        item.field.kind === "sub_resource" ||
+        (item.field.kind === "array" &&
+          item.field.elementKind === "sub_resource");
+      if (!isSub) return false;
+      // Two-field inline structs are edited directly in the cell; clicking cell itself doesn't force drawer
+      return getTwoFieldSubResourceSpec(item.field, index) === null;
+    },
+    [index]
+  );
+
+  const clearSelection = useCallback(() => {
+    setSelectedCell(null);
+    setSelectionAnchor(null);
+    setSelectionCursor(null);
+    setSelectedCellKeys(new Set());
+    setEditingCell(null);
+  }, []);
+
+  const selectCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem, opts?: { preserveDrawer?: boolean }) => {
+      const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
+      const key = cellKeyOf(row.resPath, item.key);
+      setSelectedCell((prev) =>
+        prev?.rowResPath === coord.rowResPath && prev?.fieldKey === coord.fieldKey
+          ? prev
+          : coord
+      );
+      setSelectionAnchor(coord);
+      setSelectionCursor(coord);
+      setSelectedCellKeys((prev) =>
+        prev.size === 1 && prev.has(key) ? prev : new Set([key])
+      );
+      setEditingCell((prev) =>
+        prev && (prev.rowResPath !== row.resPath || prev.fieldKey !== item.key)
+          ? null
+          : prev
+      );
+      if (!opts?.preserveDrawer && !isDrawerSubResourceField(item)) {
+        onSelectNonSubResource();
+      }
+    },
+    [isDrawerSubResourceField, onSelectNonSubResource]
+  );
+
+  const requestEditCell = useCallback(
+    (
+      row: LoadedTresRow,
+      item: FieldItem,
+      mode: "edit" | "replace" | "trigger" = "edit",
+      initialDraft?: string
+    ) => {
+      const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
+      const key = cellKeyOf(row.resPath, item.key);
+      setSelectedCell(coord);
+      setSelectionAnchor(coord);
+      setSelectionCursor(coord);
+      setSelectedCellKeys(new Set([key]));
+      if (mode === "edit" || mode === "replace") {
+        setCopiedSource(null);
+      }
+      setEditingCell({
+        rowResPath: row.resPath,
+        fieldKey: item.key,
+        mode,
+        initialDraft,
+        token: ++editTokenRef.current,
+      });
+    },
+    []
+  );
+
+  const moveSelection = useCallback(
+    (
+      fromCoord: CellCoord,
+      dir: "up" | "down" | "left" | "right",
+      skipReadonly: boolean,
+      instantScroll = false,
+      extendRect = false
+    ) => {
+      if (rows.length === 0 || visibleFieldItems.length === 0) return;
+      const baseCoord = extendRect ? selectionCursor ?? fromCoord : fromCoord;
+      const rIdx = rowIndexMap.get(baseCoord.rowResPath);
+      const fIdx = visibleFieldIndexMap.get(baseCoord.fieldKey);
+      if (rIdx === undefined || fIdx === undefined) return;
+
+      let dRow = 0;
+      let dField = 0;
+      if (viewMode === "transposed") {
+        // Fields are vertical rows, .tres files are horizontal columns
+        if (dir === "up") dField = -1;
+        else if (dir === "down") dField = 1;
+        else if (dir === "left") dRow = -1;
+        else if (dir === "right") dRow = 1;
+      } else {
+        // .tres files are vertical rows, fields are horizontal columns
+        if (dir === "up") dRow = -1;
+        else if (dir === "down") dRow = 1;
+        else if (dir === "left") dField = -1;
+        else if (dir === "right") dField = 1;
+      }
+
+      let nr = rIdx + dRow;
+      let nf = fIdx + dField;
+      while (
+        nr >= 0 &&
+        nr < rows.length &&
+        nf >= 0 &&
+        nf < visibleFieldItems.length
+      ) {
+        const candidateItem = visibleFieldItems[nf];
+        if (!skipReadonly || candidateItem.field.kind !== "readonly") {
+          const nextRow = rows[nr];
+          const nextCoord: CellCoord = {
+            rowResPath: nextRow.resPath,
+            fieldKey: candidateItem.key,
+          };
+          blurGridControlFocus();
+          setEditingCell(null);
+
+          if (extendRect) {
+            const anchor = selectionAnchor ?? selectedCell ?? baseCoord;
+            const anchorRowIdx = rowIndexMap.get(anchor.rowResPath) ?? rIdx;
+            const anchorFieldIdx = visibleFieldIndexMap.get(anchor.fieldKey) ?? fIdx;
+            const anchorPos = toVisualPos(anchorRowIdx, anchorFieldIdx, viewMode);
+            const nextPos = toVisualPos(nr, nf, viewMode);
+            const rectKeys = computeRectSelectionKeys(
+              anchorPos,
+              nextPos,
+              rowResPaths,
+              visibleFieldKeys,
+              viewMode
+            );
+            setSelectionAnchor(anchor);
+            setSelectionCursor(nextCoord);
+            setSelectedCell(anchor);
+            setSelectedCellKeys(rectKeys);
+            if (rectKeys.size > 1 || !isDrawerSubResourceField(candidateItem)) {
+              onSelectNonSubResource();
+            }
+          } else {
+            setSelectedCell(nextCoord);
+            setSelectionAnchor(nextCoord);
+            setSelectionCursor(nextCoord);
+            setSelectedCellKeys(
+              new Set([cellKeyOf(nextCoord.rowResPath, nextCoord.fieldKey)])
+            );
+            if (!isDrawerSubResourceField(candidateItem)) {
+              onSelectNonSubResource();
+            }
+          }
+          scrollCellIntoView(nextCoord, instantScroll);
+          return;
+        }
+        nr += dRow;
+        nf += dField;
+      }
+    },
+    [
+      rows,
+      visibleFieldItems,
+      rowResPaths,
+      visibleFieldKeys,
+      rowIndexMap,
+      visibleFieldIndexMap,
+      viewMode,
+      selectionAnchor,
+      selectionCursor,
+      selectedCell,
+      blurGridControlFocus,
+      isDrawerSubResourceField,
+      onSelectNonSubResource,
+      scrollCellIntoView,
+    ]
+  );
+
+  const handleCellEditComplete = useCallback(
+    (row: LoadedTresRow, item: FieldItem, action: CellEditCompleteAction) => {
+      const coord: CellCoord = {
+        rowResPath: row.resPath,
+        fieldKey: item.key,
+      };
+      setEditingCell((prev) =>
+        prev &&
+        prev.rowResPath === row.resPath &&
+        prev.fieldKey === item.key
+          ? null
+          : prev
+      );
+      if (action === "enter") {
+        moveSelection(coord, "down", false);
+      } else if (action === "shift-enter") {
+        moveSelection(coord, "up", false);
+      } else if (action === "tab") {
+        moveSelection(coord, "right", true);
+      } else if (action === "shift-tab") {
+        moveSelection(coord, "left", true);
+      }
+      // "escape" & "blur": exit Editing mode and keep current Selected state
+    },
+    [moveSelection]
+  );
+
+  const handleCellChange = useCallback(
+    (row: LoadedTresRow, item: FieldItem, updater: CellValueUpdater) => {
+      setCopiedSource(null);
+      const draft = cloneTresDocument(row.doc);
+      if (item.parentSubField) {
+        const parentName = item.parentSubField.name;
+        const parentProp = draft.resource.properties.find(
+          (p) => p.key === parentName
+        );
+        let subId: string | undefined =
+          parentProp?.value.kind === "sub_resource"
+            ? parentProp.value.id
+            : undefined;
+
+        if (!subId && item.parentSubField.resourceType) {
+          const created = createSubResourceForClass(
+            draft,
+            item.parentSubField.resourceType,
+            index
+          );
+          subId = created.id;
+          setPropertyInList(draft.resource.properties, parentName, {
+            kind: "sub_resource",
+            id: subId,
+          });
+        }
+        const sub = draft.subResources.find((s) => s.id === subId);
+        if (!sub) return;
+        const nextVal =
+          typeof updater === "function" ? updater(draft) : updater;
+        setPropertyInList(sub.properties, item.field.name, nextVal);
+        onUpdateRowDoc(row.resPath, draft, parentName);
+      } else {
+        const nextVal =
+          typeof updater === "function" ? updater(draft) : updater;
+        setPropertyInList(draft.resource.properties, item.field.name, nextVal);
+        onUpdateRowDoc(row.resPath, draft, item.field.name);
+      }
+    },
+    [index, onUpdateRowDoc]
+  );
+
+  const handleMutateRowDoc = useCallback(
+    (
+      row: LoadedTresRow,
+      item: FieldItem,
+      mutator: (draft: TresDocument) => void
+    ) => {
+      setCopiedSource(null);
+      const draft = cloneTresDocument(row.doc);
+      mutator(draft);
+      const dirtyKey = item.parentSubField?.name ?? item.field.name;
+      onUpdateRowDoc(row.resPath, draft, dirtyKey);
+    },
+    [onUpdateRowDoc]
+  );
+
+  const getCellValue = useCallback(
+    (row: LoadedTresRow, item: FieldItem): TresValue | undefined => {
+      if (item.parentSubField) {
+        const parentProp = row.doc.resource.properties.find(
+          (p) => p.key === item.parentSubField!.name
+        );
+        if (parentProp?.value.kind === "sub_resource") {
+          const subId = parentProp.value.id;
+          const sub = row.doc.subResources.find((s) => s.id === subId);
+          return sub?.properties.find((p) => p.key === item.field.name)?.value;
+        }
+        return undefined;
+      }
+      return row.doc.resource.properties.find((p) => p.key === item.field.name)
+        ?.value;
+    },
+    []
+  );
+
+  // Shared cell actions used by both keyboard shortcuts and data cell context menu
+  const performEditCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem) => {
+      if (item.field.kind === "readonly") return;
+      if (item.field.kind === "bool") {
+        const curVal = getCellValue(row, item) ?? item.field.defaultValue;
+        const curBool = curVal?.kind === "bool" ? curVal.value : false;
+        handleCellChange(row, item, { kind: "bool", value: !curBool });
+        return;
+      }
+      if (
+        isDirectTypeEditableField(item.field) ||
+        isCompositeFocusableField(item.field)
+      ) {
+        requestEditCell(row, item, "edit");
+      } else if (isSpaceTriggerPopoverField(item.field)) {
+        requestEditCell(row, item, "trigger");
+      } else if (
+        isDrawerSubResourceField(item) ||
+        item.field.kind === "sub_resource" ||
+        (item.field.kind === "array" &&
+          item.field.elementKind === "sub_resource")
+      ) {
+        const dirtyKey = item.parentSubField?.name ?? item.field.name;
+        onOpenSubResourceDrawer(row.resPath, dirtyKey);
+      }
+    },
+    [
+      getCellValue,
+      handleCellChange,
+      isDrawerSubResourceField,
+      onOpenSubResourceDrawer,
+      requestEditCell,
+    ]
+  );
+
+  const performCopySelection = useCallback(
+    (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
+      const analysis = analyzeRectangularSelection(
+        effectiveSelectedKeys,
+        rowResPaths,
+        visibleFieldKeys,
+        viewMode
+      );
+      if (!analysis) return false;
+
+      if (!analysis.isRectangular) {
+        onNotify("请复制单个单元格或连续矩形区域", true);
+        return true;
+      }
+
+      const matrix: (CellClipboardEntry | null)[][] = [];
+      let validCopied = 0;
+      let totalSubResources = 0;
+
+      for (let dr = 0; dr < analysis.rowCount; dr++) {
+        const rowEntries: (CellClipboardEntry | null)[] = [];
+        for (let dc = 0; dc < analysis.colCount; dc++) {
+          const { rowIdx, fieldIdx } = fromVisualPos(
+            analysis.minVisRow + dr,
+            analysis.minVisCol + dc,
+            viewMode
+          );
+          const srcRow = rows[rowIdx];
+          const srcItem = visibleFieldItems[fieldIdx];
+          if (!srcRow || !srcItem) {
+            rowEntries.push(null);
+            continue;
+          }
+          const val = getCellValue(srcRow, srcItem);
+          const entry = copyCellToClipboard(
+            srcRow.doc,
+            srcItem.field,
+            val,
+            index,
+            srcRow.fileName
+          );
+          rowEntries.push(entry);
+          if (entry) {
+            validCopied++;
+            totalSubResources += entry.bundle.subResources.length;
+          }
+        }
+        matrix.push(rowEntries);
+      }
+
+      if (validCopied === 0) return false;
+
+      const isSingle = analysis.rowCount === 1 && analysis.colCount === 1;
+      const singleEntry = isSingle ? matrix[0]?.[0] ?? undefined : undefined;
+      activeClipboardRef.current = {
+        rowCount: analysis.rowCount,
+        colCount: analysis.colCount,
+        cells: matrix,
+        singleEntry,
+      };
+
+      setCopiedSource({
+        keys: new Set(effectiveSelectedKeys),
+        flashToken: ++editTokenRef.current,
+      });
+
+      const focusRow = rows.find((r) => r.resPath === effectiveFocus.rowResPath);
+      const focusItem = visibleFieldItems.find(
+        (f) => f.key === effectiveFocus.fieldKey
+      );
+
+      if (isSingle && singleEntry && focusRow && focusItem) {
+        if (totalSubResources > 0) {
+          onNotify(
+            `已深拷贝 ${focusRow.fileName}.${focusItem.field.name}（含 ${totalSubResources} 个内联 SubResource）`
+          );
+        } else {
+          onNotify(`已复制单元格 ${focusItem.field.name}`);
+        }
+      } else {
+        onNotify(
+          `已复制 ${analysis.rowCount}×${analysis.colCount} 区域（${validCopied} 格）`
+        );
+      }
+      return true;
+    },
+    [
+      activeClipboardRef,
+      getCellValue,
+      index,
+      onNotify,
+      rowResPaths,
+      rows,
+      viewMode,
+      visibleFieldItems,
+      visibleFieldKeys,
+    ]
+  );
+
+  const performPasteSelection = useCallback(
+    (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
+      const clip = activeClipboardRef.current;
+      if (!clip) return false;
+
+      const docsByResPath = new Map<string, TresDocument>();
+      for (const r of rows) docsByResPath.set(r.resPath, r.doc);
+      const fieldByKey = new Map<string, FieldItem>();
+      for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
+
+      const targets: BatchPasteTargetCell[] = [];
+      const pastedKeys = new Set<string>();
+      const isSingleBroadcast =
+        clip.rowCount === 1 && clip.colCount === 1 && !!clip.singleEntry;
+
+      let blockStartCoord: CellCoord | null = null;
+      let blockEndCoord: CellCoord | null = null;
+
+      if (isSingleBroadcast && clip.singleEntry) {
+        for (const key of effectiveSelectedKeys) {
+          const parsed = parseCellKey(key);
+          if (!parsed) continue;
+          const targetItem = fieldByKey.get(parsed.fieldKey);
+          if (!targetItem || !docsByResPath.has(parsed.rowResPath)) continue;
+          targets.push({
+            rowResPath: parsed.rowResPath,
+            field: targetItem.field,
+            parentSubField: targetItem.parentSubField,
+            entry: clip.singleEntry,
+          });
+          pastedKeys.add(key);
+        }
+      } else {
+        const targetAnalysis = analyzeRectangularSelection(
+          effectiveSelectedKeys,
+          rowResPaths,
+          visibleFieldKeys,
+          viewMode
+        );
+        if (!targetAnalysis) return false;
+
+        const startVisRow = targetAnalysis.minVisRow;
+        const startVisCol = targetAnalysis.minVisCol;
+        const { visRowCount, visColCount } = getVisualGridDimensions(
+          rows.length,
+          visibleFieldItems.length,
+          viewMode
+        );
+
+        for (let dr = 0; dr < clip.rowCount; dr++) {
+          const vr = startVisRow + dr;
+          if (vr < 0 || vr >= visRowCount) continue;
+          for (let dc = 0; dc < clip.colCount; dc++) {
+            const vc = startVisCol + dc;
+            if (vc < 0 || vc >= visColCount) continue;
+            const entry = clip.cells[dr]?.[dc];
+            if (!entry) continue;
+            const { rowIdx, fieldIdx } = fromVisualPos(vr, vc, viewMode);
+            const targetRow = rows[rowIdx];
+            const targetItem = visibleFieldItems[fieldIdx];
+            if (!targetRow || !targetItem) continue;
+            const coord: CellCoord = {
+              rowResPath: targetRow.resPath,
+              fieldKey: targetItem.key,
+            };
+            if (!blockStartCoord) blockStartCoord = coord;
+            blockEndCoord = coord;
+            targets.push({
+              rowResPath: targetRow.resPath,
+              field: targetItem.field,
+              parentSubField: targetItem.parentSubField,
+              entry,
+            });
+            pastedKeys.add(cellKeyOf(targetRow.resPath, targetItem.key));
+          }
+        }
+      }
+
+      if (targets.length === 0) return false;
+
+      const result = executeBatchPaste(docsByResPath, targets, index);
+
+      if (result.updates.length > 0) {
+        if (onBatchUpdateRowDocs) {
+          onBatchUpdateRowDocs(result.updates);
+        } else {
+          for (const upd of result.updates) {
+            onUpdateRowDoc(
+              upd.rowResPath,
+              upd.nextDoc,
+              upd.dirtyFieldNames[0] ?? ""
+            );
+          }
+        }
+
+        if (copiedSource) {
+          for (const pk of pastedKeys) {
+            if (copiedSource.keys.has(pk)) {
+              setCopiedSource(null);
+              break;
+            }
+          }
+        }
+
+        if (!isSingleBroadcast && pastedKeys.size > 0 && blockStartCoord) {
+          setSelectedCell(blockStartCoord);
+          setSelectionAnchor(blockStartCoord);
+          setSelectionCursor(blockEndCoord ?? blockStartCoord);
+          setSelectedCellKeys(pastedKeys);
+        }
+      }
+
+      const focusRow = rows.find((r) => r.resPath === effectiveFocus.rowResPath);
+      const focusItem = visibleFieldItems.find(
+        (f) => f.key === effectiveFocus.fieldKey
+      );
+
+      if (targets.length === 1 && focusRow && focusItem) {
+        if (result.pastedCount === 1) {
+          if (result.clonedSubResourceCount > 0) {
+            onNotify(
+              `已深克隆粘贴到 ${focusRow.fileName}.${focusItem.field.name}`
+            );
+          } else {
+            onNotify(`已粘贴到 ${focusRow.fileName}.${focusItem.field.name}`);
+          }
+        } else {
+          onNotify(
+            result.firstErrorReason ?? "类型不匹配，无法粘贴",
+            true
+          );
+        }
+      } else {
+        if (result.pastedCount > 0 && result.skippedCount > 0) {
+          onNotify(
+            `已粘贴 ${result.pastedCount} 格，跳过 ${result.skippedCount} 格（类型不匹配）`
+          );
+        } else if (result.pastedCount > 0) {
+          onNotify(`已粘贴 ${result.pastedCount} 格`);
+        } else if (result.skippedCount > 0) {
+          onNotify(
+            `已粘贴 0 格，跳过 ${result.skippedCount} 格（类型不匹配）`,
+            true
+          );
+        }
+      }
+      return true;
+    },
+    [
+      activeClipboardRef,
+      copiedSource,
+      index,
+      onBatchUpdateRowDocs,
+      onNotify,
+      onUpdateRowDoc,
+      rowResPaths,
+      rows,
+      viewMode,
+      visibleFieldItems,
+      visibleFieldKeys,
+    ]
+  );
+
+  const performResetSelection = useCallback(
+    (effectiveSelectedKeys: Set<string>) => {
+      const docsByResPath = new Map<string, TresDocument>();
+      for (const r of rows) docsByResPath.set(r.resPath, r.doc);
+      const fieldByKey = new Map<string, FieldItem>();
+      for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
+
+      const targets: BatchResetTargetCell[] = [];
+      for (const key of effectiveSelectedKeys) {
+        const parsed = parseCellKey(key);
+        if (!parsed) continue;
+        const targetItem = fieldByKey.get(parsed.fieldKey);
+        if (!targetItem || !docsByResPath.has(parsed.rowResPath)) continue;
+        targets.push({
+          rowResPath: parsed.rowResPath,
+          field: targetItem.field,
+          parentSubField: targetItem.parentSubField,
+        });
+      }
+
+      if (targets.length === 0) return;
+
+      const result = executeBatchReset(docsByResPath, targets, index);
+      if (result.updates.length > 0) {
+        if (onBatchUpdateRowDocs) {
+          onBatchUpdateRowDocs(result.updates);
+        } else {
+          for (const upd of result.updates) {
+            onUpdateRowDoc(
+              upd.rowResPath,
+              upd.nextDoc,
+              upd.dirtyFieldNames[0] ?? ""
+            );
+          }
+        }
+        if (copiedSource) {
+          for (const k of effectiveSelectedKeys) {
+            if (copiedSource.keys.has(k)) {
+              setCopiedSource(null);
+              break;
+            }
+          }
+        }
+      }
+
+      if (result.resetCount > 0) {
+        onNotify(
+          result.resetCount === 1
+            ? "已重置为默认值"
+            : `已重置 ${result.resetCount} 格为默认值`
+        );
+      } else if (result.alreadyDefaultCount > 0 && result.skippedCount === 0) {
+        onNotify("所选单元格已是默认值");
+      } else if (result.skippedCount > 0 && result.alreadyDefaultCount === 0) {
+        onNotify("所选单元格不支持重置", true);
+      } else if (result.alreadyDefaultCount > 0 && result.skippedCount > 0) {
+        onNotify("所选单元格已是默认值或不支持重置");
+      }
+    },
+    [
+      copiedSource,
+      index,
+      onBatchUpdateRowDocs,
+      onNotify,
+      onUpdateRowDoc,
+      rows,
+      visibleFieldItems,
+    ]
+  );
+
+  // Unified Selected-state keyboard workflow:
+  // - Escape chain (context menus / alias editing -> Editing -> Copied source highlight -> Selection -> falls through to App)
+  // - Grid navigation: Arrows (+ Shift+Arrows), Tab/Shift+Tab, Enter/Shift+Enter
+  // - Bool cells: Space or Enter toggles value directly
+  // - Quick edit triggers: F2, Space (enum / picker / drawer), direct printable overwrite
+  // - Multi-cell Ctrl+C (1x1 or rectangular block with emerald highlight + 190ms flash)
+  // - Multi-cell Ctrl+V (1-to-many broadcast & block-to-block paste with strict type safety, deep clone & single-step undo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (disableKeyboardScroll) return;
+
+      // 1. Escape handling (before App-level Escape)
+      if (e.key === "Escape") {
+        if (
+          contextMenu ||
+          fieldContextMenu ||
+          groupContextMenu ||
+          cellContextMenu ||
+          editingAlias ||
+          editingGroupName
+        ) {
+          e.preventDefault();
+          setContextMenu(null);
+          setFieldContextMenu(null);
+          setGroupContextMenu(null);
+          setCellContextMenu(null);
+          setEditingAlias(null);
+          setEditingGroupName(null);
+          return;
+        }
+
+        const hasOpenPopover = Boolean(
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [data-popover-open="true"]'
+          )
+        );
+        if (hasOpenPopover) return;
+
+        if (
+          editingCell &&
+          (editingCell.mode === "edit" || editingCell.mode === "replace")
+        ) {
+          e.preventDefault();
+          blurGridControlFocus();
+          setEditingCell(null);
+          return;
+        }
+
+        if (copiedSource) {
+          e.preventDefault();
+          setCopiedSource(null);
+          return;
+        }
+
+        if (selectedCell || selectedCellKeys.size > 0) {
+          e.preventDefault();
+          blurGridControlFocus();
+          clearSelection();
+          return;
+        }
+        return;
+      }
+
+      if (!selectedCell && selectedCellKeys.size === 0) return;
+      if (
+        contextMenu ||
+        fieldContextMenu ||
+        groupContextMenu ||
+        cellContextMenu ||
+        editingAlias ||
+        editingGroupName
+      ) {
+        return;
+      }
+
+      const hasOpenPopover = Boolean(
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [data-popover-open="true"]'
+        )
+      );
+      if (hasOpenPopover) return;
+
+      // Never hijack keyboard when a text input / textarea / select is focused (Editing mode, search bar, or drawer)
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTag = (activeEl?.tagName ?? "").toUpperCase();
+      const activeInputType =
+        activeTag === "INPUT"
+          ? ((activeEl as HTMLInputElement).type || "").toLowerCase()
+          : "";
+      const isTextInputFocused =
+        activeTag === "TEXTAREA" ||
+        activeTag === "SELECT" ||
+        Boolean(activeEl?.isContentEditable) ||
+        (activeTag === "INPUT" &&
+          activeInputType !== "checkbox" &&
+          activeInputType !== "button" &&
+          activeInputType !== "color");
+
+      if (isTextInputFocused) return;
+      if (
+        editingCell &&
+        (editingCell.mode === "edit" || editingCell.mode === "replace")
+      ) {
+        return;
+      }
+
+      const effectiveFocus =
+        selectedCell ??
+        (selectedCellKeys.size > 0
+          ? parseCellKey(Array.from(selectedCellKeys)[0])
+          : null);
+      if (!effectiveFocus) return;
+
+      const row = rows.find((r) => r.resPath === effectiveFocus.rowResPath);
+      const item = visibleFieldItems.find(
+        (f) => f.key === effectiveFocus.fieldKey
+      );
+      if (!row || !item) return;
+
+      const effectiveSelectedKeys =
+        selectedCellKeys.size > 0
+          ? selectedCellKeys
+          : new Set([cellKeyOf(effectiveFocus.rowResPath, effectiveFocus.fieldKey)]);
+
+      const isMod = e.ctrlKey || e.metaKey;
+
+      // 2. Single-cell & Rectangular-block Ctrl+C / Batch Ctrl+V
+      if (isMod && !e.altKey) {
+        const lowerKey = e.key.toLowerCase();
+        if (lowerKey === "c") {
+          if (performCopySelection(effectiveSelectedKeys, effectiveFocus)) {
+            e.preventDefault();
+          }
+          return;
+        }
+
+        if (lowerKey === "v") {
+          if (performPasteSelection(effectiveSelectedKeys, effectiveFocus)) {
+            e.preventDefault();
+          }
+          return;
+        }
+
+        if (lowerKey === "z" || lowerKey === "y") {
+          if (copiedSource) setCopiedSource(null);
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey) return;
+
+      // 3. Arrow key cell navigation (Shift+Arrow extends rectangular selection)
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        moveSelection(effectiveFocus, "up", false, e.repeat, e.shiftKey);
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        moveSelection(effectiveFocus, "down", false, e.repeat, e.shiftKey);
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        moveSelection(effectiveFocus, "left", false, e.repeat, e.shiftKey);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        moveSelection(effectiveFocus, "right", false, e.repeat, e.shiftKey);
+        return;
+      }
+
+      // 4. Tab / Shift+Tab (skip non-editable columns & group headers)
+      if (e.key === "Tab") {
+        e.preventDefault();
+        moveSelection(effectiveFocus, e.shiftKey ? "left" : "right", true);
+        return;
+      }
+
+      // 5. Enter / Shift+Enter: on Boolean focus cell, Enter toggles checkbox directly; otherwise move down / up
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (!e.shiftKey && item.field.kind === "bool") {
+          const curVal = getCellValue(row, item) ?? item.field.defaultValue;
+          const curBool = curVal?.kind === "bool" ? curVal.value : false;
+          handleCellChange(row, item, { kind: "bool", value: !curBool });
+          return;
+        }
+        moveSelection(effectiveFocus, e.shiftKey ? "up" : "down", false);
+        return;
+      }
+
+      // 6. F2: enter Editing mode keeping original value with caret at end
+      if (e.key === "F2") {
+        e.preventDefault();
+        if (
+          isDirectTypeEditableField(item.field) ||
+          isCompositeFocusableField(item.field)
+        ) {
+          requestEditCell(row, item, "edit");
+        } else if (isSpaceTriggerPopoverField(item.field)) {
+          requestEditCell(row, item, "trigger");
+        } else if (isDrawerSubResourceField(item)) {
+          const dirtyKey = item.parentSubField?.name ?? item.field.name;
+          onOpenSubResourceDrawer(row.resPath, dirtyKey);
+        }
+        return;
+      }
+
+      // 7. Space: toggle bool / open enum or resource picker / open drawer
+      if (e.key === " ") {
+        if (item.field.kind === "bool") {
+          e.preventDefault();
+          const curVal = getCellValue(row, item) ?? item.field.defaultValue;
+          const curBool = curVal?.kind === "bool" ? curVal.value : false;
+          handleCellChange(row, item, { kind: "bool", value: !curBool });
+          return;
+        }
+        if (isSpaceTriggerPopoverField(item.field)) {
+          e.preventDefault();
+          requestEditCell(row, item, "trigger");
+          return;
+        }
+        if (isDrawerSubResourceField(item)) {
+          e.preventDefault();
+          const dirtyKey = item.parentSubField?.name ?? item.field.name;
+          onOpenSubResourceDrawer(row.resPath, dirtyKey);
+          return;
+        }
+        return;
+      }
+
+      // 8. Direct printable character overwrite on int / float / String / StringName
+      if (
+        !e.isComposing &&
+        e.key.length === 1 &&
+        isDirectTypeEditableField(item.field)
+      ) {
+        e.preventDefault();
+        requestEditCell(row, item, "replace", e.key);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    disableKeyboardScroll,
+    selectedCell,
+    selectedCellKeys,
+    editingCell,
+    copiedSource,
+    contextMenu,
+    fieldContextMenu,
+    groupContextMenu,
+    cellContextMenu,
+    editingAlias,
+    editingGroupName,
+    rows,
+    visibleFieldItems,
+    blurGridControlFocus,
+    clearSelection,
+    getCellValue,
+    handleCellChange,
+    isDrawerSubResourceField,
+    moveSelection,
+    requestEditCell,
+    onOpenSubResourceDrawer,
+    performCopySelection,
+    performPasteSelection,
+  ]);
+
+  const handleGridClickCapture = useCallback((e: React.MouseEvent) => {
+    if (suppressNextClickRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressNextClickRef.current = false;
+      if (suppressClickTimerRef.current) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+    }
+  }, []);
+
+  const handleCellMouseDownCapture = useCallback(
+    (
+      e: React.MouseEvent<HTMLTableCellElement>,
+      row: LoadedTresRow,
+      item: FieldItem,
+      rowIdx: number,
+      fieldIdx: number
+    ) => {
+      if (e.button !== 0) return;
+      if (
+        contextMenu ||
+        fieldContextMenu ||
+        groupContextMenu ||
+        cellContextMenu ||
+        editingAlias ||
+        editingGroupName
+      ) {
+        return;
+      }
+
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('[data-no-cell-select="true"]')) return;
+
+      const isCurrentlyEditingThisCell =
+        editingCell?.rowResPath === row.resPath &&
+        editingCell?.fieldKey === item.key &&
+        (editingCell.mode === "edit" || editingCell.mode === "replace");
+
+      // Inside an active text editor for this cell, let native cursor/text-selection work
+      if (isCurrentlyEditingThisCell && targetEl?.closest("input, textarea")) {
+        return;
+      }
+
+      const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
+      const key = cellKeyOf(row.resPath, item.key);
+
+      // 1. Shift + Click: rectangular range from anchor to clicked cell
+      if (e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        scheduleClearSuppressClick();
+        blurGridControlFocus();
+        setEditingCell(null);
+
+        const anchor = selectionAnchor ?? selectedCell ?? coord;
+        const anchorRowIdx = rowIndexMap.get(anchor.rowResPath) ?? rowIdx;
+        const anchorFieldIdx = visibleFieldIndexMap.get(anchor.fieldKey) ?? fieldIdx;
+        const anchorPos = toVisualPos(anchorRowIdx, anchorFieldIdx, viewMode);
+        const endPos = toVisualPos(rowIdx, fieldIdx, viewMode);
+        const rectKeys = computeRectSelectionKeys(
+          anchorPos,
+          endPos,
+          rowResPaths,
+          visibleFieldKeys,
+          viewMode
+        );
+        setSelectionAnchor(anchor);
+        setSelectionCursor(coord);
+        setSelectedCell(anchor);
+        setSelectedCellKeys(rectKeys);
+        if (rectKeys.size > 1 || !isDrawerSubResourceField(item)) {
+          onSelectNonSubResource();
+        }
+        return;
+      }
+
+      // 2. Ctrl / Cmd + Click: discrete toggle of a single cell
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        scheduleClearSuppressClick();
+        blurGridControlFocus();
+        setEditingCell(null);
+
+        const nextKeys = new Set(selectedCellKeys);
+        if (nextKeys.has(key)) {
+          nextKeys.delete(key);
+          if (nextKeys.size === 0) {
+            setSelectedCell(null);
+            setSelectionAnchor(null);
+            setSelectionCursor(null);
+          } else if (
+            selectedCell?.rowResPath === coord.rowResPath &&
+            selectedCell?.fieldKey === coord.fieldKey
+          ) {
+            const arr = Array.from(nextKeys);
+            const fallback = parseCellKey(arr[arr.length - 1]);
+            setSelectedCell(fallback);
+            setSelectionAnchor(fallback);
+            setSelectionCursor(fallback);
+          }
+        } else {
+          nextKeys.add(key);
+          setSelectedCell(coord);
+          setSelectionAnchor(coord);
+          setSelectionCursor(coord);
+        }
+        setSelectedCellKeys(nextKeys);
+        if (nextKeys.size > 1 || !isDrawerSubResourceField(item)) {
+          onSelectNonSubResource();
+        }
+        return;
+      }
+
+      // 3. Plain left mousedown on a boolean checkbox square: let checkbox toggle cleanly without drag-select
+      if (targetEl?.closest('[data-bool-checkbox="true"]')) {
+        return;
+      }
+
+      // 4. Plain left mousedown: track mouse drag across cells for Excel-style box selection
+      dragSelectCleanupRef.current?.();
+      const startPos = toVisualPos(rowIdx, fieldIdx, viewMode);
+      let isDragging = false;
+      let lastHoverKey = key;
+      const prevUserSelect = document.body.style.userSelect;
+
+      const onMove = (me: MouseEvent) => {
+        if ((me.buttons & 1) === 0) {
+          cleanup();
+          return;
+        }
+        const elAtPoint = document.elementFromPoint(
+          me.clientX,
+          me.clientY
+        ) as HTMLElement | null;
+        const td = elAtPoint?.closest("td[data-cell-key]") as HTMLElement | null;
+        const hoverKey = td?.getAttribute("data-cell-key") ?? null;
+
+        if (!isDragging && hoverKey && hoverKey !== key) {
+          isDragging = true;
+          blurGridControlFocus();
+          setEditingCell(null);
+          document.body.style.userSelect = "none";
+          window.getSelection()?.removeAllRanges();
+          onSelectNonSubResource();
+        }
+
+        if (!isDragging) return;
+
+        // Soft edge auto-scroll inside grid viewport
+        const container = scrollContainerRef.current;
+        if (container) {
+          const rect = container.getBoundingClientRect();
+          const stickyLeft =
+            viewMode === "transposed"
+              ? propColWidth
+              : columnWidths["__frozen__"] ?? 210;
+          const stickyTop = theadRef.current?.getBoundingClientRect().height ?? 36;
+          const edge = 26;
+          const step = 18;
+          if (me.clientX > rect.right - edge) container.scrollLeft += step;
+          else if (me.clientX < rect.left + stickyLeft + edge)
+            container.scrollLeft -= step;
+          if (me.clientY > rect.bottom - edge) container.scrollTop += step;
+          else if (me.clientY < rect.top + stickyTop + edge)
+            container.scrollTop -= step;
+        }
+
+        if (hoverKey && hoverKey !== lastHoverKey) {
+          const parsed = parseCellKey(hoverKey);
+          if (!parsed) return;
+          const hRowIdx = rowIndexMap.get(parsed.rowResPath);
+          const hFieldIdx = visibleFieldIndexMap.get(parsed.fieldKey);
+          if (hRowIdx === undefined || hFieldIdx === undefined) return;
+          const endPos = toVisualPos(hRowIdx, hFieldIdx, viewMode);
+          const rectKeys = computeRectSelectionKeys(
+            startPos,
+            endPos,
+            rowResPaths,
+            visibleFieldKeys,
+            viewMode
+          );
+          setSelectedCell(coord);
+          setSelectionAnchor(coord);
+          setSelectionCursor(parsed);
+          setSelectedCellKeys(rectKeys);
+          lastHoverKey = hoverKey;
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        document.body.style.userSelect = prevUserSelect;
+        dragSelectCleanupRef.current = null;
+        if (isDragging) {
+          scheduleClearSuppressClick();
+        }
+      };
+
+      dragSelectCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [
+      contextMenu,
+      fieldContextMenu,
+      groupContextMenu,
+      editingAlias,
+      editingGroupName,
+      editingCell,
+      selectionAnchor,
+      selectedCell,
+      selectedCellKeys,
+      rowIndexMap,
+      visibleFieldIndexMap,
+      rowResPaths,
+      visibleFieldKeys,
+      viewMode,
+      propColWidth,
+      columnWidths,
+      blurGridControlFocus,
+      isDrawerSubResourceField,
+      onSelectNonSubResource,
+      scheduleClearSuppressClick,
+    ]
+  );
+
+  const handleCellClick = (
+    e: React.MouseEvent,
+    row: LoadedTresRow,
+    item: FieldItem
+  ) => {
+    e.stopPropagation();
+    selectCell(row, item);
+  };
+
+  const handleCellDoubleClick = (
+    e: React.MouseEvent,
+    row: LoadedTresRow,
+    item: FieldItem
+  ) => {
+    e.stopPropagation();
+    if (
+      isDirectTypeEditableField(item.field) ||
+      isCompositeFocusableField(item.field)
+    ) {
+      requestEditCell(row, item, "edit");
+    }
+  };
+
+  const handleBlankAreaClick = () => {
+    clearSelection();
+    setEditingAlias(null);
+    setEditingGroupName(null);
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    onSelectNonSubResource();
+  };
+
+  const renderCellOverlays = (
+    visRow: number,
+    visCol: number,
+    isCellInSelection: boolean,
+    isSingleSelected: boolean,
+    isFocusCell: boolean,
+    isCellEditing: boolean,
+    isCellInCopiedSource: boolean
+  ) => {
+    const showMultiSelection =
+      isCellInSelection && !isSingleSelected && !isCellEditing;
+    if (!showMultiSelection && !isCellInCopiedSource) return null;
+
+    const selEdges = showMultiSelection
+      ? getRegionEdgeFlags(
+          visRow,
+          visCol,
+          selectedCellKeys,
+          rowResPaths,
+          visibleFieldKeys,
+          viewMode
+        )
+      : null;
+
+    const copyEdges =
+      isCellInCopiedSource && copiedSource
+        ? getRegionEdgeFlags(
+            visRow,
+            visCol,
+            copiedSource.keys,
+            rowResPaths,
+            visibleFieldKeys,
+            viewMode
+          )
+        : null;
+
+    return (
+      <>
+        {selEdges && (
+          <span
+            aria-hidden="true"
+            style={{
+              borderTopWidth: selEdges.top ? 1.5 : 0,
+              borderBottomWidth: selEdges.bottom ? 1.5 : 0,
+              borderLeftWidth: selEdges.left ? 1.5 : 0,
+              borderRightWidth: selEdges.right ? 1.5 : 0,
+            }}
+            className={`pointer-events-none absolute inset-0 z-[3] border-solid border-[#5c85d6] ${
+              isFocusCell
+                ? "bg-[#5c85d6]/[0.11] shadow-[inset_0_0_0_1px_rgba(126,161,232,0.45)]"
+                : "bg-[#5c85d6]/[0.17]"
+            }`}
+          />
+        )}
+        {copyEdges && copiedSource && (
+          <span
+            key={`copy-src-${copiedSource.flashToken}`}
+            aria-hidden="true"
+            style={{
+              borderTopWidth: copyEdges.top ? 1.5 : 0,
+              borderBottomWidth: copyEdges.bottom ? 1.5 : 0,
+              borderLeftWidth: copyEdges.left ? 1.5 : 0,
+              borderRightWidth: copyEdges.right ? 1.5 : 0,
+            }}
+            className="pointer-events-none absolute inset-0 z-[4] border-solid ts-copy-source-overlay ts-copy-source-flash"
+          />
+        )}
+      </>
+    );
+  };
+
+  const beginEditGroupName = (rawGroupName: string) => {
+    if (!rawGroupName) return;
+    setEditingGroupName({
+      rawGroupName,
+      draft: getGroupCustomName(rawGroupName),
+    });
+  };
+
+  const commitGroupName = () => {
+    if (!editingGroupName) return;
+    onSetGroupAlias(
+      baseClass.className,
+      editingGroupName.rawGroupName,
+      editingGroupName.draft.trim()
+    );
+    setEditingGroupName(null);
+  };
+
+  const beginEditAlias = (item: FieldItem) => {
+    const cur = getAlias(item.field);
+    setEditingAlias({
+      fieldKey: item.key,
+      definedIn: item.field.definedIn,
+      fieldName: item.field.name,
+      draft: cur,
+    });
+  };
+
+  const commitAlias = () => {
+    if (!editingAlias) return;
+    onSetFieldAlias(
+      editingAlias.definedIn,
+      editingAlias.fieldName,
+      editingAlias.draft.trim()
+    );
+    setEditingAlias(null);
+  };
+
+  // Render the single-line field header content (Alias + optional rawName on left, inline right-aligned Type on right!)
+  const renderFieldLabelSingleLine = (
+    item: FieldItem,
+    canFlatten: boolean,
+    isFirstFlattenedChild: boolean
+  ) => {
+    const alias = getAlias(item.field);
+    const isEditing = editingAlias?.fieldKey === item.key;
+
+    if (isEditing && editingAlias) {
+      return (
+        <input
+          autoFocus
+          value={editingAlias.draft}
+          placeholder={item.field.name}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) =>
+            setEditingAlias({ ...editingAlias, draft: e.target.value })
+          }
+          onBlur={commitAlias}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitAlias();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setEditingAlias(null);
+            }
+          }}
+          className={`w-full h-[1.75em] min-h-[22px] px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] ${fontCls} text-left text-[#f4f4f5] placeholder-[#71717a]`}
+        />
+      );
+    }
+
+    return (
+      <div className="flex items-center justify-between gap-2 min-w-0 w-full">
+        {/* Left: Alias takes strict priority (shrink-0); raw English name compresses/truncates first */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+          {item.parentSubField && (
+            <span className="text-[0.83em] text-[#63636e] shrink-0">↳</span>
+          )}
+          {alias ? (
+            <>
+              <span
+                className={`${fontCls} text-[#e4e4e7] font-medium shrink-0 max-w-full truncate`}
+              >
+                {alias}
+              </span>
+              {displaySettings.aliasDisplayMode === "alias_with_raw" && (
+                <span className="font-mono text-[0.83em] text-[#6b6b76] truncate min-w-0 flex-1">
+                  {item.field.name}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className={`font-mono ${fontCls} text-[#d4d4d8] truncate`}>
+              {item.field.name}
+            </span>
+          )}
+        </div>
+
+        {/* Right: Single-line Right-Aligned Type Tag + optional Flatten Icon */}
+        <div className="flex items-center gap-1 shrink-0 max-w-[44%]">
+          {displaySettings.showFieldType && (
+            <span className="text-[0.83em] font-mono text-[#6b6b76] truncate text-right">
+              {item.field.rawType}
+            </span>
+          )}
+
+          {canFlatten && (
+            <button
+              type="button"
+              data-tooltip="将该 SubResource 属性打平展开"
+              onClick={(e) => {
+                e.stopPropagation();
+                setFlattenedFields((p) => ({
+                  ...p,
+                  [item.field.name]: true,
+                }));
+              }}
+              className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
+            >
+              <Columns3 className="w-3 h-3" />
+            </button>
+          )}
+
+          {isFirstFlattenedChild && item.parentSubField && (
+            <button
+              type="button"
+              data-tooltip="收起打平的子属性"
+              onClick={(e) => {
+                e.stopPropagation();
+                setFlattenedFields((p) => ({
+                  ...p,
+                  [item.parentSubField!.name]: false,
+                }));
+              }}
+              className="p-0.5 rounded text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
+            >
+              <Columns3 className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const handleCellContextMenu = useCallback(
+    (
+      e: React.MouseEvent<HTMLTableCellElement>,
+      row: LoadedTresRow,
+      item: FieldItem
+    ) => {
+      // Allow native text-editing context menu when right-clicking directly inside an active text input
+      if (isEditableContextMenuTarget(e.target)) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      setContextMenu(null);
+      setFieldContextMenu(null);
+      setGroupContextMenu(null);
+
+      const cellKey = cellKeyOf(row.resPath, item.key);
+      const isAlreadyInSelection =
+        selectedCellKeys.has(cellKey) ||
+        (selectedCell?.rowResPath === row.resPath &&
+          selectedCell?.fieldKey === item.key);
+
+      if (!isAlreadyInSelection) {
+        blurGridControlFocus();
+        selectCell(row, item);
+      }
+
+      setCellContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        rowResPath: row.resPath,
+        fieldKey: item.key,
+      });
+    },
+    [blurGridControlFocus, selectCell, selectedCell, selectedCellKeys]
+  );
+
+  // Context menus portal (unified visual spec via ContextMenu primitives)
+  const contextMenuPortals = (
+    <>
+      {contextMenu && (
+        <ContextMenu x={contextMenu.x} y={contextMenu.y}>
+          <ContextMenuHeader
+            icon={<FileCode2 className="w-3 h-3 text-[#8a8a96]" />}
+          >
+            {contextMenu.row.fileName}
+          </ContextMenuHeader>
+          <ContextMenuItem
+            icon={<CopyPlus className="w-3 h-3" />}
+            onClick={() => {
+              onCloneRow(contextMenu.row);
+              setContextMenu(null);
+            }}
+          >
+            克隆为新 .tres…
+          </ContextMenuItem>
+          <ContextMenuItem
+            icon={<ClipboardCopy className="w-3 h-3" />}
+            onClick={() => {
+              onCopyFullTres(contextMenu.row);
+              setContextMenu(null);
+            }}
+          >
+            复制该 .tres 全文
+          </ContextMenuItem>
+          {contextMenu.row.isDirty && !contextMenu.row.isNew && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuItem
+                danger
+                icon={<RotateCcw className="w-3 h-3" />}
+                onClick={() => {
+                  onRevertRow(contextMenu.row);
+                  setContextMenu(null);
+                }}
+              >
+                撤销未保存修改
+              </ContextMenuItem>
+            </>
+          )}
+        </ContextMenu>
+      )}
+
+      {fieldContextMenu && (
+        <ContextMenu x={fieldContextMenu.x} y={fieldContextMenu.y}>
+          <ContextMenuHeader mono>
+            {fieldContextMenu.field.name}
+          </ContextMenuHeader>
+          <ContextMenuItem
+            icon={<Pencil className="w-3 h-3" />}
+            onClick={() => {
+              const hit = fieldItems.find(
+                (i) => i.field.name === fieldContextMenu.field.name
+              );
+              if (hit) beginEditAlias(hit);
+              setFieldContextMenu(null);
+            }}
+          >
+            设置自定义名称
+          </ContextMenuItem>
+          {fieldContextMenu.currentAlias && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuItem
+                danger
+                icon={<Trash2 className="w-3 h-3" />}
+                onClick={() => {
+                  onSetFieldAlias(
+                    fieldContextMenu.field.definedIn,
+                    fieldContextMenu.field.name,
+                    ""
+                  );
+                  setFieldContextMenu(null);
+                }}
+              >
+                清除自定义名称
+              </ContextMenuItem>
+            </>
+          )}
+        </ContextMenu>
+      )}
+
+      {groupContextMenu && (
+        <ContextMenu x={groupContextMenu.x} y={groupContextMenu.y}>
+          <ContextMenuHeader>{groupContextMenu.rawGroupName}</ContextMenuHeader>
+          <ContextMenuItem
+            icon={<Pencil className="w-3 h-3" />}
+            onClick={() => {
+              beginEditGroupName(groupContextMenu.rawGroupName);
+              setGroupContextMenu(null);
+            }}
+          >
+            设置自定义名称
+          </ContextMenuItem>
+          {groupContextMenu.currentCustomName && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuItem
+                danger
+                icon={<Trash2 className="w-3 h-3" />}
+                onClick={() => {
+                  onSetGroupAlias(
+                    baseClass.className,
+                    groupContextMenu.rawGroupName,
+                    ""
+                  );
+                  setGroupContextMenu(null);
+                }}
+              >
+                清除自定义名称
+              </ContextMenuItem>
+            </>
+          )}
+        </ContextMenu>
+      )}
+
+      {cellContextMenu && (() => {
+        const clickedKey = cellKeyOf(
+          cellContextMenu.rowResPath,
+          cellContextMenu.fieldKey
+        );
+        const effectiveSelectedKeys =
+          selectedCellKeys.size > 0 && selectedCellKeys.has(clickedKey)
+            ? selectedCellKeys
+            : new Set([clickedKey]);
+        const effectiveFocus: CellCoord =
+          selectedCell &&
+          effectiveSelectedKeys.has(
+            cellKeyOf(selectedCell.rowResPath, selectedCell.fieldKey)
+          )
+            ? selectedCell
+            : {
+                rowResPath: cellContextMenu.rowResPath,
+                fieldKey: cellContextMenu.fieldKey,
+              };
+        const targetRow = rows.find(
+          (r) => r.resPath === effectiveFocus.rowResPath
+        );
+        const targetItem = visibleFieldItems.find(
+          (f) => f.key === effectiveFocus.fieldKey
+        );
+        const isSingle = effectiveSelectedKeys.size <= 1;
+        const canEdit =
+          isSingle &&
+          !!targetRow &&
+          !!targetItem &&
+          targetItem.field.kind !== "readonly";
+        const hasClipboard = Boolean(activeClipboardRef.current);
+
+        return (
+          <ContextMenu x={cellContextMenu.x} y={cellContextMenu.y}>
+            <ContextMenuItem
+              icon={<Pencil className="w-3 h-3" />}
+              shortcut="F2"
+              disabled={!canEdit}
+              onClick={() => {
+                if (canEdit && targetRow && targetItem) {
+                  performEditCell(targetRow, targetItem);
+                }
+                setCellContextMenu(null);
+              }}
+            >
+              编辑
+            </ContextMenuItem>
+            <ContextMenuItem
+              icon={<Copy className="w-3 h-3" />}
+              shortcut="Ctrl+C"
+              onClick={() => {
+                performCopySelection(effectiveSelectedKeys, effectiveFocus);
+                setCellContextMenu(null);
+              }}
+            >
+              复制
+            </ContextMenuItem>
+            <ContextMenuItem
+              icon={<ClipboardPaste className="w-3 h-3" />}
+              shortcut="Ctrl+V"
+              disabled={!hasClipboard}
+              onClick={() => {
+                if (hasClipboard) {
+                  performPasteSelection(effectiveSelectedKeys, effectiveFocus);
+                }
+                setCellContextMenu(null);
+              }}
+            >
+              粘贴
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem
+              icon={<RotateCcw className="w-3 h-3" />}
+              onClick={() => {
+                performResetSelection(effectiveSelectedKeys);
+                setCellContextMenu(null);
+              }}
+            >
+              重置
+            </ContextMenuItem>
+          </ContextMenu>
+        );
+      })()}
+
+      {fileReorder.draggingIdx !== null &&
+        fileReorder.pointerPos &&
+        rows[fileReorder.draggingIdx] &&
+        createPortal(
+          <div
+            style={{
+              left: fileReorder.pointerPos.x + 14,
+              top: fileReorder.pointerPos.y + 12,
+            }}
+            className="fixed z-50 pointer-events-none px-2.5 py-1 rounded border border-[#5c85d6]/80 bg-[#232634]/95 text-xs font-medium text-[#eef2ff] shadow-xl shadow-black/60 flex items-center gap-1.5 max-w-[240px]"
+          >
+            <FileCode2 className="w-3.5 h-3.5 text-[#7ea1e8] shrink-0" />
+            <span className="truncate">
+              {rows[fileReorder.draggingIdx].fileName}
+            </span>
+          </div>,
+          document.body
+        )}
+    </>
+  );
+
+  // =========================================================================
+  // VIEW 1 (DEFAULT): TRANSPOSED — Fields as Rows, .tres Files as Columns
+  // =========================================================================
+  if (viewMode === "transposed") {
+    const defaultFileColW = getFileColDefaultWidth(
+      displaySettings.defaultColWidth
+    );
+    const fileColWidths = rows.map(
+      (row) => columnWidths[`__file__:${row.resPath}`] ?? defaultFileColW
+    );
+    const totalTableWidth =
+      propColWidth + fileColWidths.reduce((sum, w) => sum + w, 0);
+
+    return (
+      <div
+        ref={scrollContainerRef}
+        data-grid-scroll
+        onScroll={handleGridScroll}
+        onMouseDown={handleMiddleDragStart}
+        onClickCapture={handleGridClickCapture}
+        onClick={handleBlankAreaClick}
+        className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
+      >
+        <table
+          style={rows.length > 0 ? { width: totalTableWidth } : undefined}
+          className={`border-collapse table-fixed ${
+            rows.length === 0 ? "w-full" : ""
+          } ${fontCls}`}
+        >
+          <colgroup>
+            <col style={{ width: propColWidth }} />
+            {rows.length === 0 ? (
+              <col />
+            ) : (
+              rows.map((row, idx) => (
+                <col key={row.resPath} style={{ width: fileColWidths[idx] }} />
+              ))
+            )}
+          </colgroup>
+          <thead ref={theadRef} className="sticky top-0 z-20 select-none">
+            <tr className="bg-[#242428]">
+              <th
+                style={{
+                  width: propColWidth,
+                  minWidth: propColWidth,
+                  maxWidth: propColWidth,
+                }}
+                className={`sticky top-0 left-0 z-30 bg-[#242428] px-3 py-1.5 text-left align-middle ${frozenCornerEdgeCls}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`${fontCls} font-semibold leading-snug text-[#e4e4e7]`}>
+                    属性
+                  </span>
+                  <span className="text-[0.83em] text-[#71717a] tabular-nums shrink-0">
+                    {fieldItems.length} 属性 · {rows.length} 文件
+                  </span>
+                </div>
+                <div
+                  data-no-drag
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => startResize("__prop_col__", propColWidth, e)}
+                  className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/60 transition-colors"
+                />
+              </th>
+
+              {rows.length === 0 ? (
+                <th
+                  className={`relative bg-[#242428] px-4 py-1.5 text-left ${fontCls} font-normal text-[#71717a] ${frozenBottomEdgeCls}`}
+                >
+                  无匹配文件
+                </th>
+              ) : (
+                rows.map((row, rowIdx) => {
+                  const colKey = `__file__:${row.resPath}`;
+                  const colW = columnWidths[colKey] ?? defaultFileColW;
+                  const { stem, ext } = splitFileNameExt(row.fileName);
+                  const subDir = row.relToDir.includes("/")
+                    ? row.relToDir.slice(0, row.relToDir.lastIndexOf("/"))
+                    : "";
+                  const rowClass = resolveRootResourceClass(row.doc, index);
+                  const isSubclass =
+                    rowClass && rowClass.className !== baseClass.className;
+                  const isDraggingCol = fileReorder.draggingIdx === rowIdx;
+                  const isDropBefore =
+                    fileReorder.draggingIdx !== null &&
+                    fileReorder.overIdx === rowIdx &&
+                    fileReorder.draggingIdx > rowIdx;
+                  const isDropAfter =
+                    fileReorder.draggingIdx !== null &&
+                    fileReorder.overIdx === rowIdx &&
+                    fileReorder.draggingIdx < rowIdx;
+
+                  return (
+                    <th
+                      key={row.resPath}
+                      ref={fileReorder.setItemRef(rowIdx)}
+                      style={{ width: colW, minWidth: colW, maxWidth: colW }}
+                      data-tooltip={
+                        rows.length > 1
+                          ? `${row.resPath}\n按住可左右拖拽调整顺序`
+                          : row.resPath
+                      }
+                      onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setContextMenu({ x: e.clientX, y: e.clientY, row });
+                      }}
+                      className={`relative border-r border-[#303036] px-2.5 py-1.5 text-left align-middle transition-colors touch-none ${
+                        rows.length > 1
+                          ? "cursor-grab active:cursor-grabbing"
+                          : "cursor-default"
+                      } ${
+                        isDraggingCol
+                          ? "opacity-55 bg-[#2c3142]"
+                          : "bg-[#242428] hover:bg-[#2a2a30]"
+                      } ${frozenBottomEdgeCls}`}
+                    >
+                      {isDropBefore && (
+                        <div className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-[#5c85d6] z-20" />
+                      )}
+                      {isDropAfter && (
+                        <div className="pointer-events-none absolute top-0 bottom-0 right-0 w-[2px] bg-[#5c85d6] z-20" />
+                      )}
+                      <div className="flex items-center gap-1.5 min-w-0 leading-snug">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            row.isNew
+                              ? "bg-[#6ba587]"
+                              : row.isDirty
+                              ? "bg-[#d99b43]"
+                              : "bg-transparent"
+                          }`}
+                        />
+                        <span className="truncate font-medium text-[#e4e4e7]">
+                          {stem}
+                          {ext && (
+                            <span className="text-[#63636e] font-normal">
+                              {ext}
+                            </span>
+                          )}
+                        </span>
+                        {isSubclass && (
+                          <span className="text-[0.83em] font-mono px-1 rounded bg-[#2d2d35] text-[#a1a1aa] border border-[#3a3a44] shrink-0">
+                            {rowClass.className}
+                          </span>
+                        )}
+                      </div>
+                      {subDir && (
+                        <div className="text-[0.83em] text-[#71717a] truncate flex items-center gap-1 mt-0.5 pl-3">
+                          <Folder className="w-[0.95em] h-[0.95em] shrink-0" />
+                          <span className="truncate">{subDir}</span>
+                        </div>
+                      )}
+
+                      <div
+                        data-no-drag
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => startResize(colKey, colW, e)}
+                        className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/60 transition-colors"
+                      />
+                    </th>
+                  );
+                })
+              )}
+            </tr>
+          </thead>
+
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={2}
+                  className="py-16 text-center text-xs text-[#71717a]"
+                >
+                  {fileSearchQuery.trim() ? (
+                    <>
+                      未找到匹配「
+                      <span className="font-mono text-[#d4d4d8]">
+                        {fileSearchQuery.trim()}
+                      </span>
+                      」的文件
+                    </>
+                  ) : (
+                    <>
+                      当前目录未找到匹配{" "}
+                      <span className="font-mono text-[#d4d4d8]">
+                        {baseClass.className}
+                      </span>{" "}
+                      的 `.tres` 文件
+                    </>
+                  )}
+                </td>
+              </tr>
+            ) : fieldGroups.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={rows.length + 1}
+                  className="py-16 text-center text-xs text-[#71717a]"
+                >
+                  {parsedFieldSearch.isActive ? (
+                    <>
+                      未找到匹配「
+                      <span className="font-mono text-[#d4d4d8]">
+                        {parsedFieldSearch.displayTerm}
+                      </span>
+                      」的{parsedFieldSearch.mode === "group" ? "分组" : "属性"}
+                    </>
+                  ) : (
+                    "当前配表暂无可显示的属性"
+                  )}
+                </td>
+              </tr>
+            ) : (
+              fieldGroups.map((group) => {
+                const customGroupName = getGroupCustomName(group.label);
+                const isEditingGroup =
+                  group.label !== "" &&
+                  editingGroupName?.rawGroupName === group.label;
+
+                return (
+                <React.Fragment key={group.groupKey}>
+                  {/* Full-width Collapsible Group Header Row (omitted for ungrouped top-level fields) */}
+                  {group.label !== "" && (
+                  <tr
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setGroupContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        rawGroupName: group.label,
+                        currentCustomName: customGroupName,
+                      });
+                    }}
+                    className="bg-[#222226] border-b border-[#303036] select-none"
+                  >
+                    <td
+                      colSpan={rows.length + 1}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!isEditingGroup) {
+                          onToggleGroup(group.groupKey);
+                        }
+                      }}
+                      className="p-0 border-r border-[#303036] cursor-pointer hover:bg-[#28282e] transition-colors"
+                    >
+                      <div
+                        className={`sticky left-0 inline-flex items-center gap-1.5 max-w-full overflow-hidden px-3 ${densityPad.groupPy} ${fontCls} font-semibold leading-snug text-[#c8c8d2]`}
+                      >
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleGroup(group.groupKey);
+                          }}
+                          className="inline-flex items-center justify-center shrink-0"
+                        >
+                          {group.collapsed ? (
+                            <ChevronRight className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                          ) : (
+                            <ChevronDown className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                          )}
+                        </span>
+
+                        {isEditingGroup && editingGroupName ? (
+                          <input
+                            autoFocus
+                            value={editingGroupName.draft}
+                            placeholder={group.label}
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setEditingGroupName({
+                                ...editingGroupName,
+                                draft: e.target.value,
+                              })
+                            }
+                            onBlur={commitGroupName}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitGroupName();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingGroupName(null);
+                              }
+                            }}
+                            className={`w-48 h-[1.7em] min-h-[22px] px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] ${fontCls} font-normal text-left text-[#f4f4f5] placeholder-[#71717a]`}
+                          />
+                        ) : (
+                          <span
+                            data-tooltip={
+                              customGroupName ? group.label : undefined
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (groupClickTimerRef.current) {
+                                window.clearTimeout(groupClickTimerRef.current);
+                              }
+                              groupClickTimerRef.current = window.setTimeout(
+                                () => {
+                                  groupClickTimerRef.current = null;
+                                  onToggleGroup(group.groupKey);
+                                },
+                                210
+                              );
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              if (groupClickTimerRef.current) {
+                                window.clearTimeout(groupClickTimerRef.current);
+                                groupClickTimerRef.current = null;
+                              }
+                              beginEditGroupName(group.label);
+                            }}
+                            className="inline-flex items-center gap-1.5 min-w-0 truncate"
+                          >
+                            {customGroupName ? (
+                              <>
+                                <span className="text-[#e4e4e7] truncate">
+                                  {customGroupName}
+                                </span>
+                                {displaySettings.aliasDisplayMode ===
+                                  "alias_with_raw" && (
+                                  <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] truncate">
+                                    {group.label}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="truncate">{group.label}</span>
+                            )}
+                          </span>
+                        )}
+
+                        <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
+                          ({group.items.length})
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                  )}
+
+                  {/* Field Rows inside Group */}
+                  {!group.collapsed &&
+                    group.items.map((item) => {
+                      const canFlatten =
+                        !item.parentSubField &&
+                        item.field.kind === "sub_resource" &&
+                        !!item.field.resourceType &&
+                        getTwoFieldSubResourceSpec(item.field, index) === null &&
+                        (index.classes[item.field.resourceType]?.allFields
+                          .length ?? 0) > 0;
+                      const isFirstFlattenedChild =
+                        !!item.parentSubField &&
+                        item.key.endsWith(
+                          `.${
+                            index.classes[item.parentSubField.resourceType!]
+                              ?.allFields[0]?.name
+                          }`
+                        );
+                      const alias = getAlias(item.field);
+
+                      return (
+                        <tr
+                          key={item.key}
+                          className="border-b border-[#27272d] hover:bg-[#1e1e23] transition-colors"
+                        >
+                          {/* Frozen Left Field Label Cell — SINGLE LINE with right-aligned type & double-click alias */}
+                          <td
+                            style={{
+                              width: propColWidth,
+                              minWidth: propColWidth,
+                              maxWidth: propColWidth,
+                            }}
+                            {...fieldTooltipAttrs(item.field)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              beginEditAlias(item);
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setFieldContextMenu({
+                                x: e.clientX,
+                                y: e.clientY,
+                                field: item.field,
+                                currentAlias: alias,
+                              });
+                            }}
+                            className={`sticky left-0 z-10 bg-[#1c1c20] px-3 ${densityPad.labelPy} text-left align-middle select-none cursor-default ${frozenRightEdgeCls}`}
+                          >
+                            {renderFieldLabelSingleLine(
+                              item,
+                              canFlatten,
+                              isFirstFlattenedChild
+                            )}
+                          </td>
+
+                          {/* Value Cells */}
+                          {rows.map((row, rowIdx) => {
+                            const colKey = `__file__:${row.resPath}`;
+                            const colW = columnWidths[colKey] ?? defaultFileColW;
+                            const dirtyKey =
+                              item.parentSubField?.name ?? item.field.name;
+                            const isCellDirty =
+                              row.dirtyFields.includes(dirtyKey);
+                            const isDrawerActive =
+                              selectedDrawerCell?.rowResPath === row.resPath &&
+                              selectedDrawerCell?.fieldName === dirtyKey;
+                            const cellVal = getCellValue(row, item);
+                            const isDraggingCol =
+                              fileReorder.draggingIdx === rowIdx;
+                            const isDropBefore =
+                              fileReorder.draggingIdx !== null &&
+                              fileReorder.overIdx === rowIdx &&
+                              fileReorder.draggingIdx > rowIdx;
+                            const isDropAfter =
+                              fileReorder.draggingIdx !== null &&
+                              fileReorder.overIdx === rowIdx &&
+                              fileReorder.draggingIdx < rowIdx;
+                            const cellKey = cellKeyOf(row.resPath, item.key);
+                            const fieldIdx =
+                              visibleFieldIndexMap.get(item.key) ?? 0;
+                            const isFocusCell =
+                              selectedCell?.rowResPath === row.resPath &&
+                              selectedCell?.fieldKey === item.key;
+                            const isCellInSelection =
+                              selectedCellKeys.has(cellKey) || isFocusCell;
+                            const isSingleSelected =
+                              isFocusCell && selectedCellKeys.size <= 1;
+                            const isCellEditing =
+                              editingCell?.rowResPath === row.resPath &&
+                              editingCell?.fieldKey === item.key &&
+                              (editingCell.mode === "edit" ||
+                                editingCell.mode === "replace");
+                            const cellEditReq =
+                              editingCell?.rowResPath === row.resPath &&
+                              editingCell?.fieldKey === item.key
+                                ? editingCell
+                                : null;
+                            const isCellInCopiedSource =
+                              copiedSource?.keys.has(cellKey) ?? false;
+
+                            return (
+                              <td
+                                key={cellKey}
+                                ref={setCellRef(cellKey)}
+                                data-cell-key={cellKey}
+                                data-cell-selected={
+                                  isCellInSelection ? "true" : undefined
+                                }
+                                style={{
+                                  width: colW,
+                                  minWidth: colW,
+                                  maxWidth: colW,
+                                }}
+                                onMouseDownCapture={(e) =>
+                                  handleCellMouseDownCapture(
+                                    e,
+                                    row,
+                                    item,
+                                    rowIdx,
+                                    fieldIdx
+                                  )
+                                }
+                                onClick={(e) => handleCellClick(e, row, item)}
+                                onDoubleClick={(e) =>
+                                  handleCellDoubleClick(e, row, item)
+                                }
+                                onContextMenu={(e) =>
+                                  handleCellContextMenu(e, row, item)
+                                }
+                                className={`group/cell relative border-r border-[#27272d] px-2 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                                  isDraggingCol
+                                    ? "opacity-50 bg-[#1f222c]"
+                                    : isCellEditing
+                                    ? "z-[3] bg-[#222530] outline outline-2 -outline-offset-2 outline-[#7ea1e8]"
+                                    : isSingleSelected
+                                    ? `z-[2] outline outline-[1.5px] -outline-offset-[1.5px] outline-[#5c85d6] ${
+                                        isCellDirty
+                                          ? "bg-[#292623]"
+                                          : "bg-[#212531]"
+                                      }`
+                                    : isDrawerActive
+                                    ? "bg-[#252833]"
+                                    : isCellDirty
+                                    ? "bg-[#26231e]"
+                                    : "focus-within:bg-[#232329]"
+                                } ${
+                                  isDropBefore
+                                    ? "shadow-[inset_2px_0_0_#5c85d6]"
+                                    : isDropAfter
+                                    ? "shadow-[inset_-2px_0_0_#5c85d6]"
+                                    : !isDraggingCol && isDrawerActive
+                                    ? "shadow-[inset_2px_0_0_#5c85d6]"
+                                    : !isDraggingCol && isCellDirty
+                                    ? "shadow-[inset_2px_0_0_#d99b43]"
+                                    : ""
+                                }`}
+                              >
+                                <CellEditor
+                                  projectRoot={projectRoot}
+                                  field={item.field}
+                                  value={cellVal}
+                                  doc={row.doc}
+                                  index={index}
+                                  columnSamplePaths={
+                                    columnSamplePathsByField[item.field.name]
+                                  }
+                                  compact
+                                  rowDensity={displaySettings.rowDensity}
+                                  gridManaged
+                                  isSelected={isSingleSelected}
+                                  isEditing={isCellEditing}
+                                  editRequest={cellEditReq}
+                                  onSelectCell={() => selectCell(row, item)}
+                                  onRequestEdit={(mode, initialDraft) =>
+                                    requestEditCell(
+                                      row,
+                                      item,
+                                      mode ?? "edit",
+                                      initialDraft
+                                    )
+                                  }
+                                  onEditComplete={(action) =>
+                                    handleCellEditComplete(row, item, action)
+                                  }
+                                  onChange={(updater) =>
+                                    handleCellChange(row, item, updater)
+                                  }
+                                  onMutateDoc={(mutator) =>
+                                    handleMutateRowDoc(row, item, mutator)
+                                  }
+                                  onOpenSubResourceDrawer={() =>
+                                    onOpenSubResourceDrawer(
+                                      row.resPath,
+                                      dirtyKey
+                                    )
+                                  }
+                                />
+                                {renderCellOverlays(
+                                  fieldIdx,
+                                  rowIdx,
+                                  isCellInSelection,
+                                  isSingleSelected,
+                                  isFocusCell,
+                                  isCellEditing,
+                                  isCellInCopiedSource
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                </React.Fragment>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+
+        {contextMenuPortals}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // VIEW 2: CLASSIC — .tres Files as Rows, Fields as Columns
+  // =========================================================================
+  const frozenWidth = columnWidths["__frozen__"] ?? 210;
+  const visibleColumns: (
+    | { kind: "col"; item: FieldItem }
+    | { kind: "collapsed"; groupKey: string; label: string; count: number }
+  )[] = [];
+  for (const g of fieldGroups) {
+    if (g.collapsed) {
+      visibleColumns.push({
+        kind: "collapsed",
+        groupKey: g.groupKey,
+        label: g.label,
+        count: g.items.length,
+      });
+    } else {
+      for (const it of g.items) {
+        visibleColumns.push({ kind: "col", item: it });
+      }
+    }
+  }
+
+  const classicColWidths = visibleColumns.map((entry) =>
+    entry.kind === "collapsed"
+      ? 64
+      : columnWidths[entry.item.key] ?? entry.item.defaultWidth
+  );
+  const classicTotalWidth =
+    frozenWidth + classicColWidths.reduce((sum, w) => sum + w, 0);
+
+  return (
+    <div
+      ref={scrollContainerRef}
+      data-grid-scroll
+      onScroll={handleGridScroll}
+      onMouseDown={handleMiddleDragStart}
+      onClickCapture={handleGridClickCapture}
+      onClick={handleBlankAreaClick}
+      className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
+    >
+      <table
+        style={
+          visibleColumns.length > 0 ? { width: classicTotalWidth } : undefined
+        }
+        className={`border-collapse table-fixed ${
+          visibleColumns.length === 0 ? "w-full" : ""
+        } ${fontCls}`}
+      >
+        <colgroup>
+          <col style={{ width: frozenWidth }} />
+          {visibleColumns.length === 0 ? (
+            <col />
+          ) : (
+            visibleColumns.map((entry, idx) => (
+              <col
+                key={
+                  entry.kind === "collapsed"
+                    ? `colgroup_collapsed_${entry.groupKey}`
+                    : `colgroup_${entry.item.key}`
+                }
+                style={{ width: classicColWidths[idx] }}
+              />
+            ))
+          )}
+        </colgroup>
+        <thead ref={theadRef} className="sticky top-0 z-20 select-none">
+          <tr className="bg-[#222226] border-b border-[#303036]">
+            <th
+              rowSpan={2}
+              style={{
+                width: frozenWidth,
+                minWidth: frozenWidth,
+                maxWidth: frozenWidth,
+              }}
+              className={`sticky top-0 left-0 z-30 bg-[#242428] px-3 py-1.5 text-left align-bottom ${frozenCornerEdgeCls}`}
+            >
+              <div className={`${fontCls} font-semibold leading-snug text-[#e4e4e7]`}>
+                资源文件 (.tres)
+              </div>
+              <div className="text-[0.83em] text-[#71717a] mt-0.5 tabular-nums font-normal">
+                {rows.length} 行
+              </div>
+              <div
+                data-no-drag
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => startResize("__frozen__", frozenWidth, e)}
+                className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/60 transition-colors"
+              />
+            </th>
+
+            {fieldGroups.length === 0 ? (
+              <th
+                rowSpan={2}
+                className={`relative bg-[#242428] px-4 py-1.5 text-left ${fontCls} font-normal text-[#71717a] ${frozenBottomEdgeCls}`}
+              >
+                {parsedFieldSearch.isActive
+                  ? `未找到匹配「${parsedFieldSearch.displayTerm}」的${
+                      parsedFieldSearch.mode === "group" ? "分组" : "属性"
+                    }`
+                  : "暂无属性"}
+              </th>
+            ) : (
+              fieldGroups.map((g) => {
+              if (!g.label) {
+                return (
+                  <th
+                    key={g.groupKey}
+                    colSpan={g.items.length}
+                    className="border-r border-[#303036] px-2 py-1 text-left bg-[#222226]"
+                  />
+                );
+              }
+              const customGroupName = getGroupCustomName(g.label);
+              return (
+              <th
+                key={g.groupKey}
+                colSpan={g.collapsed ? 1 : g.items.length}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setGroupContextMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    rawGroupName: g.label,
+                    currentCustomName: customGroupName,
+                  });
+                }}
+                className="border-r border-[#303036] px-2 py-1 text-left bg-[#222226] hover:bg-[#28282e] transition-colors"
+              >
+                <button
+                  type="button"
+                  data-tooltip={customGroupName ? g.label : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleGroup(g.groupKey);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    beginEditGroupName(g.label);
+                  }}
+                  className={`flex items-center gap-1.5 ${fontCls} font-semibold leading-snug text-[#c8c8d2] w-full text-left truncate`}
+                >
+                  {g.collapsed ? (
+                    <ChevronRight className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
+                  ) : (
+                    <ChevronDown className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
+                  )}
+                  <span className="truncate">
+                    {customGroupName || g.label}
+                  </span>
+                  <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
+                    ({g.items.length})
+                  </span>
+                </button>
+              </th>
+              );
+            }))}
+          </tr>
+
+          <tr className="bg-[#242428]">
+            {visibleColumns.map((entry) => {
+              if (entry.kind === "collapsed") {
+                return (
+                  <th
+                    key={`col_collapsed_${entry.groupKey}`}
+                    style={{ width: 64, minWidth: 64, maxWidth: 64 }}
+                    className={`relative border-r border-[#303036] px-2 py-1 text-left text-[0.85em] text-[#71717a] bg-[#202024] ${frozenBottomEdgeCls}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleGroup(entry.groupKey);
+                      }}
+                      className="hover:text-[#e4e4e7]"
+                    >
+                      +{entry.count}列
+                    </button>
+                  </th>
+                );
+              }
+              const item = entry.item;
+              const width = columnWidths[item.key] ?? item.defaultWidth;
+              const canFlatten =
+                !item.parentSubField &&
+                item.field.kind === "sub_resource" &&
+                !!item.field.resourceType &&
+                getTwoFieldSubResourceSpec(item.field, index) === null &&
+                (index.classes[item.field.resourceType]?.allFields.length ?? 0) >
+                  0;
+              const isFlattenedFirst =
+                !!item.parentSubField &&
+                item.key.endsWith(
+                  `.${
+                    index.classes[item.parentSubField.resourceType!]
+                      ?.allFields[0]?.name
+                  }`
+                );
+              const alias = getAlias(item.field);
+
+              return (
+                <th
+                  key={item.key}
+                  style={{ width, minWidth: width, maxWidth: width }}
+                  {...fieldTooltipAttrs(item.field)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    beginEditAlias(item);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setFieldContextMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      field: item.field,
+                      currentAlias: alias,
+                    });
+                  }}
+                  className={`relative border-r border-[#303036] px-2.5 py-1.5 text-left font-medium text-[#d4d4d8] align-middle ${frozenBottomEdgeCls}`}
+                >
+                  {renderFieldLabelSingleLine(item, canFlatten, isFlattenedFirst)}
+                  <div
+                    data-no-drag
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => startResize(item.key, width, e)}
+                    className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/60 transition-colors"
+                  />
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td
+                colSpan={Math.max(visibleColumns.length, 1) + 1}
+                className="py-16 px-4 text-center text-[#71717a] text-xs"
+              >
+                {fileSearchQuery.trim() ? (
+                  <>
+                    未找到匹配「
+                    <span className="font-mono text-[#d4d4d8]">
+                      {fileSearchQuery.trim()}
+                    </span>
+                    」的文件
+                  </>
+                ) : (
+                  <>
+                    当前目录未找到匹配{" "}
+                    <span className="font-mono text-[#d4d4d8]">
+                      {baseClass.className}
+                    </span>{" "}
+                    的 `.tres` 文件
+                  </>
+                )}
+              </td>
+            </tr>
+          ) : visibleColumns.length === 0 ? (
+            <tr>
+              <td
+                colSpan={2}
+                className="py-16 px-4 text-center text-[#71717a] text-xs"
+              >
+                {parsedFieldSearch.isActive ? (
+                  <>
+                    未找到匹配「
+                    <span className="font-mono text-[#d4d4d8]">
+                      {parsedFieldSearch.displayTerm}
+                    </span>
+                    」的{parsedFieldSearch.mode === "group" ? "分组" : "属性"}
+                  </>
+                ) : (
+                  "当前配表暂无可显示的属性"
+                )}
+              </td>
+            </tr>
+          ) : (
+            rows.map((row, rowIdx) => {
+              const rowClass = resolveRootResourceClass(row.doc, index);
+              const { stem, ext } = splitFileNameExt(row.fileName);
+              const subDir = row.relToDir.includes("/")
+                ? row.relToDir.slice(0, row.relToDir.lastIndexOf("/"))
+                : "";
+              const isSubclassRow =
+                rowClass && rowClass.className !== baseClass.className;
+              const isDraggingRow = fileReorder.draggingIdx === rowIdx;
+              const isDropBefore =
+                fileReorder.draggingIdx !== null &&
+                fileReorder.overIdx === rowIdx &&
+                fileReorder.draggingIdx > rowIdx;
+              const isDropAfter =
+                fileReorder.draggingIdx !== null &&
+                fileReorder.overIdx === rowIdx &&
+                fileReorder.draggingIdx < rowIdx;
+              const rowDropIndicatorCls = isDropBefore
+                ? "shadow-[inset_0_2px_0_#5c85d6]"
+                : isDropAfter
+                ? "shadow-[inset_0_-2px_0_#5c85d6]"
+                : "";
+
+              return (
+                <tr
+                  key={row.resPath}
+                  ref={fileReorder.setItemRef(rowIdx)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setContextMenu({ x: e.clientX, y: e.clientY, row });
+                  }}
+                  className={`border-b border-[#27272d] hover:bg-[#1e1e23] transition-colors group ${
+                    isDraggingRow ? "opacity-55" : ""
+                  }`}
+                >
+                  <td
+                    style={{
+                      width: frozenWidth,
+                      minWidth: frozenWidth,
+                      maxWidth: frozenWidth,
+                    }}
+                    data-tooltip={
+                      rows.length > 1
+                        ? `${row.resPath}\n按住可上下拖拽调整顺序`
+                        : row.resPath
+                    }
+                    onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
+                    className={`sticky left-0 z-10 px-3 ${densityPad.labelPy} select-none touch-none ${
+                      rows.length > 1
+                        ? "cursor-grab active:cursor-grabbing"
+                        : ""
+                    } ${
+                      isDraggingRow
+                        ? "bg-[#2c3142]"
+                        : "bg-[#1c1c20] group-hover:bg-[#212126]"
+                    } ${frozenRightEdgeCls}`}
+                  >
+                    {isDropBefore && (
+                      <div className="pointer-events-none absolute top-0 left-0 right-0 h-[2px] bg-[#5c85d6] z-20" />
+                    )}
+                    {isDropAfter && (
+                      <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-[2px] bg-[#5c85d6] z-20" />
+                    )}
+                    <div className="flex items-center gap-1.5 min-w-0 leading-snug">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          row.isNew
+                            ? "bg-[#6ba587]"
+                            : row.isDirty
+                            ? "bg-[#d99b43]"
+                            : "bg-transparent"
+                        }`}
+                      />
+                      <span className="font-medium text-[#e4e4e7] truncate">
+                        {stem}
+                        {ext && (
+                          <span className="text-[#63636e] font-normal">
+                            {ext}
+                          </span>
+                        )}
+                      </span>
+                      {isSubclassRow && (
+                        <span className="text-[0.83em] font-mono px-1 rounded bg-[#2d2d35] text-[#a1a1aa] border border-[#3a3a44] shrink-0">
+                          {rowClass.className}
+                        </span>
+                      )}
+                    </div>
+                    {subDir && (
+                      <div className="text-[0.83em] text-[#71717a] truncate flex items-center gap-1 mt-0.5 pl-3">
+                        <Folder className="w-[0.95em] h-[0.95em] shrink-0" />
+                        <span className="truncate">{subDir}</span>
+                      </div>
+                    )}
+                  </td>
+
+                  {visibleColumns.map((entry) => {
+                    if (entry.kind === "collapsed") {
+                      return (
+                        <td
+                          key={`cell_col_${row.resPath}_${entry.groupKey}`}
+                          style={{ width: 64, minWidth: 64, maxWidth: 64 }}
+                          className={`border-r border-[#27272d] bg-[#1a1a1e] text-left px-2 text-[#52525b] select-none ${rowDropIndicatorCls}`}
+                        >
+                          ···
+                        </td>
+                      );
+                    }
+                    const item = entry.item;
+                    const width = columnWidths[item.key] ?? item.defaultWidth;
+                    const dirtyKey = item.parentSubField?.name ?? item.field.name;
+                    const isCellDirty = row.dirtyFields.includes(dirtyKey);
+                    const isDrawerActive =
+                      selectedDrawerCell?.rowResPath === row.resPath &&
+                      selectedDrawerCell?.fieldName === dirtyKey;
+                    const cellVal = getCellValue(row, item);
+                    const cellKey = cellKeyOf(row.resPath, item.key);
+                    const fieldIdx = visibleFieldIndexMap.get(item.key) ?? 0;
+                    const isFocusCell =
+                      selectedCell?.rowResPath === row.resPath &&
+                      selectedCell?.fieldKey === item.key;
+                    const isCellInSelection =
+                      selectedCellKeys.has(cellKey) || isFocusCell;
+                    const isSingleSelected =
+                      isFocusCell && selectedCellKeys.size <= 1;
+                    const isCellEditing =
+                      editingCell?.rowResPath === row.resPath &&
+                      editingCell?.fieldKey === item.key &&
+                      (editingCell.mode === "edit" ||
+                        editingCell.mode === "replace");
+                    const cellEditReq =
+                      editingCell?.rowResPath === row.resPath &&
+                      editingCell?.fieldKey === item.key
+                        ? editingCell
+                        : null;
+                    const isCellInCopiedSource =
+                      copiedSource?.keys.has(cellKey) ?? false;
+
+                    return (
+                      <td
+                        key={cellKey}
+                        ref={setCellRef(cellKey)}
+                        data-cell-key={cellKey}
+                        data-cell-selected={
+                          isCellInSelection ? "true" : undefined
+                        }
+                        style={{ width, minWidth: width, maxWidth: width }}
+                        onMouseDownCapture={(e) =>
+                          handleCellMouseDownCapture(
+                            e,
+                            row,
+                            item,
+                            rowIdx,
+                            fieldIdx
+                          )
+                        }
+                        onClick={(e) => handleCellClick(e, row, item)}
+                        onDoubleClick={(e) =>
+                          handleCellDoubleClick(e, row, item)
+                        }
+                        onContextMenu={(e) =>
+                          handleCellContextMenu(e, row, item)
+                        }
+                        className={`group/cell relative border-r border-[#27272d] px-1.5 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                          isCellEditing
+                            ? "z-[3] bg-[#222530] outline outline-2 -outline-offset-2 outline-[#7ea1e8]"
+                            : isSingleSelected
+                            ? `z-[2] outline outline-[1.5px] -outline-offset-[1.5px] outline-[#5c85d6] ${
+                                isCellDirty ? "bg-[#292623]" : "bg-[#212531]"
+                              }`
+                            : isDrawerActive
+                            ? "bg-[#252833]"
+                            : isCellDirty
+                            ? "bg-[#26231e]"
+                            : "focus-within:bg-[#232329]"
+                        } ${
+                          rowDropIndicatorCls ||
+                          (isDrawerActive
+                            ? "shadow-[inset_2px_0_0_#5c85d6]"
+                            : isCellDirty
+                            ? "shadow-[inset_2px_0_0_#d99b43]"
+                            : "")
+                        }`}
+                      >
+                        <CellEditor
+                          projectRoot={projectRoot}
+                          field={item.field}
+                          value={cellVal}
+                          doc={row.doc}
+                          index={index}
+                          columnSamplePaths={
+                            columnSamplePathsByField[item.field.name]
+                          }
+                          compact
+                          rowDensity={displaySettings.rowDensity}
+                          gridManaged
+                          isSelected={isSingleSelected}
+                          isEditing={isCellEditing}
+                          editRequest={cellEditReq}
+                          onSelectCell={() => selectCell(row, item)}
+                          onRequestEdit={(mode, initialDraft) =>
+                            requestEditCell(
+                              row,
+                              item,
+                              mode ?? "edit",
+                              initialDraft
+                            )
+                          }
+                          onEditComplete={(action) =>
+                            handleCellEditComplete(row, item, action)
+                          }
+                          onChange={(updater) =>
+                            handleCellChange(row, item, updater)
+                          }
+                          onMutateDoc={(mutator) =>
+                            handleMutateRowDoc(row, item, mutator)
+                          }
+                          onOpenSubResourceDrawer={() =>
+                            onOpenSubResourceDrawer(row.resPath, dirtyKey)
+                          }
+                        />
+                        {renderCellOverlays(
+                          rowIdx,
+                          fieldIdx,
+                          isCellInSelection,
+                          isSingleSelected,
+                          isFocusCell,
+                          isCellEditing,
+                          isCellInCopiedSource
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+      </table>
+
+      {contextMenuPortals}
+    </div>
+  );
+};

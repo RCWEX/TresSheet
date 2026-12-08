@@ -1,0 +1,285 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  ClipboardCopy,
+  FilePlus2,
+  FileText,
+  Save,
+  X,
+} from "lucide-react";
+import { computeLineDiff } from "../godot/diffUtils";
+import { serializeTres } from "../godot/tresSerializer";
+import { checkFileMtimes } from "../services/tauriApi";
+import { ConflictEntry, LoadedTresRow } from "../types/workspace";
+
+interface DiffSaveModalProps {
+  dirtyRows: LoadedTresRow[];
+  onClose: () => void;
+  onConfirmSave: (
+    files: {
+      resPath: string;
+      absPath: string;
+      content: string;
+      expectedMtimeMs: number | null;
+    }[],
+    forceOverwrite: boolean
+  ) => Promise<boolean | void>;
+  onNotify: (msg: string) => void;
+}
+
+export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
+  dirtyRows,
+  onClose,
+  onConfirmSave,
+  onNotify,
+}) => {
+  const [selectedPath, setSelectedPath] = useState<string>(
+    dirtyRows[0]?.resPath ?? ""
+  );
+  const [conflicts, setConflicts] = useState<ConflictEntry[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+
+  const fileDiffs = useMemo(() => {
+    return dirtyRows.map((row) => {
+      const nextContent = serializeTres(row.doc);
+      const lines = computeLineDiff(row.originalContent, nextContent);
+      let added = 0;
+      let removed = 0;
+      for (const l of lines) {
+        if (l.type === "add") added++;
+        else if (l.type === "remove") removed++;
+      }
+      return {
+        row,
+        nextContent,
+        lines,
+        added,
+        removed,
+      };
+    });
+  }, [dirtyRows]);
+
+  useEffect(() => {
+    const items = dirtyRows
+      .filter((r) => !r.isNew && r.mtimeMs !== null)
+      .map((r) => ({ absPath: r.absPath, expectedMtimeMs: r.mtimeMs! }));
+    if (items.length === 0) return;
+    checkFileMtimes(items)
+      .then((res) => setConflicts(res))
+      .catch(() => {});
+  }, [dirtyRows]);
+
+  const active =
+    fileDiffs.find((d) => d.row.resPath === selectedPath) ?? fileDiffs[0];
+  const conflictSet = new Set(conflicts.map((c) => c.absPath));
+
+  const handleCopyText = async (resPath: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPath(resPath);
+      onNotify("已复制 .tres 完整文本");
+      setTimeout(() => setCopiedPath(null), 1600);
+    } catch {
+      onNotify("复制失败：请检查剪贴板权限");
+    }
+  };
+
+  const handleSave = async (force: boolean) => {
+    setSaving(true);
+    try {
+      await onConfirmSave(
+        fileDiffs.map((d) => ({
+          resPath: d.row.resPath,
+          absPath: d.row.absPath,
+          content: d.nextContent,
+          expectedMtimeMs: d.row.isNew ? null : d.row.mtimeMs,
+        })),
+        force
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-5">
+      <div className="w-full max-w-6xl h-[86vh] rounded-lg border border-[#3a3a42] bg-[#1e1e21] shadow-2xl flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-3 border-b border-[#303036] bg-[#242428] flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-[#e4e4e7]">
+            预览改动 ({fileDiffs.length})
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#303038]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Conflict Warning */}
+        {conflicts.length > 0 && (
+          <div className="px-5 py-2 bg-[#2c251c] border-b border-[#5e4a2d] flex items-center gap-2.5 text-xs text-[#e3c28d]">
+            <AlertTriangle className="w-4 h-4 text-[#d99b43] shrink-0" />
+            <div className="flex-1">
+              检测到 <span className="font-semibold">{conflicts.length}</span> 个文件在磁盘上已被外部程序修改，可先复制全文手动合并或点击右下角「强制覆盖写入」。
+            </div>
+          </div>
+        )}
+
+        {/* Split Body */}
+        <div className="flex-1 flex min-h-0">
+          {/* Left File List */}
+          <div className="w-68 border-r border-[#303036] bg-[#1b1b1e] overflow-y-auto shrink-0 p-2 flex flex-col gap-0.5">
+            {fileDiffs.map((item) => {
+              const isSelected = active?.row.resPath === item.row.resPath;
+              const hasConflict = conflictSet.has(item.row.absPath);
+              return (
+                <button
+                  key={item.row.resPath}
+                  type="button"
+                  onClick={() => setSelectedPath(item.row.resPath)}
+                  className={`relative w-full pl-3 pr-2.5 py-2 rounded text-left transition-colors flex flex-col gap-1 ${
+                    isSelected
+                      ? "bg-[#28282e] text-[#f4f4f5]"
+                      : "hover:bg-[#232328] text-[#c4c4cc]"
+                  }`}
+                >
+                  {isSelected && (
+                    <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[#5c85d6]" />
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    {item.row.isNew ? (
+                      <FilePlus2 className="w-3.5 h-3.5 text-[#6ba587] shrink-0" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5 text-[#8a8a96] shrink-0" />
+                    )}
+                    <span className="text-xs font-medium truncate flex-1">
+                      {item.row.fileName}
+                    </span>
+                    {hasConflict && (
+                      <span data-tooltip="磁盘文件存在外部修改冲突" className="shrink-0">
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#d99b43]" />
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
+                    <span className="text-[#71717a] truncate max-w-[145px]">
+                      {item.row.relToDir}
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[#6ba587]">+{item.added}</span>
+                      <span className="text-[#d67b7b]">-{item.removed}</span>
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Diff Viewer */}
+          <div className="flex-1 flex flex-col min-w-0 bg-[#18181b]">
+            {active ? (
+              <>
+                <div className="px-4 py-2 border-b border-[#303036] bg-[#202024] flex items-center justify-between gap-2">
+                  <div className="text-xs font-mono text-[#a1a1aa] truncate">
+                    {active.row.resPath}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopyText(active.row.resPath, active.nextContent)
+                    }
+                    className="px-2.5 py-1 rounded bg-[#2a2a2f] hover:bg-[#33333b] text-xs text-[#d4d4d8] flex items-center gap-1.5 shrink-0 border border-[#383842]"
+                  >
+                    {copiedPath === active.row.resPath ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#6ba587]" />
+                        已复制
+                      </>
+                    ) : (
+                      <>
+                        <ClipboardCopy className="w-3.5 h-3.5" />
+                        复制该 .tres 全文
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-auto font-mono text-[12px] leading-5 py-2 tabular-nums">
+                  {active.lines.map((line, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex px-3 whitespace-pre ${
+                        line.type === "add"
+                          ? "bg-[#1d2d25] text-[#b4dec4]"
+                          : line.type === "remove"
+                          ? "bg-[#2e1e20] text-[#e6b3b6]"
+                          : "text-[#8a8a96]"
+                      }`}
+                    >
+                      <span className="w-9 text-left pr-2 text-[#5a5a64] select-none shrink-0">
+                        {line.oldLineNo ?? ""}
+                      </span>
+                      <span className="w-9 text-left pr-2 text-[#5a5a64] select-none shrink-0 border-r border-[#2b2b32] mr-2">
+                        {line.newLineNo ?? ""}
+                      </span>
+                      <span className="w-4 select-none shrink-0 font-bold">
+                        {line.type === "add"
+                          ? "+"
+                          : line.type === "remove"
+                          ? "-"
+                          : " "}
+                      </span>
+                      <span className="flex-1">{line.text}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-[#71717a] text-xs">
+                没有可预览的改动
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3 border-t border-[#303036] bg-[#242428] flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="px-3.5 py-1.5 rounded bg-[#2a2a2f] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8]"
+            >
+              取消
+            </button>
+            {conflicts.length > 0 ? (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSave(true)}
+                className="px-3.5 py-1.5 rounded bg-[#b88235] hover:bg-[#c99040] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                {saving ? "写入中…" : "忽略冲突，强制覆盖写入"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={saving || fileDiffs.length === 0}
+                onClick={() => handleSave(false)}
+                className="px-3.5 py-1.5 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {saving ? "保存中…" : `保存 (${fileDiffs.length})`}
+              </button>
+            )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,613 @@
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
+use tauri::{Emitter, Manager};
+use walkdir::{DirEntry, WalkDir};
+
+struct CloseGuardState {
+    frontend_ready: AtomicBool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedGdFile {
+    pub res_path: String,
+    pub abs_path: String,
+    pub content: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedTresHeader {
+    pub res_path: String,
+    pub abs_path: String,
+    pub first_line: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GodotProjectScanResult {
+    pub project_root: String,
+    pub project_name: String,
+    pub gd_files: Vec<ScannedGdFile>,
+    pub uid_map: HashMap<String, String>,
+    pub project_files: Vec<String>,
+    pub tres_headers: Vec<ScannedTresHeader>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TresFileEntry {
+    pub res_path: String,
+    pub abs_path: String,
+    pub rel_to_dir: String,
+    pub file_name: String,
+    pub content: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReadResult {
+    pub abs_path: String,
+    pub content: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteFileRequest {
+    pub abs_path: String,
+    pub content: String,
+    pub expected_mtime_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictEntry {
+    pub abs_path: String,
+    pub expected_mtime_ms: u64,
+    pub actual_mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrittenFileInfo {
+    pub abs_path: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchWriteResult {
+    pub ok: bool,
+    pub conflicts: Vec<ConflictEntry>,
+    pub written: Vec<WrittenFileInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MtimeCheckItem {
+    pub abs_path: String,
+    pub expected_mtime_ms: u64,
+}
+
+fn is_ignored_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    matches!(
+        name.as_ref(),
+        ".godot" | ".git" | ".import" | "node_modules" | ".vscode" | ".idea" | "addons"
+    )
+}
+
+fn file_mtime_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn to_res_path(root: &Path, full: &Path) -> Option<String> {
+    let rel = full.strip_prefix(root).ok()?;
+    let norm = rel.to_string_lossy().replace('\\', "/");
+    Some(format!("res://{}", norm))
+}
+
+fn extract_uid_from_text(text: &str) -> Option<String> {
+    let start = text.find("uid://")?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '/')
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+fn parse_project_name(project_godot_content: &str) -> String {
+    for line in project_godot_content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config/name=") {
+            return rest.trim().trim_matches('"').to_string();
+        }
+    }
+    "Godot Project".to_string()
+}
+
+fn portable_config_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| "无法获取程序所在目录".to_string())?;
+    let data_dir = exe_dir.join("data");
+    fs::create_dir_all(&data_dir).map_err(|e| format!("创建 data 目录失败: {}", e))?;
+    Ok(data_dir.join("workspace.json"))
+}
+
+fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 ({}): {}", parent.display(), e))?;
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_path = path.with_file_name(format!(".{}.tressheet.tmp", file_name));
+
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败 ({}): {}", tmp_path.display(), e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("写入临时文件失败 ({}): {}", tmp_path.display(), e))?;
+        f.sync_all().ok();
+    }
+
+    // Replace target safely on Windows (fs::rename fails if target exists)
+    if path.exists() {
+        if let Err(_rename_err) = fs::rename(&tmp_path, path) {
+            let bak_path = path.with_file_name(format!(".{}.tressheet.bak", file_name));
+            let _ = fs::remove_file(&bak_path);
+            fs::rename(path, &bak_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("备份原文件失败 ({}): {}", path.display(), e)
+            })?;
+            if let Err(e) = fs::rename(&tmp_path, path) {
+                // Rollback backup
+                let _ = fs::rename(&bak_path, path);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("替换目标文件失败 ({}): {}", path.display(), e));
+            }
+            let _ = fs::remove_file(&bak_path);
+        }
+    } else {
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("写入新文件失败 ({}): {}", path.display(), e)
+        })?;
+    }
+
+    Ok(file_mtime_ms(path))
+}
+
+#[tauri::command]
+fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, String> {
+    let root = PathBuf::from(&project_root);
+    let project_file = root.join("project.godot");
+    if !project_file.is_file() {
+        return Err(format!(
+            "所选目录不是有效的 Godot 项目（未找到 project.godot）：{}",
+            project_root
+        ));
+    }
+
+    let project_godot_text = fs::read_to_string(&project_file).unwrap_or_default();
+    let project_name = parse_project_name(&project_godot_text);
+
+    let mut gd_files = Vec::new();
+    let mut uid_map: HashMap<String, String> = HashMap::new();
+    let mut project_files = Vec::new();
+    let mut tres_headers = Vec::new();
+
+    let walker = WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(res_path) = to_res_path(&root, path) else {
+            continue;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if ext == "uid" {
+            if let Ok(content) = fs::read_to_string(path) {
+                if let Some(uid) = extract_uid_from_text(&content) {
+                    if let Some(target_res) = res_path.strip_suffix(".uid") {
+                        uid_map.insert(target_res.to_string(), uid);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ext == "import" {
+            continue;
+        }
+
+        project_files.push(res_path.clone());
+
+        if ext == "gd" {
+            if let Ok(content) = fs::read_to_string(path) {
+                gd_files.push(ScannedGdFile {
+                    res_path,
+                    abs_path: path.to_string_lossy().to_string(),
+                    content,
+                    mtime_ms: file_mtime_ms(path),
+                });
+            }
+        } else if ext == "tres" {
+            if let Ok(content) = fs::read_to_string(path) {
+                let first_line = content.lines().next().unwrap_or("").to_string();
+                if let Some(uid) = extract_uid_from_text(&first_line) {
+                    uid_map.insert(res_path.clone(), uid);
+                }
+                tres_headers.push(ScannedTresHeader {
+                    res_path,
+                    abs_path: path.to_string_lossy().to_string(),
+                    first_line,
+                    mtime_ms: file_mtime_ms(path),
+                });
+            }
+        }
+    }
+
+    project_files.sort();
+    gd_files.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+    tres_headers.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+
+    Ok(GodotProjectScanResult {
+        project_root,
+        project_name,
+        gd_files,
+        uid_map,
+        project_files,
+        tres_headers,
+    })
+}
+
+#[tauri::command]
+fn read_tres_files_in_dir(
+    project_root: String,
+    dir_rel_path: String,
+) -> Result<Vec<TresFileEntry>, String> {
+    let root = PathBuf::from(&project_root);
+    let clean_rel = dir_rel_path
+        .trim()
+        .trim_start_matches("res://")
+        .trim_matches(|c| c == '/' || c == '\\');
+    let scan_dir = if clean_rel.is_empty() {
+        root.clone()
+    } else {
+        root.join(clean_rel)
+    };
+
+    if !scan_dir.is_dir() {
+        return Err(format!("扫描目录不存在：{}", scan_dir.display()));
+    }
+
+    let mut entries = Vec::new();
+    let walker = WalkDir::new(&scan_dir)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let is_tres = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("tres"))
+            .unwrap_or(false);
+        if !is_tres {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(res_path) = to_res_path(&root, path) else {
+            continue;
+        };
+        let rel_to_dir = path
+            .strip_prefix(&scan_dir)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| res_path.clone());
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        entries.push(TresFileEntry {
+            res_path,
+            abs_path: path.to_string_lossy().to_string(),
+            rel_to_dir,
+            file_name,
+            content,
+            mtime_ms: file_mtime_ms(path),
+        });
+    }
+
+    entries.sort_by(|a, b| a.rel_to_dir.cmp(&b.rel_to_dir));
+    Ok(entries)
+}
+
+#[tauri::command]
+fn read_text_file(abs_path: String) -> Result<FileReadResult, String> {
+    let path = PathBuf::from(&abs_path);
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("读取文件失败 ({}): {}", abs_path, e))?;
+    Ok(FileReadResult {
+        abs_path,
+        content,
+        mtime_ms: file_mtime_ms(&path),
+    })
+}
+
+#[tauri::command]
+fn check_file_mtimes(items: Vec<MtimeCheckItem>) -> Vec<ConflictEntry> {
+    let mut conflicts = Vec::new();
+    for item in items {
+        let path = PathBuf::from(&item.abs_path);
+        if path.exists() {
+            let actual = file_mtime_ms(&path);
+            if actual != item.expected_mtime_ms {
+                conflicts.push(ConflictEntry {
+                    abs_path: item.abs_path,
+                    expected_mtime_ms: item.expected_mtime_ms,
+                    actual_mtime_ms: actual,
+                });
+            }
+        }
+    }
+    conflicts
+}
+
+#[tauri::command]
+fn write_files_atomic(
+    files: Vec<WriteFileRequest>,
+    force_overwrite: bool,
+) -> BatchWriteResult {
+    // 1. Pre-flight mtime conflict check
+    if !force_overwrite {
+        let mut conflicts = Vec::new();
+        for req in &files {
+            if let Some(expected) = req.expected_mtime_ms {
+                let p = PathBuf::from(&req.abs_path);
+                if p.exists() {
+                    let actual = file_mtime_ms(&p);
+                    if actual != expected {
+                        conflicts.push(ConflictEntry {
+                            abs_path: req.abs_path.clone(),
+                            expected_mtime_ms: expected,
+                            actual_mtime_ms: actual,
+                        });
+                    }
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            return BatchWriteResult {
+                ok: false,
+                conflicts,
+                written: Vec::new(),
+                error: Some("检测到磁盘文件已被外部程序（如 Godot）修改，请确认是否覆盖。".to_string()),
+            };
+        }
+    }
+
+    // 2. Atomic write each file
+    let mut written = Vec::new();
+    for req in files {
+        let path = PathBuf::from(&req.abs_path);
+        match atomic_write_text(&path, &req.content) {
+            Ok(new_mtime) => written.push(WrittenFileInfo {
+                abs_path: req.abs_path,
+                mtime_ms: new_mtime,
+            }),
+            Err(err) => {
+                return BatchWriteResult {
+                    ok: false,
+                    conflicts: Vec::new(),
+                    written,
+                    error: Some(err),
+                };
+            }
+        }
+    }
+
+    BatchWriteResult {
+        ok: true,
+        conflicts: Vec::new(),
+        written,
+        error: None,
+    }
+}
+
+#[tauri::command]
+fn load_workspace_config() -> Result<Option<String>, String> {
+    let path = portable_config_path()?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("读取工作区配置失败: {}", e))?;
+    Ok(Some(content))
+}
+
+#[tauri::command]
+fn save_workspace_config(config_json: String) -> Result<(), String> {
+    let path = portable_config_path()?;
+    atomic_write_text(&path, &config_json)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_subdirectories(project_root: String) -> Result<Vec<String>, String> {
+    let root = PathBuf::from(&project_root);
+    if !root.is_dir() {
+        return Err("项目根目录不存在".to_string());
+    }
+    let mut dirs = vec!["".to_string()];
+    let walker = WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e));
+    for entry in walker.flatten() {
+        if entry.file_type().is_dir() {
+            if let Ok(rel) = entry.path().strip_prefix(&root) {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if !norm.is_empty() {
+                    dirs.push(norm);
+                }
+            }
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+#[tauri::command]
+fn set_webview_zoom(webview: tauri::Webview, scale: f64) -> Result<(), String> {
+    let clamped = scale.clamp(0.5, 2.5);
+    webview
+        .set_zoom(clamped)
+        .map_err(|e| format!("设置缩放失败: {}", e))
+}
+
+#[tauri::command]
+fn read_project_image_data_url(
+    project_root: String,
+    res_path: String,
+) -> Result<String, String> {
+    let rel = res_path
+        .trim()
+        .strip_prefix("res://")
+        .unwrap_or(res_path.trim())
+        .trim_start_matches(|c| c == '/' || c == '\\');
+    if rel.is_empty() {
+        return Err("图片路径为空".to_string());
+    }
+
+    let root = PathBuf::from(&project_root);
+    let candidate = root.join(rel);
+
+    // Ensure canonical path stays within project_root
+    let canon_root = fs::canonicalize(&root)
+        .map_err(|e| format!("无法访问项目目录: {}", e))?;
+    let canon_file = fs::canonicalize(&candidate)
+        .map_err(|e| format!("图片不存在 ({}): {}", res_path, e))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("禁止访问项目目录之外的文件".to_string());
+    }
+
+    let ext = canon_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return Err(format!("不支持的图片格式: .{}", ext)),
+    };
+
+    let meta = fs::metadata(&canon_file)
+        .map_err(|e| format!("读取图片元信息失败: {}", e))?;
+    if meta.len() > 16 * 1024 * 1024 {
+        return Err("图片超过 16MB 预览上限".to_string());
+    }
+
+    let bytes = fs::read(&canon_file)
+        .map_err(|e| format!("读取图片失败: {}", e))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{};base64,{}", mime, encoded))
+}
+
+#[tauri::command]
+fn set_close_guard_ready(
+    state: tauri::State<'_, CloseGuardState>,
+    ready: bool,
+) {
+    state.frontend_ready.store(ready, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn force_close_window(
+    window: tauri::Window,
+    state: tauri::State<'_, CloseGuardState>,
+) -> Result<(), String> {
+    state.frontend_ready.store(false, Ordering::SeqCst);
+    window
+        .destroy()
+        .map_err(|e| format!("关闭窗口失败: {}", e))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(CloseGuardState {
+            frontend_ready: AtomicBool::new(false),
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<CloseGuardState>();
+                if state.frontend_ready.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.emit("tressheet://close-requested", ());
+                }
+            }
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            scan_godot_project,
+            read_tres_files_in_dir,
+            read_text_file,
+            check_file_mtimes,
+            write_files_atomic,
+            load_workspace_config,
+            save_workspace_config,
+            list_subdirectories,
+            set_webview_zoom,
+            read_project_image_data_url,
+            set_close_guard_ready,
+            force_close_window,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

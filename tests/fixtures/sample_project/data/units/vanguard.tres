@@ -1,0 +1,30 @@
+[gd_resource type="Resource" script_class="UnitData" load_steps=9 format=3 uid="uid://smpldataunit2"]
+
+[ext_resource type="Script" uid="uid://smplunit00001" path="res://scripts/resources/unit_data.gd" id="1_unit"]
+[ext_resource type="Script" uid="uid://smplabil00001" path="res://scripts/abilities/ability_data.gd" id="2_abil"]
+[ext_resource type="Script" uid="uid://smplstep00001" path="res://scripts/abilities/ability_step.gd" id="3_step"]
+[ext_resource type="Script" uid="uid://smplmod000001" path="res://scripts/abilities/stat_modifier.gd" id="4_mod"]
+[ext_resource type="Texture2D" uid="uid://smplicon00001" path="res://assets/sample_icon.svg" id="5_icon"]
+
+[sub_resource type="Resource" id="Resource_mod1"]
+script = ExtResource("4_mod")
+stat_name = "defense"
+delta = 4.0
+
+[sub_resource type="Resource" id="Resource_step1"]
+script = ExtResource("3_step")
+duration = 3.0
+modifiers = Array[ExtResource("4_mod")]([SubResource("Resource_mod1")])
+
+[sub_resource type="Resource" id="Resource_abil1"]
+script = ExtResource("2_abil")
+ability_name = "Guard Stance"
+icon = ExtResource("5_icon")
+steps = Array[ExtResource("3_step")]([SubResource("Resource_step1")])
+
+[resource]
+script = ExtResource("1_unit")
+unit_name = "Vanguard"
+max_hp = 160
+element = 0
+abilities = Array[ExtResource("2_abil")]([SubResource("Resource_abil1")])

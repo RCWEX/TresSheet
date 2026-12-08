@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+*.local
+
+# Release packages & portable binaries
+release/
+
+# Rust / Tauri build artifacts, auto-generated schemas & local mirror config
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/.cargo/config.toml
+**/*.rs.bk
+
+# Local runtime config / portable workspace data
+# (Anchored /data/ and data/workspace.json avoid ignoring tests/fixtures/*/data/)
+/data/
+data/workspace.json
+*.tressheet.tmp
+*.tressheet.bak
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs, caches & test coverage
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+coverage/
+.vite/
+.cache/
+*.tsbuildinfo
+*.tmp
+*.temp
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

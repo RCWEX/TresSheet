@@ -1,0 +1,11 @@
+[gd_resource type="Resource" script_class="ItemData" load_steps=2 format=3 uid="uid://smpldataitem1"]
+
+[ext_resource type="Script" uid="uid://smplitem00001" path="res://scripts/resources/item_data.gd" id="1_item"]
+
+[resource]
+script = ExtResource("1_item")
+item_name = "Iron Sword"
+description = "A standard training blade."
+rarity = 0
+allowed_roles = Array[int]([0])
+sprite_offset = Vector2(0, -12)

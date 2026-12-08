@@ -1,0 +1,428 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  FolderOpen,
+  FolderX,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Trash2,
+} from "lucide-react";
+import { GdProjectIndex } from "../godot/types";
+import { SheetConfig } from "../types/workspace";
+import { usePointerAxisReorder } from "../hooks/usePointerListReorder";
+import {
+  ContextMenu,
+  ContextMenuHeader,
+  ContextMenuItem,
+  ContextMenuSeparator,
+} from "./ContextMenu";
+
+interface SidebarProps {
+  projectRoot: string | null;
+  projectName: string;
+  index: GdProjectIndex | null;
+  sheets: SheetConfig[];
+  activeSheetId: string | null;
+  dirtyCountBySheet: Record<string, number>;
+  rowCountBySheet: Record<string, number>;
+  scanning: boolean;
+  onPickProject: () => void;
+  onRefreshProject: () => void;
+  onCloseProject: () => void;
+  onSelectSheet: (sheetId: string) => void;
+  onAddSheet: () => void;
+  onEditSheet: (sheet: SheetConfig) => void;
+  onRenameSheet: (sheetId: string, nextName: string) => void;
+  onDeleteSheet: (sheetId: string) => void;
+  onReorderSheets: (fromIdx: number, toIdx: number) => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  projectRoot,
+  projectName,
+  index,
+  sheets,
+  activeSheetId,
+  dirtyCountBySheet,
+  rowCountBySheet,
+  scanning,
+  onPickProject,
+  onRefreshProject,
+  onCloseProject,
+  onSelectSheet,
+  onAddSheet,
+  onEditSheet,
+  onRenameSheet,
+  onDeleteSheet,
+  onReorderSheets,
+}) => {
+  const [renaming, setRenaming] = useState<{
+    sheetId: string;
+    draft: string;
+  } | null>(null);
+  const [sheetContextMenu, setSheetContextMenu] = useState<{
+    x: number;
+    y: number;
+    sheet: SheetConfig;
+  } | null>(null);
+  const [projectContextMenu, setProjectContextMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const sheetListRef = useRef<HTMLDivElement>(null);
+  const sheetReorder = usePointerAxisReorder({
+    itemCount: sheets.length,
+    axis: "vertical",
+    thresholdPx: 5,
+    scrollContainerRef: sheetListRef,
+    onReorder: onReorderSheets,
+  });
+
+  const isAnySheetDragging = sheetReorder.draggingIdx !== null;
+
+  useEffect(() => {
+    if (isAnySheetDragging) {
+      setSheetContextMenu(null);
+      setProjectContextMenu(null);
+    }
+  }, [isAnySheetDragging]);
+
+  useEffect(() => {
+    if (!sheetContextMenu && !projectContextMenu) return;
+    const close = () => {
+      setSheetContextMenu(null);
+      setProjectContextMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", close);
+    };
+  }, [sheetContextMenu, projectContextMenu]);
+
+  const resourceClassCount = index
+    ? Object.values(index.classes).filter((c) => c.isResource).length
+    : 0;
+  const enumCount = index ? Object.keys(index.enums).length : 0;
+
+  const commitRename = () => {
+    if (!renaming) return;
+    const trimmed = renaming.draft.trim();
+    if (trimmed) {
+      onRenameSheet(renaming.sheetId, trimmed);
+    }
+    setRenaming(null);
+  };
+
+  return (
+    <aside className="w-60 min-w-[240px] max-w-[240px] h-full border-r border-[#303036] bg-[#1e1e21] flex flex-col shrink-0 select-none overflow-hidden">
+      {/* Compact Top Project Card (Fixed 3-row geometry across empty/scanning/loaded for zero layout shift) */}
+      <div className="px-2.5 pt-2.5 pb-2.5 border-b border-[#303036]">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={onPickProject}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onPickProject();
+            }
+          }}
+          onContextMenu={(e) => {
+            if (!projectRoot) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setSheetContextMenu(null);
+            setProjectContextMenu({ x: e.clientX, y: e.clientY });
+          }}
+          data-tooltip={projectRoot ?? undefined}
+          className="w-full rounded-md border border-[#303036] bg-[#242428] hover:bg-[#2a2a2f] px-2.5 py-2 text-left transition-colors overflow-hidden cursor-pointer focus:outline-none focus:border-[#5c85d6]/70"
+        >
+          <div className="h-[18px] flex items-center gap-1.5 min-w-0">
+            <FolderOpen className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" />
+            <span className="text-xs leading-4 font-medium text-[#e4e4e7] truncate flex-1 min-w-0">
+              {projectRoot ? projectName : "选择 Godot 项目…"}
+            </span>
+            {projectRoot && (
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRefreshProject();
+                }}
+                onKeyDown={(e) => e.stopPropagation()}
+                data-tooltip="刷新项目"
+                aria-label="刷新项目"
+                className="p-0.5 -mr-0.5 rounded text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#35353d] transition-colors disabled:opacity-40 shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${scanning ? "animate-spin text-[#5c85d6]" : ""}`}
+                />
+              </button>
+            )}
+          </div>
+          <div
+            aria-hidden={!projectRoot}
+            className="mt-1 h-[15px] text-[11px] leading-[15px] text-[#71717a] truncate font-mono"
+          >
+            {projectRoot ?? "\u00A0"}
+          </div>
+          <div
+            aria-hidden={!index}
+            className="mt-1 h-[15px] text-[11px] leading-[15px] text-[#8a8a95] tabular-nums truncate"
+          >
+            {index ? `${resourceClassCount} 类 · ${enumCount} 枚举` : "\u00A0"}
+          </div>
+        </div>
+      </div>
+
+      {/* Sheet Section Header */}
+      <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#8a8a95]">
+          配表映射 ({sheets.length})
+        </span>
+        <button
+          type="button"
+          disabled={!projectRoot || !index}
+          onClick={onAddSheet}
+          className="px-2 py-0.5 rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#323239] hover:text-white text-[11px] font-medium flex items-center gap-1 disabled:opacity-40 transition-colors"
+        >
+          <Plus className="w-3 h-3" />
+          新建
+        </button>
+      </div>
+
+      {/* Sheet List — Pointer Events drag-to-reorder + zero hover jitter + double-click rename + context menu */}
+      <div
+        ref={sheetListRef}
+        className="flex-1 overflow-y-auto overflow-x-hidden px-2 pb-3 flex flex-col gap-0.5"
+      >
+        {sheets.map((sheet, idx) => {
+          const active = sheet.id === activeSheetId;
+          const dirtyCount = dirtyCountBySheet[sheet.id] ?? 0;
+          const rowCount = rowCountBySheet[sheet.id];
+          const isRenaming = renaming?.sheetId === sheet.id;
+          const isDragging = sheetReorder.draggingIdx === idx;
+          const showDropBefore =
+            sheetReorder.draggingIdx !== null &&
+            sheetReorder.overIdx === idx &&
+            sheetReorder.overIdx < sheetReorder.draggingIdx;
+          const showDropAfter =
+            sheetReorder.draggingIdx !== null &&
+            sheetReorder.overIdx === idx &&
+            sheetReorder.overIdx > sheetReorder.draggingIdx;
+
+          return (
+            <div
+              key={sheet.id}
+              ref={sheetReorder.setItemRef(idx)}
+              onPointerDown={(e) => {
+                if (isRenaming) return;
+                sheetReorder.startDrag(idx, e);
+              }}
+              onClick={() => onSelectSheet(sheet.id)}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setRenaming({ sheetId: sheet.id, draft: sheet.name });
+              }}
+              onContextMenu={(e) => {
+                if (isRenaming || isAnySheetDragging) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setProjectContextMenu(null);
+                setSheetContextMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  sheet,
+                });
+              }}
+              className={`group relative w-full rounded-md pl-3 pr-2 py-2 transition-[background-color,color,opacity] overflow-hidden ${
+                isAnySheetDragging ? "cursor-grabbing" : "cursor-pointer"
+              } ${isDragging ? "opacity-45" : ""} ${
+                active
+                  ? "bg-[#28282e] text-[#f4f4f5]"
+                  : isAnySheetDragging
+                  ? "bg-transparent text-[#c4c4cc]"
+                  : "bg-transparent hover:bg-[#25252a] text-[#c4c4cc]"
+              }`}
+            >
+              {showDropBefore && (
+                <span className="pointer-events-none absolute left-1 right-1 top-0 h-[2px] rounded-full bg-[#5c85d6] shadow-[0_0_6px_rgba(92,133,214,0.75)] z-10" />
+              )}
+              {showDropAfter && (
+                <span className="pointer-events-none absolute left-1 right-1 bottom-0 h-[2px] rounded-full bg-[#5c85d6] shadow-[0_0_6px_rgba(92,133,214,0.75)] z-10" />
+              )}
+
+              {active && (
+                <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[#5c85d6]" />
+              )}
+
+              <div className="flex items-center gap-1.5 min-w-0">
+                {isRenaming && renaming ? (
+                  <input
+                    autoFocus
+                    value={renaming.draft}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setRenaming({ ...renaming, draft: e.target.value })
+                    }
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitRename();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setRenaming(null);
+                      }
+                    }}
+                    className="flex-1 min-w-0 h-5 px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] text-xs text-left text-[#f4f4f5]"
+                  />
+                ) : (
+                  <>
+                    <span className="text-xs font-medium truncate flex-1 min-w-0">
+                      {sheet.name}
+                    </span>
+
+                    {dirtyCount > 0 && (
+                      <span
+                        data-tooltip={`${dirtyCount} 个未保存`}
+                        className="w-1.5 h-1.5 rounded-full bg-[#d99b43] shrink-0"
+                      />
+                    )}
+
+                    {/* Fixed-width right slot: row count swaps in-place with edit/delete icons on hover */}
+                    <div className="relative w-12 h-5 shrink-0 flex items-center justify-end">
+                      <span
+                        className={`text-[11px] text-[#71717a] tabular-nums transition-opacity duration-100 pointer-events-none truncate ${
+                          isAnySheetDragging ? "" : "group-hover:opacity-0"
+                        }`}
+                      >
+                        {rowCount !== undefined ? `${rowCount} 行` : ""}
+                      </span>
+                      <div
+                        className={`absolute inset-0 flex items-center justify-end gap-0.5 opacity-0 pointer-events-none transition-opacity duration-100 ${
+                          isAnySheetDragging
+                            ? ""
+                            : "group-hover:opacity-100 group-hover:pointer-events-auto"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          data-tooltip="编辑"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditSheet(sheet);
+                          }}
+                          className="p-1 rounded text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#35353d]"
+                        >
+                          <Settings2 className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          data-tooltip="移除"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSheet(sheet.id);
+                          }}
+                          className="p-1 rounded text-[#a1a1aa] hover:text-[#e57373] hover:bg-[#35353d]"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] font-mono text-[#71717a] min-w-0">
+                <span className="truncate">{sheet.className}</span>
+                <span className="truncate max-w-[100px] text-right">
+                  {sheet.dirRelPath || "/"}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Loaded Project Card Context Menu */}
+      {projectContextMenu && projectRoot && (
+        <ContextMenu x={projectContextMenu.x} y={projectContextMenu.y}>
+          <ContextMenuItem
+            icon={<FolderOpen className="w-3 h-3" />}
+            onClick={() => {
+              setProjectContextMenu(null);
+              onPickProject();
+            }}
+          >
+            切换项目
+          </ContextMenuItem>
+          <ContextMenuItem
+            icon={<RefreshCw className="w-3 h-3" />}
+            disabled={scanning}
+            onClick={() => {
+              setProjectContextMenu(null);
+              onRefreshProject();
+            }}
+          >
+            刷新项目
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            danger
+            icon={<FolderX className="w-3 h-3" />}
+            onClick={() => {
+              setProjectContextMenu(null);
+              onCloseProject();
+            }}
+          >
+            关闭项目
+          </ContextMenuItem>
+        </ContextMenu>
+      )}
+
+      {/* Sheet Mapping Entry Context Menu */}
+      {sheetContextMenu && (
+        <ContextMenu x={sheetContextMenu.x} y={sheetContextMenu.y}>
+          <ContextMenuHeader>{sheetContextMenu.sheet.name}</ContextMenuHeader>
+          <ContextMenuItem
+            icon={<Settings2 className="w-3 h-3" />}
+            onClick={() => {
+              onEditSheet(sheetContextMenu.sheet);
+              setSheetContextMenu(null);
+            }}
+          >
+            编辑
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            danger
+            icon={<Trash2 className="w-3 h-3" />}
+            onClick={() => {
+              onDeleteSheet(sheetContextMenu.sheet.id);
+              setSheetContextMenu(null);
+            }}
+          >
+            删除
+          </ContextMenuItem>
+        </ContextMenu>
+      )}
+    </aside>
+  );
+};

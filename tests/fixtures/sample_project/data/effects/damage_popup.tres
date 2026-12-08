@@ -1,0 +1,13 @@
+[gd_resource type="Resource" script_class="PopupEffectConfig" load_steps=3 format=3 uid="uid://smpldatafx001"]
+
+[ext_resource type="Script" uid="uid://smplfx0000001" path="res://scripts/resources/popup_effect_config.gd" id="1_fx"]
+
+[sub_resource type="Curve" id="Curve_sample1"]
+_data = [Vector2(0, 0), 0.0, 5.0, 0, 0, Vector2(0.4, 1), 0.0, 0.0, 0, 0, Vector2(1, 0), -4.0, 0.0, 0, 0]
+point_count = 3
+
+[resource]
+script = ExtResource("1_fx")
+fade_start_ratio = 0.45
+motion_curve = SubResource("Curve_sample1")
+tint_color = Color(0.90526885, 3.3450872e-06, 1.1551381e-06, 1)

@@ -1,0 +1,148 @@
+import { TresDocument } from "../godot/types";
+
+export interface SheetConfig {
+  id: string;
+  name: string;
+  className: string;
+  dirRelPath: string; // e.g. "data/buildings"
+}
+
+export type TableViewMode = "transposed" | "classic";
+export type RowDensity = "compact" | "standard" | "relaxed";
+export type ColWidthPreset = "compact" | "standard" | "wide";
+export type AliasDisplayMode = "alias_only" | "alias_with_raw";
+export type SortMode =
+  | "path_asc"
+  | "name_asc"
+  | "name_desc"
+  | "dirty_first"
+  | "custom";
+
+export interface DisplaySettings {
+  fontSize: number; // 11 ~ 16
+  rowDensity: RowDensity;
+  defaultColWidth: ColWidthPreset;
+  showFieldType: boolean; // inline right-aligned on same line, or hidden
+  aliasDisplayMode: AliasDisplayMode;
+}
+
+export const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
+  fontSize: 12,
+  rowDensity: "standard",
+  defaultColWidth: "standard",
+  showFieldType: true,
+  aliasDisplayMode: "alias_with_raw",
+};
+
+export interface ProjectWorkspaceSnapshot {
+  sheets: SheetConfig[];
+  activeSheetId: string | null;
+  customFileOrders?: Record<string, string[]>;
+  sortModeBySheet?: Record<string, SortMode>;
+}
+
+export interface WorkspaceConfig {
+  projectRoot: string | null;
+  sheets: SheetConfig[];
+  activeSheetId: string | null;
+  uiScale: number; // e.g. 0.85, 1.0, 1.15, 1.25, 1.4, 1.5
+  viewMode?: TableViewMode; // default: "transposed" (fields vertical, files horizontal)
+  drawerWidth?: number; // default: 420 (320 ~ 640)
+  drawerPinned?: boolean; // default: false
+  display?: DisplaySettings;
+  /** Local-only field custom display names: className -> fieldName -> customName */
+  fieldAliases?: Record<string, Record<string, string>>;
+  /** Local-only group custom display names: className -> rawGroupName -> customName */
+  groupAliases?: Record<string, Record<string, string>>;
+  columnWidths?: Record<string, number>;
+  collapsedGroups?: Record<string, boolean>;
+  /** Per-sheet custom display order of .tres files (sheetId -> ordered list of resPath) */
+  customFileOrders?: Record<string, string[]>;
+  /** Per-sheet persisted sort mode (sheetId -> SortMode) */
+  sortModeBySheet?: Record<string, SortMode>;
+  /** Per-project saved sheet mappings & orders (normalized projectRoot -> snapshot) */
+  projectSnapshots?: Record<string, ProjectWorkspaceSnapshot>;
+}
+
+export interface ScannedGdFile {
+  resPath: string;
+  absPath: string;
+  content: string;
+  mtimeMs: number;
+}
+
+export interface ScannedTresHeader {
+  resPath: string;
+  absPath: string;
+  firstLine: string;
+  mtimeMs: number;
+}
+
+export interface GodotProjectScanResult {
+  projectRoot: string;
+  projectName: string;
+  gdFiles: ScannedGdFile[];
+  uidMap: Record<string, string>;
+  projectFiles: string[];
+  tresHeaders: ScannedTresHeader[];
+}
+
+export interface TresFileEntry {
+  resPath: string;
+  absPath: string;
+  relToDir: string;
+  fileName: string;
+  content: string;
+  mtimeMs: number;
+}
+
+export interface WriteFileRequest {
+  absPath: string;
+  content: string;
+  expectedMtimeMs: number | null;
+}
+
+export interface ConflictEntry {
+  absPath: string;
+  expectedMtimeMs: number;
+  actualMtimeMs: number;
+}
+
+export interface WrittenFileInfo {
+  absPath: string;
+  mtimeMs: number;
+}
+
+export interface BatchWriteResult {
+  ok: boolean;
+  conflicts: ConflictEntry[];
+  written: WrittenFileInfo[];
+  error: string | null;
+}
+
+export interface LoadedTresRow {
+  /** Stable row key (resPath) */
+  resPath: string;
+  absPath: string;
+  relToDir: string;
+  fileName: string;
+  /** Original raw text on disk (or empty for brand-new cloned row) */
+  originalContent: string;
+  /** Baseline AST snapshot from last load or successful save (for real-value dirty diffing) */
+  baselineDoc: TresDocument;
+  /** Current working AST */
+  doc: TresDocument;
+  /** Disk mtime_ms when loaded/saved (null for unsaved new clone) */
+  mtimeMs: number | null;
+  /** True if newly cloned and not yet written to disk */
+  isNew?: boolean;
+  /** Set of modified top-level field names */
+  dirtyFields: string[];
+  /** True if doc differs from originalContent (or isNew) */
+  isDirty: boolean;
+}
+
+export interface SubResourceDrawerTarget {
+  rowResPath: string;
+  fieldName: string;
+}
