@@ -508,6 +508,121 @@ export interface BatchPasteResult {
   firstErrorReason?: string;
 }
 
+export type BlockPasteTilingMode =
+  | "single"
+  | "tile_horizontal"
+  | "tile_vertical"
+  | "tile_both"
+  | "fallback";
+
+export interface BlockPastePlan {
+  pasteRows: number;
+  pasteCols: number;
+  mode: BlockPasteTilingMode;
+}
+
+export interface PlannedBlockPasteCell {
+  visRow: number;
+  visCol: number;
+  srcRow: number;
+  srcCol: number;
+}
+
+/**
+ * Resolves Excel-compatible block-to-block paste tiling dimensions for a clipboard matrix
+ * of `srcRows × srcCols` pasted onto a target selection of `dstRows × dstCols`:
+ * - Single target cell (1×1): paste `srcRows × srcCols` starting at the target cell.
+ * - Contiguous rectangular target selection:
+ *   - `dstRows === 1 && dstCols % srcCols === 0`: expand downward to `srcRows × dstCols` (horizontal tiling).
+ *   - `dstCols === 1 && dstRows % srcRows === 0`: expand rightward to `dstRows × srcCols` (vertical tiling).
+ *   - `dstRows % srcRows === 0 && dstCols % srcCols === 0`: tile in both directions to fill `dstRows × dstCols`.
+ *   - Non-multiple rectangle: fallback to `srcRows × srcCols` from target top-left.
+ * - Non-rectangular target selection: fallback to `srcRows × srcCols` from bounding top-left.
+ */
+export function resolveBlockPastePlan(
+  srcRows: number,
+  srcCols: number,
+  dstRows: number,
+  dstCols: number,
+  dstIsRectangular: boolean
+): BlockPastePlan {
+  if (srcRows <= 0 || srcCols <= 0) {
+    return { pasteRows: 0, pasteCols: 0, mode: "fallback" };
+  }
+
+  if (dstIsRectangular && dstRows === 1 && dstCols === 1) {
+    return { pasteRows: srcRows, pasteCols: srcCols, mode: "single" };
+  }
+
+  if (dstIsRectangular && dstRows > 0 && dstCols > 0) {
+    if (dstRows === 1 && dstCols % srcCols === 0) {
+      return {
+        pasteRows: srcRows,
+        pasteCols: dstCols,
+        mode: "tile_horizontal",
+      };
+    }
+    if (dstCols === 1 && dstRows % srcRows === 0) {
+      return {
+        pasteRows: dstRows,
+        pasteCols: srcCols,
+        mode: "tile_vertical",
+      };
+    }
+    if (dstRows % srcRows === 0 && dstCols % srcCols === 0) {
+      return {
+        pasteRows: dstRows,
+        pasteCols: dstCols,
+        mode: "tile_both",
+      };
+    }
+  }
+
+  return { pasteRows: srcRows, pasteCols: srcCols, mode: "fallback" };
+}
+
+/**
+ * Computes the clipped visual-grid target coordinates and modulo-mapped clipboard source
+ * coordinates `(srcRow, srcCol)` for a block-to-block paste operation.
+ */
+export function planBlockPasteCells(
+  srcRows: number,
+  srcCols: number,
+  startVisRow: number,
+  startVisCol: number,
+  dstRows: number,
+  dstCols: number,
+  dstIsRectangular: boolean,
+  visRowCount: number,
+  visColCount: number
+): { plan: BlockPastePlan; cells: PlannedBlockPasteCell[] } {
+  const plan = resolveBlockPastePlan(
+    srcRows,
+    srcCols,
+    dstRows,
+    dstCols,
+    dstIsRectangular
+  );
+  const cells: PlannedBlockPasteCell[] = [];
+
+  for (let dr = 0; dr < plan.pasteRows; dr++) {
+    const visRow = startVisRow + dr;
+    if (visRow < 0 || visRow >= visRowCount) continue;
+    for (let dc = 0; dc < plan.pasteCols; dc++) {
+      const visCol = startVisCol + dc;
+      if (visCol < 0 || visCol >= visColCount) continue;
+      cells.push({
+        visRow,
+        visCol,
+        srcRow: dr % srcRows,
+        srcCol: dc % srcCols,
+      });
+    }
+  }
+
+  return { plan, cells };
+}
+
 /**
  * Applies a validated clipboard entry directly into an existing mutable `draft` document
  * with full deep cloning, ExtResource remapping, and independent SubResource ID allocation.

@@ -5,6 +5,8 @@ import {
   ArrowLeftRight,
   Eye,
   Filter,
+  PanelLeftClose,
+  PanelLeftOpen,
   Redo2,
   Search,
   SlidersHorizontal,
@@ -26,6 +28,8 @@ export const ZOOM_STEPS = [0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.5, 1.6];
 const FONT_SIZES = [11, 12, 13, 14, 15, 16];
 
 interface ToolbarProps {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
   sheetName: string;
   className: string;
   viewMode: TableViewMode;
@@ -54,6 +58,8 @@ interface ToolbarProps {
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
+  sidebarCollapsed,
+  onToggleSidebar,
   sheetName,
   className,
   viewMode,
@@ -124,28 +130,47 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     }`;
 
   return (
-    <header className="w-full min-w-0 h-11 px-2.5 border-b border-[#303036] bg-[#1e1e21] flex items-center gap-1.5 shrink-0 select-none overflow-hidden">
-      {/* Sheet Title — show full name without premature narrow cap; hide redundant className when identical */}
-      <div className="flex items-center gap-1.5 min-w-0 shrink">
-        <span
-          className="text-xs font-semibold text-[#e4e4e7] truncate"
-          data-tooltip={sheetName === className ? sheetName : `${sheetName} (${className})`}
+    <header className="w-full min-w-0 h-11 pl-[7px] pr-2.5 border-b border-[#303036] bg-[#1e1e21] flex items-center gap-1.5 shrink-0 select-none overflow-hidden">
+      {/* Left Cluster: Square corner-inset Sidebar Toggle + tight symmetric divider + prominent Sheet Title */}
+      <div className="flex items-center min-w-0 shrink mr-5">
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          data-tooltip={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+          aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+          aria-pressed={!sidebarCollapsed}
+          className="h-7 w-7 rounded-md bg-transparent hover:bg-[#2c2c34] active:bg-[#32323b] border border-transparent hover:border-[#3c3c46] text-[#9a9aa6] hover:text-[#f4f4f5] flex items-center justify-center shrink-0 transition-colors"
         >
-          {sheetName}
-        </span>
-        {sheetName.trim() !== className.trim() && (
-          <span className="hidden xl:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#27272c] text-[#a1a1aa] border border-[#33333a] shrink-0">
-            {className}
+          {sidebarCollapsed ? (
+            <PanelLeftOpen className="w-4 h-4" />
+          ) : (
+            <PanelLeftClose className="w-4 h-4" />
+          )}
+        </button>
+
+        {/* Button has 6px internal icon padding on the right -> +2px margin = 8px visual gap; 8px (mr-2) on right -> symmetric 8px */}
+        <div className="h-4 w-px bg-[#303036] ml-[2px] mr-2 shrink-0" />
+
+        {/* Sheet Title — relaxed line-height prevents descender clipping (g/y/p/q/j) */}
+        <div className="flex items-center gap-2 min-w-0 shrink">
+          <span
+            className="text-[15px] font-bold tracking-[-0.01em] leading-[1.4] text-[#f4f4f5] truncate"
+            data-tooltip={sheetName === className ? sheetName : `${sheetName} (${className})`}
+          >
+            {sheetName}
           </span>
-        )}
+          {sheetName.trim() !== className.trim() && (
+            <span className="hidden xl:inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#27272c] text-[#a1a1aa] border border-[#33333a] shrink-0">
+              {className}
+            </span>
+          )}
+        </div>
       </div>
 
-      <div className="h-4 w-px bg-[#303036] shrink-0" />
-
-      {/* Dual Independent Compact Search Inputs (Fixed order: Property/# left, File right) */}
-      <div className="flex items-center gap-1.5 flex-1 min-w-[164px] max-w-[388px]">
+      {/* Dual Independent Compact Search Inputs (Fixed order: Property/# left, File right, equal width) */}
+      <div className="flex items-center gap-1.5 flex-1 min-w-[162px] max-w-[326px]">
         {/* Property / Group Search with inline '#' toggle */}
-        <div className="flex items-center gap-1 bg-[#26262b] border border-[#32323a] rounded pl-2 pr-1 h-7 flex-1 min-w-[84px] max-w-[196px] focus-within:border-[#5c85d6]/70 transition-colors">
+        <div className="flex items-center gap-1 bg-[#26262b] border border-[#32323a] rounded pl-2 pr-1 h-7 flex-1 basis-0 min-w-[78px] max-w-[160px] focus-within:border-[#5c85d6]/70 transition-colors">
           <Search className="w-3.5 h-3.5 text-[#71717a] shrink-0" />
           <input
             ref={fieldSearchInputRef}
@@ -187,7 +212,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         </div>
 
         {/* File Search (adjacent to directory/sort selectors on the right) */}
-        <div className="flex items-center gap-1 bg-[#26262b] border border-[#32323a] rounded px-2 h-7 flex-1 min-w-[74px] max-w-[186px] focus-within:border-[#5c85d6]/70 transition-colors">
+        <div className="flex items-center gap-1 bg-[#26262b] border border-[#32323a] rounded px-2 h-7 flex-1 basis-0 min-w-[78px] max-w-[160px] focus-within:border-[#5c85d6]/70 transition-colors">
           <Search className="w-3.5 h-3.5 text-[#71717a] shrink-0" />
           <input
             ref={fileSearchInputRef}

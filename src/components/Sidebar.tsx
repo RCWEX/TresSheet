@@ -8,7 +8,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { GdProjectIndex } from "../godot/types";
-import { SheetConfig } from "../types/workspace";
+import {
+  clampSidebarWidth,
+  resolveSheetDisplayName,
+  SheetConfig,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+} from "../types/workspace";
 import { usePointerAxisReorder } from "../hooks/usePointerListReorder";
 import {
   ContextMenu,
@@ -26,6 +32,8 @@ interface SidebarProps {
   dirtyCountBySheet: Record<string, number>;
   rowCountBySheet: Record<string, number>;
   scanning: boolean;
+  width: number;
+  onResizeWidth: (nextWidth: number) => void;
   onPickProject: () => void;
   onRefreshProject: () => void;
   onCloseProject: () => void;
@@ -46,6 +54,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   dirtyCountBySheet,
   rowCountBySheet,
   scanning,
+  width,
+  onResizeWidth,
   onPickProject,
   onRefreshProject,
   onCloseProject,
@@ -71,6 +81,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   } | null>(null);
 
   const sheetListRef = useRef<HTMLDivElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const sheetReorder = usePointerAxisReorder({
     itemCount: sheets.length,
     axis: "vertical",
@@ -78,6 +89,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
     scrollContainerRef: sheetListRef,
     onReorder: onReorderSheets,
   });
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleStartResize = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resizeCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startWidth = clampSidebarWidth(width);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (me: MouseEvent) => {
+      const next = clampSidebarWidth(startWidth + (me.clientX - startX));
+      onResizeWidth(next);
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      resizeCleanupRef.current = null;
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
 
   const isAnySheetDragging = sheetReorder.draggingIdx !== null;
 
@@ -119,17 +168,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const commitRename = () => {
     if (!renaming) return;
-    const trimmed = renaming.draft.trim();
-    if (trimmed) {
-      onRenameSheet(renaming.sheetId, trimmed);
+    const targetSheet = sheets.find((s) => s.id === renaming.sheetId);
+    if (targetSheet) {
+      onRenameSheet(
+        renaming.sheetId,
+        resolveSheetDisplayName(renaming.draft, targetSheet.className)
+      );
     }
     setRenaming(null);
   };
 
+  const clampedWidth = clampSidebarWidth(width);
+
   return (
-    <aside className="w-60 min-w-[240px] max-w-[240px] h-full border-r border-[#303036] bg-[#1e1e21] flex flex-col shrink-0 select-none overflow-hidden">
+    <aside
+      style={{
+        width: clampedWidth,
+        minWidth: SIDEBAR_MIN_WIDTH,
+        maxWidth: SIDEBAR_MAX_WIDTH,
+      }}
+      className="relative h-full border-r border-[#303036] bg-[#1e1e21] flex flex-col shrink-0 select-none overflow-hidden"
+    >
+      {/* Right-edge Drag Resize Handle */}
+      <div
+        data-no-drag
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={handleStartResize}
+        className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/50 transition-colors z-20"
+      />
       {/* Compact Top Project Card (Fixed 3-row geometry across empty/scanning/loaded for zero layout shift) */}
-      <div className="px-2.5 pt-2.5 pb-2.5 border-b border-[#303036]">
+      <div className="px-2 pt-2.5 pb-2.5 border-b border-[#303036]">
         <div
           role="button"
           tabIndex={0}
@@ -148,7 +216,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             setProjectContextMenu({ x: e.clientX, y: e.clientY });
           }}
           data-tooltip={projectRoot ?? undefined}
-          className="w-full rounded-md border border-[#303036] bg-[#242428] hover:bg-[#2a2a2f] px-2.5 py-2 text-left transition-colors overflow-hidden cursor-pointer focus:outline-none focus:border-[#5c85d6]/70"
+          className="w-full rounded-md border border-[#303036] bg-[#242428] hover:bg-[#2a2a2f] px-2 py-2 text-left transition-colors overflow-hidden cursor-pointer focus:outline-none focus:border-[#5c85d6]/70"
         >
           <div className="h-[18px] flex items-center gap-1.5 min-w-0">
             <FolderOpen className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" />
@@ -190,17 +258,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Sheet Section Header */}
-      <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between">
-        <span className="text-[11px] font-medium text-[#8a8a95]">
+      <div className="px-2.5 pt-2.5 pb-1.5 flex items-center justify-between gap-1 min-w-0">
+        <span className="text-[11px] font-medium text-[#8a8a95] whitespace-nowrap truncate min-w-0">
           配表映射 ({sheets.length})
         </span>
         <button
           type="button"
           disabled={!projectRoot || !index}
           onClick={onAddSheet}
-          className="px-2 py-0.5 rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#323239] hover:text-white text-[11px] font-medium flex items-center gap-1 disabled:opacity-40 transition-colors"
+          className="px-1.5 py-0.5 rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#323239] hover:text-white text-[11px] font-medium flex items-center gap-0.5 whitespace-nowrap shrink-0 disabled:opacity-40 transition-colors"
         >
-          <Plus className="w-3 h-3" />
+          <Plus className="w-3 h-3 shrink-0" />
           新建
         </button>
       </div>
@@ -249,7 +317,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   sheet,
                 });
               }}
-              className={`group relative w-full rounded-md pl-3 pr-2 py-2 transition-[background-color,color,opacity] overflow-hidden ${
+              className={`group relative w-full rounded-md pl-2.5 pr-1.5 py-2 transition-[background-color,color,opacity] overflow-hidden ${
                 isAnySheetDragging ? "cursor-grabbing" : "cursor-pointer"
               } ${isDragging ? "opacity-45" : ""} ${
                 active
@@ -275,6 +343,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <input
                     autoFocus
                     value={renaming.draft}
+                    placeholder={sheet.className}
                     onClick={(e) => e.stopPropagation()}
                     onDoubleClick={(e) => e.stopPropagation()}
                     onChange={(e) =>
@@ -291,7 +360,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         setRenaming(null);
                       }
                     }}
-                    className="flex-1 min-w-0 h-5 px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] text-xs text-left text-[#f4f4f5]"
+                    className="flex-1 min-w-0 h-5 px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] text-xs text-left text-[#f4f4f5] placeholder-[#71717a]"
                   />
                 ) : (
                   <>
@@ -307,7 +376,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     )}
 
                     {/* Fixed-width right slot: row count swaps in-place with edit/delete icons on hover */}
-                    <div className="relative w-12 h-5 shrink-0 flex items-center justify-end">
+                    <div className="relative w-11 h-5 shrink-0 flex items-center justify-end">
                       <span
                         className={`text-[11px] text-[#71717a] tabular-nums transition-opacity duration-100 pointer-events-none truncate ${
                           isAnySheetDragging ? "" : "group-hover:opacity-0"
@@ -351,8 +420,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
 
               <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] font-mono text-[#71717a] min-w-0">
-                <span className="truncate">{sheet.className}</span>
-                <span className="truncate max-w-[100px] text-right">
+                <span className="truncate min-w-0">{sheet.className}</span>
+                <span className="truncate max-w-[46%] text-right shrink-0">
                   {sheet.dirRelPath || "/"}
                 </span>
               </div>

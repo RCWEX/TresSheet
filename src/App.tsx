@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, Plus } from "lucide-react";
+import { FolderOpen, PanelLeftOpen, Plus } from "lucide-react";
 import { AppLogo } from "./components/AppLogo";
 import { buildGdProjectIndex, isSubclassOrSame } from "./godot/gdParser";
 import { parseTres } from "./godot/tresParser";
@@ -31,10 +31,13 @@ import {
   writeFilesAtomic,
 } from "./services/tauriApi";
 import {
+  clampSidebarWidth,
   DEFAULT_DISPLAY_SETTINGS,
   DisplaySettings,
   LoadedTresRow,
+  resolveSheetDisplayName,
   SheetConfig,
+  SIDEBAR_DEFAULT_WIDTH,
   SortMode,
   SubResourceDrawerTarget,
   TableViewMode,
@@ -81,6 +84,8 @@ export const App: React.FC = () => {
     activeSheetId: null,
     uiScale: 1.0,
     viewMode: "transposed",
+    sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+    sidebarCollapsed: false,
     drawerWidth: 420,
     drawerPinned: false,
     display: { ...DEFAULT_DISPLAY_SETTINGS },
@@ -285,6 +290,8 @@ export const App: React.FC = () => {
             activeSheetId: saved.activeSheetId ?? saved.sheets?.[0]?.id ?? null,
             uiScale: saved.uiScale ?? 1.0,
             viewMode: saved.viewMode ?? "transposed",
+            sidebarWidth: clampSidebarWidth(saved.sidebarWidth),
+            sidebarCollapsed: saved.sidebarCollapsed ?? false,
             drawerWidth: saved.drawerWidth ?? 420,
             drawerPinned: saved.drawerPinned ?? false,
             display: { ...DEFAULT_DISPLAY_SETTINGS, ...(saved.display ?? {}) },
@@ -1175,6 +1182,8 @@ export const App: React.FC = () => {
   );
 
   const viewMode: TableViewMode = config.viewMode ?? "transposed";
+  const sidebarWidth = clampSidebarWidth(config.sidebarWidth);
+  const sidebarCollapsed = !!config.sidebarCollapsed;
   const drawerPinned = !!config.drawerPinned;
   const drawerWidth = config.drawerWidth ?? 420;
   const showDrawer = !!drawerContext || drawerPinned;
@@ -1216,7 +1225,9 @@ export const App: React.FC = () => {
     setConfig((prev) => ({
       ...prev,
       sheets: prev.sheets.map((s) =>
-        s.id === sheetId ? { ...s, name: nextName } : s
+        s.id === sheetId
+          ? { ...s, name: resolveSheetDisplayName(nextName, s.className) }
+          : s
       ),
     }));
   };
@@ -1259,42 +1270,58 @@ export const App: React.FC = () => {
 
   return (
     <div className="w-screen h-screen overflow-hidden flex bg-[#18181b] text-[#e4e4e7]">
-      {/* Fixed-width Left Sidebar */}
-      <Sidebar
-        projectRoot={config.projectRoot}
-        projectName={projectName}
-        index={index}
-        sheets={config.sheets}
-        activeSheetId={config.activeSheetId}
-        dirtyCountBySheet={dirtyCountBySheet}
-        rowCountBySheet={rowCountBySheet}
-        scanning={scanning}
-        onPickProject={handlePickProject}
-        onRefreshProject={() => {
-          if (config.projectRoot) {
-            scanAndIndexProject(config.projectRoot, config.sheets);
+      {/* Resizable & Collapsible Left Sidebar */}
+      {!sidebarCollapsed && (
+        <Sidebar
+          projectRoot={config.projectRoot}
+          projectName={projectName}
+          index={index}
+          sheets={config.sheets}
+          activeSheetId={config.activeSheetId}
+          dirtyCountBySheet={dirtyCountBySheet}
+          rowCountBySheet={rowCountBySheet}
+          scanning={scanning}
+          width={sidebarWidth}
+          onResizeWidth={(nextWidth) =>
+            setConfig((prev) => ({
+              ...prev,
+              sidebarWidth: clampSidebarWidth(nextWidth),
+            }))
           }
-        }}
-        onCloseProject={handleCloseProject}
-        onSelectSheet={(sheetId) => {
-          setConfig((prev) => ({ ...prev, activeSheetId: sheetId }));
-          setDrawerTarget(null);
-          setSubDirFilter("__ALL__");
-        }}
-        onAddSheet={() => setAddSheetModalState({ open: true, editing: null })}
-        onEditSheet={(sheet) =>
-          setAddSheetModalState({ open: true, editing: sheet })
-        }
-        onRenameSheet={handleRenameSheet}
-        onDeleteSheet={handleDeleteSheet}
-        onReorderSheets={handleReorderSheets}
-      />
+          onPickProject={handlePickProject}
+          onRefreshProject={() => {
+            if (config.projectRoot) {
+              scanAndIndexProject(config.projectRoot, config.sheets);
+            }
+          }}
+          onCloseProject={handleCloseProject}
+          onSelectSheet={(sheetId) => {
+            setConfig((prev) => ({ ...prev, activeSheetId: sheetId }));
+            setDrawerTarget(null);
+            setSubDirFilter("__ALL__");
+          }}
+          onAddSheet={() => setAddSheetModalState({ open: true, editing: null })}
+          onEditSheet={(sheet) =>
+            setAddSheetModalState({ open: true, editing: sheet })
+          }
+          onRenameSheet={handleRenameSheet}
+          onDeleteSheet={handleDeleteSheet}
+          onReorderSheets={handleReorderSheets}
+        />
+      )}
 
       {/* Main Column — strict min-w-0 so Toolbar & DataGrid never overflow viewport */}
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {activeSheet && activeBaseClass && index ? (
           <>
             <Toolbar
+              sidebarCollapsed={sidebarCollapsed}
+              onToggleSidebar={() =>
+                setConfig((prev) => ({
+                  ...prev,
+                  sidebarCollapsed: !prev.sidebarCollapsed,
+                }))
+              }
               sheetName={activeSheet.name}
               className={activeSheet.className}
               viewMode={viewMode}
@@ -1444,7 +1471,20 @@ export const App: React.FC = () => {
           </>
         ) : (
           /* Minimal Empty State */
-          <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-8 text-center bg-[#18181b]">
+          <div className="relative flex-1 min-w-0 flex flex-col items-center justify-center p-8 text-center bg-[#18181b]">
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() =>
+                  setConfig((prev) => ({ ...prev, sidebarCollapsed: false }))
+                }
+                data-tooltip="展开侧边栏"
+                aria-label="展开侧边栏"
+                className="absolute top-[7px] left-[7px] h-7 w-7 rounded-md bg-[#242428] hover:bg-[#2c2c34] active:bg-[#32323b] border border-[#34343c] hover:border-[#3c3c46] text-[#9a9aa6] hover:text-[#f4f4f5] flex items-center justify-center transition-colors"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            )}
             <AppLogo className="w-12 h-12 mb-3.5 drop-shadow-md" />
             <h1 className="text-sm font-semibold text-[#e4e4e7]">
               TresSheet

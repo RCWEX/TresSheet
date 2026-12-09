@@ -2,11 +2,21 @@ import { describe, expect, it } from "vitest";
 import { buildGdProjectIndex } from "../src/godot/gdParser";
 import { computeRowDirtyState } from "../src/godot/dirtyState";
 import {
+  BatchPasteTargetCell,
+  CellClipboardEntry,
   checkCellPasteCompatibility,
   copyCellToClipboard,
   executeBatchPaste,
   pasteCellFromClipboard,
+  planBlockPasteCells,
+  resolveBlockPastePlan,
 } from "../src/godot/cellClipboard";
+import {
+  analyzeRectangularSelection,
+  cellKeyOf,
+  fromVisualPos,
+  getVisualGridDimensions,
+} from "../src/utils/gridSelection";
 import {
   cloneTresDocument,
   createSubResourceForClass,
@@ -810,5 +820,242 @@ describe("cellClipboard — type compatibility, deep copy, SubResource cloning &
       a1.items.push({ kind: "string", value: "mutated" });
       expect(a2.items).toEqual([{ kind: "string", value: "boss" }]);
     }
+  });
+
+  it("resolves Excel block-to-block paste tiling rules across all rectangular and edge cases", () => {
+    // 1. Single target cell (1x1) -> paste full srcRows x srcCols
+    expect(resolveBlockPastePlan(4, 1, 1, 1, true)).toEqual({
+      pasteRows: 4,
+      pasteCols: 1,
+      mode: "single",
+    });
+    expect(resolveBlockPastePlan(2, 3, 1, 1, true)).toEqual({
+      pasteRows: 2,
+      pasteCols: 3,
+      mode: "single",
+    });
+
+    // 2. Horizontal tiling: dstRows === 1 && dstCols % srcCols === 0
+    // Copy 4x1 (1 col of 4 cells), select 1x3 horizontally -> expands downward to 4x3 (12 cells)
+    expect(resolveBlockPastePlan(4, 1, 1, 3, true)).toEqual({
+      pasteRows: 4,
+      pasteCols: 3,
+      mode: "tile_horizontal",
+    });
+    // Copy 2x2, select 1x4 horizontally -> expands downward to 2x4 (8 cells)
+    expect(resolveBlockPastePlan(2, 2, 1, 4, true)).toEqual({
+      pasteRows: 2,
+      pasteCols: 4,
+      mode: "tile_horizontal",
+    });
+    // Copy 1x4, select 1x8 horizontally -> 1x8 (8 cells)
+    expect(resolveBlockPastePlan(1, 4, 1, 8, true)).toEqual({
+      pasteRows: 1,
+      pasteCols: 8,
+      mode: "tile_horizontal",
+    });
+
+    // 3. Vertical tiling: dstCols === 1 && dstRows % srcRows === 0
+    // Copy 1x4 (1 row of 4 cells), select 3x1 vertically -> expands rightward to 3x4 (12 cells)
+    expect(resolveBlockPastePlan(1, 4, 3, 1, true)).toEqual({
+      pasteRows: 3,
+      pasteCols: 4,
+      mode: "tile_vertical",
+    });
+    // Copy 2x2, select 6x1 vertically -> expands rightward to 6x2 (12 cells)
+    expect(resolveBlockPastePlan(2, 2, 6, 1, true)).toEqual({
+      pasteRows: 6,
+      pasteCols: 2,
+      mode: "tile_vertical",
+    });
+    // Copy 4x1, select 8x1 vertically -> 8x1 (8 cells)
+    expect(resolveBlockPastePlan(4, 1, 8, 1, true)).toEqual({
+      pasteRows: 8,
+      pasteCols: 1,
+      mode: "tile_vertical",
+    });
+
+    // 4. Bidirectional tiling: dstRows % srcRows === 0 && dstCols % srcCols === 0
+    expect(resolveBlockPastePlan(2, 3, 4, 6, true)).toEqual({
+      pasteRows: 4,
+      pasteCols: 6,
+      mode: "tile_both",
+    });
+
+    // 5. Non-multiple rectangles -> fallback to srcRows x srcCols from top-left
+    expect(resolveBlockPastePlan(2, 2, 3, 4, true)).toEqual({
+      pasteRows: 2,
+      pasteCols: 2,
+      mode: "fallback",
+    });
+    expect(resolveBlockPastePlan(2, 2, 1, 3, true)).toEqual({
+      pasteRows: 2,
+      pasteCols: 2,
+      mode: "fallback",
+    });
+    expect(resolveBlockPastePlan(2, 2, 3, 1, true)).toEqual({
+      pasteRows: 2,
+      pasteCols: 2,
+      mode: "fallback",
+    });
+    expect(resolveBlockPastePlan(4, 1, 2, 3, true)).toEqual({
+      pasteRows: 4,
+      pasteCols: 1,
+      mode: "fallback",
+    });
+
+    // 6. Non-rectangular (discrete) selection -> fallback to srcRows x srcCols
+    expect(resolveBlockPastePlan(2, 2, 4, 4, false)).toEqual({
+      pasteRows: 2,
+      pasteCols: 2,
+      mode: "fallback",
+    });
+  });
+
+  it("maps modulo source coordinates and clips cleanly at grid boundaries", () => {
+    // 2x2 tiled onto 4x4 starting at (1, 1) inside a 4x4 grid -> clips to rows 1..3, cols 1..3 (3x3 = 9 cells)
+    const { plan, cells } = planBlockPasteCells(2, 2, 1, 1, 4, 4, true, 4, 4);
+    expect(plan).toEqual({ pasteRows: 4, pasteCols: 4, mode: "tile_both" });
+    expect(cells.length).toBe(9);
+    expect(cells[0]).toEqual({ visRow: 1, visCol: 1, srcRow: 0, srcCol: 0 });
+    expect(cells[1]).toEqual({ visRow: 1, visCol: 2, srcRow: 0, srcCol: 1 });
+    expect(cells[2]).toEqual({ visRow: 1, visCol: 3, srcRow: 0, srcCol: 0 });
+    expect(cells[8]).toEqual({ visRow: 3, visCol: 3, srcRow: 0, srcCol: 0 });
+
+    // 4x1 expanded onto 1x3 starting at (2, 1) in a 5x5 grid -> clips bottom row (only 3 rows fit x 3 cols = 9 cells)
+    const clipped = planBlockPasteCells(4, 1, 2, 1, 1, 3, true, 5, 5);
+    expect(clipped.plan).toEqual({
+      pasteRows: 4,
+      pasteCols: 3,
+      mode: "tile_horizontal",
+    });
+    expect(clipped.cells.length).toBe(9);
+    expect(clipped.cells.map((c) => c.visRow)).toEqual([
+      2, 2, 2, 3, 3, 3, 4, 4, 4,
+    ]);
+    expect(clipped.cells.map((c) => c.srcRow)).toEqual([
+      0, 0, 0, 1, 1, 1, 2, 2, 2,
+    ]);
+  });
+
+  it("tiles 1-col×4-row copy across 3 files in transposed view (属性竖排) and 1-row×4-col across 3 files in classic view (文件竖排)", () => {
+    const srcDoc = makeUnitDoc("1_unit");
+    setPropertyInList(srcDoc.resource.properties, "hp", { kind: "int", value: 350 });
+    setPropertyInList(srcDoc.resource.properties, "speed", { kind: "float", value: 5.5 });
+    setPropertyInList(srcDoc.resource.properties, "enabled", { kind: "bool", value: false });
+    setPropertyInList(srcDoc.resource.properties, "title", { kind: "string", value: "Paladin" });
+
+    const fieldDefs = [field("hp"), field("speed"), field("enabled"), field("title")];
+    const fieldKeys = fieldDefs.map((f) => f.name);
+    const copiedEntries = fieldDefs.map(
+      (f) =>
+        copyCellToClipboard(
+          srcDoc,
+          f,
+          srcDoc.resource.properties.find((p) => p.key === f.name)?.value,
+          index,
+          "src.tres"
+        )!
+    );
+
+    const rowResPaths = [
+      "res://src.tres",
+      "res://u1.tres",
+      "res://u2.tres",
+      "res://u3.tres",
+    ];
+
+    const runViewPaste = (viewMode: "transposed" | "classic") => {
+      const docsMap = new Map<string, TresDocument>([
+        ["res://src.tres", cloneTresDocument(srcDoc)],
+        ["res://u1.tres", makeUnitDoc("1_unit")],
+        ["res://u2.tres", makeUnitDoc("1_unit")],
+        ["res://u3.tres", makeUnitDoc("1_unit")],
+      ]);
+
+      // In transposed view: 4 visual rows (fields) x 1 visual col (file) -> select 1 visual row (hp) x 3 visual cols (u1..u3)
+      // In classic view: 1 visual row (file) x 4 visual cols (fields) -> select 3 visual rows (u1..u3) x 1 visual col (hp)
+      const clipRows = viewMode === "transposed" ? 4 : 1;
+      const clipCols = viewMode === "transposed" ? 1 : 4;
+      const clipMatrix: (CellClipboardEntry | null)[][] =
+        viewMode === "transposed"
+          ? copiedEntries.map((e) => [e])
+          : [copiedEntries];
+
+      const selectedKeys = new Set([
+        cellKeyOf("res://u1.tres", "hp"),
+        cellKeyOf("res://u2.tres", "hp"),
+        cellKeyOf("res://u3.tres", "hp"),
+      ]);
+
+      const analysis = analyzeRectangularSelection(
+        selectedKeys,
+        rowResPaths,
+        fieldKeys,
+        viewMode
+      )!;
+      expect(analysis.isRectangular).toBe(true);
+
+      const { visRowCount, visColCount } = getVisualGridDimensions(
+        rowResPaths.length,
+        fieldKeys.length,
+        viewMode
+      );
+      const { plan, cells } = planBlockPasteCells(
+        clipRows,
+        clipCols,
+        analysis.minVisRow,
+        analysis.minVisCol,
+        analysis.rowCount,
+        analysis.colCount,
+        analysis.isRectangular,
+        visRowCount,
+        visColCount
+      );
+
+      expect(plan.mode).toBe(
+        viewMode === "transposed" ? "tile_horizontal" : "tile_vertical"
+      );
+      expect(cells.length).toBe(12);
+
+      const targets: BatchPasteTargetCell[] = cells.map((c) => {
+        const { rowIdx, fieldIdx } = fromVisualPos(c.visRow, c.visCol, viewMode);
+        return {
+          rowResPath: rowResPaths[rowIdx],
+          field: fieldDefs[fieldIdx],
+          entry: clipMatrix[c.srcRow][c.srcCol]!,
+        };
+      });
+
+      const batchRes = executeBatchPaste(docsMap, targets, index);
+      expect(batchRes.pastedCount).toBe(12);
+      expect(batchRes.skippedCount).toBe(0);
+      expect(batchRes.updates.length).toBe(3);
+
+      for (const path of ["res://u1.tres", "res://u2.tres", "res://u3.tres"]) {
+        const upd = batchRes.updates.find((u) => u.rowResPath === path)!;
+        expect(upd.dirtyFieldNames.sort()).toEqual([
+          "enabled",
+          "hp",
+          "speed",
+          "title",
+        ]);
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "hp")?.value
+        ).toEqual({ kind: "int", value: 350 });
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "speed")?.value
+        ).toEqual({ kind: "float", value: 5.5 });
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "enabled")?.value
+        ).toEqual({ kind: "bool", value: false });
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "title")?.value
+        ).toEqual({ kind: "string", value: "Paladin" });
+      }
+    };
+
+    runViewPaste("transposed");
+    runViewPaste("classic");
   });
 });

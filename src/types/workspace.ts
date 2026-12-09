@@ -34,6 +34,29 @@ export const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
   aliasDisplayMode: "alias_with_raw",
 };
 
+export const SIDEBAR_MIN_WIDTH = 156;
+export const SIDEBAR_MAX_WIDTH = 360;
+export const SIDEBAR_DEFAULT_WIDTH = 216;
+
+export function clampSidebarWidth(width: number | undefined): number {
+  if (typeof width !== "number" || !Number.isFinite(width)) {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(width)));
+}
+
+/**
+ * Resolves a sheet's display name from an inline or modal draft input.
+ * Empty or whitespace-only input clears the custom display name and restores the default Resource class name.
+ */
+export function resolveSheetDisplayName(
+  draftName: string,
+  defaultClassName: string
+): string {
+  const trimmed = draftName.trim();
+  return trimmed || defaultClassName;
+}
+
 export interface ProjectWorkspaceSnapshot {
   sheets: SheetConfig[];
   activeSheetId: string | null;
@@ -47,6 +70,8 @@ export interface WorkspaceConfig {
   activeSheetId: string | null;
   uiScale: number; // e.g. 0.85, 1.0, 1.15, 1.25, 1.4, 1.5
   viewMode?: TableViewMode; // default: "transposed" (fields vertical, files horizontal)
+  sidebarWidth?: number; // default: 216 (156 ~ 360)
+  sidebarCollapsed?: boolean; // default: false
   drawerWidth?: number; // default: 420 (320 ~ 640)
   drawerPinned?: boolean; // default: false
   display?: DisplaySettings;

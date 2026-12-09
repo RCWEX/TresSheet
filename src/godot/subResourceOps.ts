@@ -462,6 +462,53 @@ export function getTwoFieldSubResourceSpec(
 }
 
 /**
+ * Returns all concrete / polymorphic Resource class names that can be instantiated
+ * as an inline `SubResource` for a field typed as `baseClassName`.
+ */
+export function getSubResourceClassChoices(
+  baseClassName: string | undefined,
+  index: GdProjectIndex
+): string[] {
+  if (!baseClassName) return [];
+  if (baseClassName === "Resource") {
+    return Object.values(index.classes)
+      .filter((c) => c.isResource)
+      .map((c) => c.className)
+      .sort((a, b) => a.localeCompare(b));
+  }
+  const base = index.classes[baseClassName];
+  if (!base) return [];
+  return [base.className, ...base.subclasses];
+}
+
+export type SingleSubResourceCellMode =
+  | "inline_ext_picker"
+  | "inline_two_field"
+  | "sub_resource_drawer";
+
+/**
+ * Determines how a single `field.kind === "sub_resource"` cell interacts in the main grid:
+ * - Current value is an inline `sub_resource`: keep existing inline 2-field editor or right-drawer summary button.
+ * - Current value is an `ext_resource` or empty (`null` / `undefined`): open `ExtResourcePicker` inline
+ *   (aligning with `Texture2D`), without opening the right drawer.
+ */
+export function resolveSingleSubResourceCellMode(
+  field: GdFieldDef,
+  value: TresValue | undefined,
+  index: GdProjectIndex,
+  allowTwoFieldInline = true
+): SingleSubResourceCellMode {
+  const effective = value ?? field.defaultValue;
+  if (effective?.kind === "sub_resource") {
+    if (allowTwoFieldInline && getTwoFieldSubResourceSpec(field, index) !== null) {
+      return "inline_two_field";
+    }
+    return "sub_resource_drawer";
+  }
+  return "inline_ext_picker";
+}
+
+/**
  * Deep-clones a single `SubResource` inside the same document (for duplicate card action).
  */
 export function duplicateSubResourceInDoc(

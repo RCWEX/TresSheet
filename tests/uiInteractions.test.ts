@@ -1,0 +1,413 @@
+import { describe, expect, it } from "vitest";
+import { buildGdProjectIndex } from "../src/godot/gdParser";
+import {
+  getSubResourceClassChoices,
+  resolveSingleSubResourceCellMode,
+} from "../src/godot/subResourceOps";
+import { GdFieldDef } from "../src/godot/types";
+import {
+  clampSidebarWidth,
+  resolveSheetDisplayName,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+} from "../src/types/workspace";
+import {
+  resolveFlattenedSubResourceHeaderDisplay,
+  resolveGroupHeaderDisplay,
+  splitGroupHierarchyLabel,
+} from "../src/utils/groupLabel";
+import { createBackdropDismissController } from "../src/utils/modalBackdrop";
+import {
+  computeFixedPopoverLayout,
+  shouldDismissPopoverOnScroll,
+} from "../src/utils/pickerLayout";
+
+describe("ExtResourcePicker fixed panel layout (no collapse during search)", () => {
+  it("locks panel height to defaultHeight and tightens width to 288~300px below trigger", () => {
+    const layout = computeFixedPopoverLayout(
+      { top: 120, bottom: 146, left: 200, width: 180 },
+      1440,
+      900
+    );
+    expect(layout.placement).toBe("below");
+    expect(layout.top).toBe(150);
+    expect(layout.left).toBe(200);
+    expect(layout.width).toBe(288);
+    expect(layout.height).toBe(320);
+
+    // Wide trigger still caps at 300px so picker avoids trailing blank space
+    const wideTriggerLayout = computeFixedPopoverLayout(
+      { top: 120, bottom: 146, left: 200, width: 420 },
+      1440,
+      900
+    );
+    expect(wideTriggerLayout.width).toBe(300);
+  });
+
+  it("flips above trigger with the exact same fixed height when space below is insufficient", () => {
+    const layout = computeFixedPopoverLayout(
+      { top: 760, bottom: 786, left: 200, width: 180 },
+      1440,
+      900
+    );
+    expect(layout.placement).toBe("above");
+    expect(layout.height).toBe(320);
+    expect(layout.top).toBe(760 - 4 - 320);
+  });
+
+  it("caps fixed height cleanly inside small viewports and clamps horizontal overflow", () => {
+    const smallViewportLayout = computeFixedPopoverLayout(
+      { top: 200, bottom: 226, left: 1200, width: 180 },
+      1280,
+      420
+    );
+    expect(smallViewportLayout.height).toBeGreaterThanOrEqual(160);
+    expect(smallViewportLayout.height).toBeLessThanOrEqual(420 - 24);
+    expect(smallViewportLayout.left + smallViewportLayout.width).toBeLessThanOrEqual(
+      1280 - 12
+    );
+    expect(smallViewportLayout.top).toBeGreaterThanOrEqual(12);
+    expect(
+      smallViewportLayout.top + smallViewportLayout.height
+    ).toBeLessThanOrEqual(420 - 12);
+  });
+
+  it("dismisses popover on external scroll events but keeps it open for internal list scroll", () => {
+    const internalList = {} as EventTarget;
+    const externalGrid = {} as EventTarget;
+    const popoverMock = {
+      contains: (node: Node) => (node as unknown) === internalList,
+    };
+
+    expect(shouldDismissPopoverOnScroll(internalList, popoverMock)).toBe(false);
+    expect(shouldDismissPopoverOnScroll(externalGrid, popoverMock)).toBe(true);
+    expect(shouldDismissPopoverOnScroll(null, popoverMock)).toBe(true);
+    expect(shouldDismissPopoverOnScroll(internalList, null)).toBe(true);
+  });
+});
+
+describe("Modal backdrop dismiss controller (prevents drag-select dismissal)", () => {
+  it("dismisses only when both mousedown and mouseup/click occur directly on backdrop", () => {
+    const ctrl = createBackdropDismissController();
+
+    ctrl.handleMouseDown(true, 0);
+    ctrl.handleMouseUp(true, 0);
+    expect(ctrl.handleClick(true)).toBe(true);
+  });
+
+  it("does NOT dismiss when dragging text from an input inside the modal and releasing on backdrop", () => {
+    const ctrl = createBackdropDismissController();
+
+    // Pointer starts inside dialog input (isDirectBackdrop = false), releases outside on backdrop
+    ctrl.handleMouseDown(false, 0);
+    ctrl.handleMouseUp(true, 0);
+    expect(ctrl.handleClick(true)).toBe(false);
+  });
+
+  it("does NOT dismiss when pressing on backdrop and dragging into the modal before releasing", () => {
+    const ctrl = createBackdropDismissController();
+
+    ctrl.handleMouseDown(true, 0);
+    ctrl.handleMouseUp(false, 0);
+    expect(ctrl.handleClick(true)).toBe(false);
+  });
+
+  it("ignores right-click, inside clicks, and disabled state", () => {
+    const ctrl = createBackdropDismissController();
+
+    // Right click on backdrop
+    ctrl.handleMouseDown(true, 2);
+    ctrl.handleMouseUp(true, 2);
+    expect(ctrl.handleClick(true)).toBe(false);
+
+    // Click inside modal
+    ctrl.handleMouseDown(false, 0);
+    ctrl.handleMouseUp(false, 0);
+    expect(ctrl.handleClick(false)).toBe(false);
+
+    // Disabled (e.g. CloseConfirmModal while saving)
+    ctrl.handleMouseDown(true, 0);
+    ctrl.handleMouseUp(true, 0);
+    expect(ctrl.handleClick(true, false)).toBe(false);
+  });
+});
+
+describe("Single Resource cell interaction mode (ExtResource inline picker vs inline SubResource drawer)", () => {
+  const index = buildGdProjectIndex([
+    {
+      resPath: "res://scripts/equipment_data.gd",
+      uid: "uid://equip",
+      content: `
+class_name EquipmentData
+extends Resource
+
+@export var display_name: String = ""
+@export var attack: int = 10
+@export var weight: float = 1.0
+`,
+    },
+    {
+      resPath: "res://scripts/damage_profile.gd",
+      uid: "uid://dmgprof",
+      content: `
+class_name DamageProfile
+extends Resource
+
+@export var base_damage: int = 20
+@export var crit_rate: float = 0.1
+@export var armor_pen: float = 0.0
+`,
+    },
+    {
+      resPath: "res://scripts/cost_pair.gd",
+      uid: "uid://costpair",
+      content: `
+class_name CostPair
+extends Resource
+
+@export var label: String = "Gold"
+@export var amount: int = 50
+`,
+    },
+    {
+      resPath: "res://scripts/effect_base.gd",
+      uid: "uid://effbase",
+      content: `
+class_name EffectBase
+extends Resource
+
+@export var power: int = 1
+`,
+    },
+    {
+      resPath: "res://scripts/burn_effect.gd",
+      uid: "uid://effburn",
+      content: `
+class_name BurnEffect
+extends EffectBase
+
+@export var ticks: int = 3
+`,
+    },
+    {
+      resPath: "res://scripts/unit_data.gd",
+      uid: "uid://unit",
+      content: `
+class_name UnitData
+extends Resource
+
+@export var weapon: EquipmentData
+@export var damage_profile: DamageProfile
+@export var cost: CostPair
+@export var effect: EffectBase
+@export var generic_res: Resource
+`,
+    },
+  ]);
+
+  const unitCls = index.classes["UnitData"];
+  const field = (name: string): GdFieldDef => {
+    const f = unitCls.allFields.find((x) => x.name === name);
+    if (!f) throw new Error(`Missing field ${name}`);
+    return f;
+  };
+
+  it("uses inline ExtResourcePicker for ext_resource values and null/empty custom Resource fields", () => {
+    // External .tres reference -> inline_ext_picker (no right drawer)
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("weapon"),
+        { kind: "ext_resource", id: "2_sword" },
+        index
+      )
+    ).toBe("inline_ext_picker");
+
+    // Even a 2-field Resource class holding an ext_resource -> inline_ext_picker
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("cost"),
+        { kind: "ext_resource", id: "3_cost" },
+        index
+      )
+    ).toBe("inline_ext_picker");
+
+    // Empty / null custom Resource field -> inline_ext_picker (with option to create inline SubResource)
+    expect(
+      resolveSingleSubResourceCellMode(field("weapon"), undefined, index)
+    ).toBe("inline_ext_picker");
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("damage_profile"),
+        { kind: "null" },
+        index
+      )
+    ).toBe("inline_ext_picker");
+    expect(
+      resolveSingleSubResourceCellMode(field("cost"), { kind: "null" }, index)
+    ).toBe("inline_ext_picker");
+  });
+
+  it("preserves right-drawer and 2-field inline editor behavior for existing inline SubResources", () => {
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("damage_profile"),
+        { kind: "sub_resource", id: "Resource_dp1" },
+        index
+      )
+    ).toBe("sub_resource_drawer");
+
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("cost"),
+        { kind: "sub_resource", id: "Resource_c1" },
+        index,
+        true
+      )
+    ).toBe("inline_two_field");
+
+    expect(
+      resolveSingleSubResourceCellMode(
+        field("cost"),
+        { kind: "sub_resource", id: "Resource_c1" },
+        index,
+        false
+      )
+    ).toBe("sub_resource_drawer");
+  });
+
+  it("resolves allowed inline SubResource class choices for concrete, polymorphic, and generic Resource fields", () => {
+    expect(getSubResourceClassChoices("DamageProfile", index)).toEqual([
+      "DamageProfile",
+    ]);
+    expect(getSubResourceClassChoices("EffectBase", index)).toEqual([
+      "EffectBase",
+      "BurnEffect",
+    ]);
+    expect(getSubResourceClassChoices("Resource", index)).toEqual([
+      "BurnEffect",
+      "CostPair",
+      "DamageProfile",
+      "EffectBase",
+      "EquipmentData",
+      "UnitData",
+    ]);
+    expect(getSubResourceClassChoices("UnknownType", index)).toEqual([]);
+    expect(getSubResourceClassChoices(undefined, index)).toEqual([]);
+  });
+});
+
+describe("Sidebar width clamping, sheet rename fallback, and Group-first header layout", () => {
+  it("clamps sidebar width between 156px and 360px with a compact default", () => {
+    expect(SIDEBAR_MIN_WIDTH).toBe(156);
+    expect(SIDEBAR_MAX_WIDTH).toBe(360);
+    expect(SIDEBAR_DEFAULT_WIDTH).toBeGreaterThanOrEqual(SIDEBAR_MIN_WIDTH);
+    expect(SIDEBAR_DEFAULT_WIDTH).toBeLessThan(240);
+
+    expect(clampSidebarWidth(undefined)).toBe(SIDEBAR_DEFAULT_WIDTH);
+    expect(clampSidebarWidth(Number.NaN)).toBe(SIDEBAR_DEFAULT_WIDTH);
+    expect(clampSidebarWidth(120)).toBe(156);
+    expect(clampSidebarWidth(160)).toBe(160);
+    expect(clampSidebarWidth(245.6)).toBe(246);
+    expect(clampSidebarWidth(500)).toBe(360);
+  });
+
+  it("restores default Resource className when sheet rename draft is empty or whitespace", () => {
+    expect(resolveSheetDisplayName("", "BuildingData")).toBe("BuildingData");
+    expect(resolveSheetDisplayName("   \t  ", "UnitTypeData")).toBe(
+      "UnitTypeData"
+    );
+    expect(resolveSheetDisplayName("  建筑配置表  ", "BuildingData")).toBe(
+      "建筑配置表"
+    );
+  });
+
+  it("splits combined Category / Group labels cleanly while keeping single-level labels intact", () => {
+    expect(splitGroupHierarchyLabel("Combat / Damage")).toEqual({
+      category: "Combat",
+      group: "Damage",
+    });
+    expect(splitGroupHierarchyLabel("Stats / Defense / Armor")).toEqual({
+      category: "Stats / Defense",
+      group: "Armor",
+    });
+    expect(splitGroupHierarchyLabel("Basic")).toEqual({
+      category: null,
+      group: "Basic",
+    });
+    expect(splitGroupHierarchyLabel("Combat / ")).toEqual({
+      category: null,
+      group: "Combat / ",
+    });
+  });
+
+  it("places Group (or custom name) first and Category as trailing badge when both exist", () => {
+    // Both Category and Group, no custom alias
+    expect(resolveGroupHeaderDisplay("Combat / Damage", "")).toEqual({
+      primaryTitle: "Damage",
+      rawTitle: null,
+      categoryBadge: "Combat",
+    });
+
+    // Both Category and Group + custom alias preserves Category pill badge
+    expect(resolveGroupHeaderDisplay("Combat / Damage", "伤害配置")).toEqual({
+      primaryTitle: "伤害配置",
+      rawTitle: "Damage",
+      categoryBadge: "Combat",
+    });
+
+    // Only Category (or only Group) promotes it directly to primaryTitle with no badge
+    expect(resolveGroupHeaderDisplay("Combat", "")).toEqual({
+      primaryTitle: "Combat",
+      rawTitle: null,
+      categoryBadge: null,
+    });
+    expect(resolveGroupHeaderDisplay("Combat", "战斗")).toEqual({
+      primaryTitle: "战斗",
+      rawTitle: "Combat",
+      categoryBadge: null,
+    });
+  });
+
+  it("places flattened SubResource field name (or custom alias) first with muted parent group suffix", () => {
+    expect(
+      resolveFlattenedSubResourceHeaderDisplay("primary_attack", "", "Combat")
+    ).toEqual({
+      primaryTitle: "primary_attack",
+      rawTitle: null,
+      parentGroupLabel: "Combat",
+    });
+
+    expect(
+      resolveFlattenedSubResourceHeaderDisplay(
+        "primary_attack",
+        "主攻击",
+        "Combat"
+      )
+    ).toEqual({
+      primaryTitle: "主攻击",
+      rawTitle: "primary_attack",
+      parentGroupLabel: "Combat",
+    });
+
+    expect(
+      resolveFlattenedSubResourceHeaderDisplay("primary_attack", "", null)
+    ).toEqual({
+      primaryTitle: "primary_attack",
+      rawTitle: null,
+      parentGroupLabel: null,
+    });
+
+    expect(
+      resolveFlattenedSubResourceHeaderDisplay(
+        "primary_attack",
+        "primary_attack",
+        "Battle / Combat"
+      )
+    ).toEqual({
+      primaryTitle: "primary_attack",
+      rawTitle: null,
+      parentGroupLabel: "Battle / Combat",
+    });
+  });
+});

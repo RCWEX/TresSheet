@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 
 interface CloseConfirmModalProps {
   dirtyCount: number;
@@ -14,6 +15,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({
   onCancel,
 }) => {
   const [busy, setBusy] = useState<"save" | "discard" | null>(null);
+  const backdropDismiss = useBackdropDismiss(onCancel, busy === null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -50,9 +52,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-[60] bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
-      onClick={() => {
-        if (!busy) onCancel();
-      }}
+      {...backdropDismiss}
     >
       <div
         role="dialog"

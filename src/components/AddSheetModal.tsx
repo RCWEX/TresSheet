@@ -3,6 +3,7 @@ import { FolderOpen, Search, X } from "lucide-react";
 import { GdProjectIndex } from "../godot/types";
 import { isSubclassOrSame } from "../godot/gdParser";
 import { pickDirectoryDialog } from "../services/tauriApi";
+import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { SheetConfig } from "../types/workspace";
 
 interface AddSheetModalProps {
@@ -30,6 +31,8 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
   const [sheetName, setSheetName] = useState(initialSheet?.name ?? "");
   const [dragOver, setDragOver] = useState(false);
   const dirInputRef = useRef<HTMLInputElement>(null);
+  const sheetNameInputRef = useRef<HTMLInputElement>(null);
+  const backdropDismiss = useBackdropDismiss(onClose);
 
   const resourceClasses = useMemo(() => {
     const list = Object.values(index.classes)
@@ -164,7 +167,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
-      onClick={onClose}
+      {...backdropDismiss}
     >
       <form
         onSubmit={handleSubmit}
@@ -303,12 +306,29 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
             <label className="text-xs font-medium text-[#d4d4d8]">
               显示名称
             </label>
-            <input
-              value={sheetName}
-              onChange={(e) => setSheetName(e.target.value)}
-              placeholder="例如：建筑配置 / BuildingData"
-              className="w-full h-8 bg-[#2a2a2f] border border-[#36363e] rounded px-2.5 text-xs text-[#e4e4e7] text-left focus:border-[#5c85d6]"
-            />
+            <div className="flex items-center h-8 bg-[#2a2a2f] border border-[#36363e] rounded px-2.5 gap-1.5 focus-within:border-[#5c85d6] transition-colors">
+              <input
+                ref={sheetNameInputRef}
+                value={sheetName}
+                onChange={(e) => setSheetName(e.target.value)}
+                placeholder={selectedClass || "请先选择 Resource 类"}
+                className="flex-1 min-w-0 bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left outline-none"
+              />
+              {sheetName && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSheetName("");
+                    sheetNameInputRef.current?.focus();
+                  }}
+                  data-tooltip="清空"
+                  aria-label="清空显示名称"
+                  className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#35353d] shrink-0 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

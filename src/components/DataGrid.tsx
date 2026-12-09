@@ -32,6 +32,7 @@ import {
   createSubResourceForClass,
   getTwoFieldSubResourceSpec,
   resolveRootResourceClass,
+  resolveSingleSubResourceCellMode,
   setPropertyInList,
 } from "../godot/subResourceOps";
 import {
@@ -41,6 +42,7 @@ import {
   copyCellToClipboard,
   executeBatchPaste,
   GridClipboardPayload,
+  planBlockPasteCells,
 } from "../godot/cellClipboard";
 import {
   BatchResetTargetCell,
@@ -87,6 +89,10 @@ import {
   matchesFieldSearchItem,
   parseFieldSearch,
 } from "../utils/fieldSearch";
+import {
+  resolveFlattenedSubResourceHeaderDisplay,
+  resolveGroupHeaderDisplay,
+} from "../utils/groupLabel";
 import { fieldTooltipAttrs } from "../utils/tooltipAttrs";
 
 interface DataGridProps {
@@ -371,6 +377,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [isScrolledX, setIsScrolledX] = useState(false);
   const [isScrolledY, setIsScrolledY] = useState(false);
+  const [headerShadowMetrics, setHeaderShadowMetrics] = useState<{
+    top: number;
+    rightInset: number;
+  }>({ top: 0, rightInset: 0 });
 
   const handleGridScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const scrolledX = e.currentTarget.scrollLeft > 0;
@@ -390,6 +400,43 @@ export const DataGrid: React.FC<DataGridProps> = ({
     setIsScrolledX((prev) => (prev === scrolledX ? prev : scrolledX));
     setIsScrolledY((prev) => (prev === scrolledY ? prev : scrolledY));
   }, [sheetId, viewMode]);
+
+  // Measure sticky <thead> bottom edge & vertical scrollbar width so the single continuous
+  // bottom shadow strip sits seamlessly beneath the entire header without per-<th> bleed.
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    const thead = theadRef.current;
+    if (!scroller || !thead) return;
+
+    const syncMetrics = () => {
+      const top = thead.offsetHeight;
+      const rightInset = Math.max(0, scroller.offsetWidth - scroller.clientWidth);
+      setHeaderShadowMetrics((prev) =>
+        prev.top === top && prev.rightInset === rightInset
+          ? prev
+          : { top, rightInset }
+      );
+    };
+
+    syncMetrics();
+
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", syncMetrics);
+      return () => window.removeEventListener("resize", syncMetrics);
+    }
+
+    const ro = new ResizeObserver(syncMetrics);
+    ro.observe(thead);
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  }, [
+    viewMode,
+    sheetId,
+    displaySettings.fontSize,
+    displaySettings.rowDensity,
+    rows.length,
+    collapsedGroups,
+  ]);
 
   // 1. Shift + Mouse Wheel horizontal scrolling (non-passive so preventDefault works cleanly)
   useEffect(() => {
@@ -681,34 +728,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
   });
 
   const frozenRightShadowCls = isScrolledX
-    ? "after:content-[''] after:pointer-events-none after:absolute after:top-0 after:-bottom-px after:-right-[10px] after:w-[10px] after:bg-gradient-to-r after:from-black/35 after:to-transparent"
-    : "";
-  const frozenBottomShadowCls = isScrolledY
-    ? "before:content-[''] before:pointer-events-none before:absolute before:left-0 before:right-0 before:-bottom-[10px] before:h-[10px] before:bg-gradient-to-b before:from-black/35 before:to-transparent"
+    ? "after:content-[''] after:pointer-events-none after:absolute after:top-0 after:bottom-0 after:-right-[10px] after:w-[10px] after:bg-gradient-to-r after:from-black/35 after:to-transparent"
     : "";
 
   const frozenRightEdgeCls = `${
     isScrolledX
-      ? "border-r border-[#464654] shadow-[inset_-1px_0_0_#464654]"
-      : "border-r border-[#3b3b45] shadow-[inset_-1px_0_0_#3b3b45]"
+      ? "border-r border-r-[#464654]"
+      : "border-r border-r-[#3b3b45]"
   } ${frozenRightShadowCls}`;
 
-  const frozenBottomEdgeCls = `${
+  // Use solid opaque bottom borders on sticky header cells (never per-<th> hanging shadows
+  // that would bleed over the lower-z-index left sticky column during horizontal scrolling).
+  const frozenBottomEdgeCls = isScrolledY
+    ? "border-b border-b-[#464654]"
+    : "border-b border-b-[#3b3b45]";
+
+  const frozenCornerEdgeCls = `${
+    isScrolledX
+      ? "border-r border-r-[#464654]"
+      : "border-r border-r-[#3b3b45]"
+  } ${
     isScrolledY
-      ? "border-b border-[#464654] shadow-[inset_0_-1px_0_#464654]"
-      : "border-b border-[#3b3b45] shadow-[inset_0_-1px_0_#3b3b45]"
-  } ${frozenBottomShadowCls}`;
-
-  const frozenCornerInsetCls =
-    isScrolledX && isScrolledY
-      ? "border-r border-b border-[#464654] shadow-[inset_-1px_0_0_#464654,inset_0_-1px_0_#464654]"
-      : isScrolledX
-      ? "border-r border-[#464654] border-b border-b-[#3b3b45] shadow-[inset_-1px_0_0_#464654,inset_0_-1px_0_#3b3b45]"
-      : isScrolledY
-      ? "border-r border-[#3b3b45] border-b border-b-[#464654] shadow-[inset_-1px_0_0_#3b3b45,inset_0_-1px_0_#464654]"
-      : "border-r border-b border-[#3b3b45] shadow-[inset_-1px_0_0_#3b3b45,inset_0_-1px_0_#3b3b45]";
-
-  const frozenCornerEdgeCls = `${frozenCornerInsetCls} ${frozenRightShadowCls} ${frozenBottomShadowCls}`;
+      ? "border-b border-b-[#464654]"
+      : "border-b border-b-[#3b3b45]"
+  } ${frozenRightShadowCls}`;
 
   const getAlias = useCallback(
     (field: GdFieldDef): string => {
@@ -817,7 +860,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
           fieldName: item.field.name,
           fieldAlias: getAlias(item.field),
           groupName: item.groupName,
-          groupAlias: getGroupCustomName(item.groupName),
+          groupAlias:
+            getGroupCustomName(item.groupName) ||
+            (item.parentSubField ? getAlias(item.parentSubField) : ""),
         },
         parsedFieldSearch
       )
@@ -839,10 +884,15 @@ export const DataGrid: React.FC<DataGridProps> = ({
       label: string;
       items: FieldItem[];
       collapsed: boolean;
+      parentSubField?: GdFieldDef;
     }[] = [];
     for (const item of fieldItems) {
       const last = groups[groups.length - 1];
-      if (last && last.label === item.groupName) {
+      if (
+        last &&
+        last.label === item.groupName &&
+        last.parentSubField?.name === item.parentSubField?.name
+      ) {
         last.items.push(item);
       } else {
         const groupKey = `${sheetId}::${item.groupName || "__ungrouped__"}`;
@@ -855,6 +905,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             : item.groupName
             ? !!collapsedGroups[groupKey]
             : false,
+          parentSubField: item.parentSubField,
         });
       }
     }
@@ -1153,18 +1204,66 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [viewMode, propColWidth, columnWidths]
   );
 
-  const isDrawerSubResourceField = useCallback(
-    (item: FieldItem): boolean => {
-      if (item.parentSubField) return false;
-      const isSub =
-        item.field.kind === "sub_resource" ||
-        (item.field.kind === "array" &&
-          item.field.elementKind === "sub_resource");
-      if (!isSub) return false;
-      // Two-field inline structs are edited directly in the cell; clicking cell itself doesn't force drawer
-      return getTwoFieldSubResourceSpec(item.field, index) === null;
+  const getCellValue = useCallback(
+    (row: LoadedTresRow, item: FieldItem): TresValue | undefined => {
+      if (item.parentSubField) {
+        const parentProp = row.doc.resource.properties.find(
+          (p) => p.key === item.parentSubField!.name
+        );
+        if (parentProp?.value.kind === "sub_resource") {
+          const subId = parentProp.value.id;
+          const sub = row.doc.subResources.find((s) => s.id === subId);
+          return sub?.properties.find((p) => p.key === item.field.name)?.value;
+        }
+        return undefined;
+      }
+      return row.doc.resource.properties.find((p) => p.key === item.field.name)
+        ?.value;
     },
-    [index]
+    []
+  );
+
+  const isDrawerSubResourceCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      if (item.parentSubField) return false;
+      if (item.field.kind === "sub_resource") {
+        return (
+          resolveSingleSubResourceCellMode(
+            item.field,
+            getCellValue(row, item),
+            index,
+            true
+          ) === "sub_resource_drawer"
+        );
+      }
+      if (
+        item.field.kind === "array" &&
+        item.field.elementKind === "sub_resource"
+      ) {
+        // Two-field inline structs are edited directly in the cell; clicking cell itself doesn't force drawer
+        return getTwoFieldSubResourceSpec(item.field, index) === null;
+      }
+      return false;
+    },
+    [getCellValue, index]
+  );
+
+  const isSpaceTriggerPopoverCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      if (isSpaceTriggerPopoverField(item.field)) return true;
+      if (item.field.kind === "sub_resource") {
+        return (
+          resolveSingleSubResourceCellMode(
+            item.field,
+            getCellValue(row, item),
+            index,
+            true
+          ) === "inline_ext_picker"
+        );
+      }
+      return false;
+    },
+    [getCellValue, index]
   );
 
   const clearSelection = useCallback(() => {
@@ -1194,11 +1293,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
           ? null
           : prev
       );
-      if (!opts?.preserveDrawer && !isDrawerSubResourceField(item)) {
+      if (!opts?.preserveDrawer && !isDrawerSubResourceCell(row, item)) {
         onSelectNonSubResource();
       }
     },
-    [isDrawerSubResourceField, onSelectNonSubResource]
+    [isDrawerSubResourceCell, onSelectNonSubResource]
   );
 
   const requestEditCell = useCallback(
@@ -1293,7 +1392,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             setSelectionCursor(nextCoord);
             setSelectedCell(anchor);
             setSelectedCellKeys(rectKeys);
-            if (rectKeys.size > 1 || !isDrawerSubResourceField(candidateItem)) {
+            if (rectKeys.size > 1 || !isDrawerSubResourceCell(nextRow, candidateItem)) {
               onSelectNonSubResource();
             }
           } else {
@@ -1303,7 +1402,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             setSelectedCellKeys(
               new Set([cellKeyOf(nextCoord.rowResPath, nextCoord.fieldKey)])
             );
-            if (!isDrawerSubResourceField(candidateItem)) {
+            if (!isDrawerSubResourceCell(nextRow, candidateItem)) {
               onSelectNonSubResource();
             }
           }
@@ -1326,7 +1425,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       selectionCursor,
       selectedCell,
       blurGridControlFocus,
-      isDrawerSubResourceField,
+      isDrawerSubResourceCell,
       onSelectNonSubResource,
       scrollCellIntoView,
     ]
@@ -1416,25 +1515,6 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [onUpdateRowDoc]
   );
 
-  const getCellValue = useCallback(
-    (row: LoadedTresRow, item: FieldItem): TresValue | undefined => {
-      if (item.parentSubField) {
-        const parentProp = row.doc.resource.properties.find(
-          (p) => p.key === item.parentSubField!.name
-        );
-        if (parentProp?.value.kind === "sub_resource") {
-          const subId = parentProp.value.id;
-          const sub = row.doc.subResources.find((s) => s.id === subId);
-          return sub?.properties.find((p) => p.key === item.field.name)?.value;
-        }
-        return undefined;
-      }
-      return row.doc.resource.properties.find((p) => p.key === item.field.name)
-        ?.value;
-    },
-    []
-  );
-
   // Shared cell actions used by both keyboard shortcuts and data cell context menu
   const performEditCell = useCallback(
     (row: LoadedTresRow, item: FieldItem) => {
@@ -1450,10 +1530,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
         isCompositeFocusableField(item.field)
       ) {
         requestEditCell(row, item, "edit");
-      } else if (isSpaceTriggerPopoverField(item.field)) {
+      } else if (isSpaceTriggerPopoverCell(row, item)) {
         requestEditCell(row, item, "trigger");
       } else if (
-        isDrawerSubResourceField(item) ||
+        isDrawerSubResourceCell(row, item) ||
         item.field.kind === "sub_resource" ||
         (item.field.kind === "array" &&
           item.field.elementKind === "sub_resource")
@@ -1465,7 +1545,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [
       getCellValue,
       handleCellChange,
-      isDrawerSubResourceField,
+      isDrawerSubResourceCell,
+      isSpaceTriggerPopoverCell,
       onOpenSubResourceDrawer,
       requestEditCell,
     ]
@@ -1611,40 +1692,48 @@ export const DataGrid: React.FC<DataGridProps> = ({
         );
         if (!targetAnalysis) return false;
 
-        const startVisRow = targetAnalysis.minVisRow;
-        const startVisCol = targetAnalysis.minVisCol;
         const { visRowCount, visColCount } = getVisualGridDimensions(
           rows.length,
           visibleFieldItems.length,
           viewMode
         );
 
-        for (let dr = 0; dr < clip.rowCount; dr++) {
-          const vr = startVisRow + dr;
-          if (vr < 0 || vr >= visRowCount) continue;
-          for (let dc = 0; dc < clip.colCount; dc++) {
-            const vc = startVisCol + dc;
-            if (vc < 0 || vc >= visColCount) continue;
-            const entry = clip.cells[dr]?.[dc];
-            if (!entry) continue;
-            const { rowIdx, fieldIdx } = fromVisualPos(vr, vc, viewMode);
-            const targetRow = rows[rowIdx];
-            const targetItem = visibleFieldItems[fieldIdx];
-            if (!targetRow || !targetItem) continue;
-            const coord: CellCoord = {
-              rowResPath: targetRow.resPath,
-              fieldKey: targetItem.key,
-            };
-            if (!blockStartCoord) blockStartCoord = coord;
-            blockEndCoord = coord;
-            targets.push({
-              rowResPath: targetRow.resPath,
-              field: targetItem.field,
-              parentSubField: targetItem.parentSubField,
-              entry,
-            });
-            pastedKeys.add(cellKeyOf(targetRow.resPath, targetItem.key));
-          }
+        const { cells: plannedCells } = planBlockPasteCells(
+          clip.rowCount,
+          clip.colCount,
+          targetAnalysis.minVisRow,
+          targetAnalysis.minVisCol,
+          targetAnalysis.rowCount,
+          targetAnalysis.colCount,
+          targetAnalysis.isRectangular,
+          visRowCount,
+          visColCount
+        );
+
+        for (const planned of plannedCells) {
+          const entry = clip.cells[planned.srcRow]?.[planned.srcCol];
+          if (!entry) continue;
+          const { rowIdx, fieldIdx } = fromVisualPos(
+            planned.visRow,
+            planned.visCol,
+            viewMode
+          );
+          const targetRow = rows[rowIdx];
+          const targetItem = visibleFieldItems[fieldIdx];
+          if (!targetRow || !targetItem) continue;
+          const coord: CellCoord = {
+            rowResPath: targetRow.resPath,
+            fieldKey: targetItem.key,
+          };
+          if (!blockStartCoord) blockStartCoord = coord;
+          blockEndCoord = coord;
+          targets.push({
+            rowResPath: targetRow.resPath,
+            field: targetItem.field,
+            parentSubField: targetItem.parentSubField,
+            entry,
+          });
+          pastedKeys.add(cellKeyOf(targetRow.resPath, targetItem.key));
         }
       }
 
@@ -2006,9 +2095,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
           isCompositeFocusableField(item.field)
         ) {
           requestEditCell(row, item, "edit");
-        } else if (isSpaceTriggerPopoverField(item.field)) {
+        } else if (isSpaceTriggerPopoverCell(row, item)) {
           requestEditCell(row, item, "trigger");
-        } else if (isDrawerSubResourceField(item)) {
+        } else if (isDrawerSubResourceCell(row, item)) {
           const dirtyKey = item.parentSubField?.name ?? item.field.name;
           onOpenSubResourceDrawer(row.resPath, dirtyKey);
         }
@@ -2024,12 +2113,12 @@ export const DataGrid: React.FC<DataGridProps> = ({
           handleCellChange(row, item, { kind: "bool", value: !curBool });
           return;
         }
-        if (isSpaceTriggerPopoverField(item.field)) {
+        if (isSpaceTriggerPopoverCell(row, item)) {
           e.preventDefault();
           requestEditCell(row, item, "trigger");
           return;
         }
-        if (isDrawerSubResourceField(item)) {
+        if (isDrawerSubResourceCell(row, item)) {
           e.preventDefault();
           const dirtyKey = item.parentSubField?.name ?? item.field.name;
           onOpenSubResourceDrawer(row.resPath, dirtyKey);
@@ -2069,7 +2158,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
     clearSelection,
     getCellValue,
     handleCellChange,
-    isDrawerSubResourceField,
+    isDrawerSubResourceCell,
+    isSpaceTriggerPopoverCell,
     moveSelection,
     requestEditCell,
     onOpenSubResourceDrawer,
@@ -2158,7 +2248,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           viewMode
         );
         applySelectionState(next);
-        if (next.selectedKeys.size > 1 || !isDrawerSubResourceField(item)) {
+        if (next.selectedKeys.size > 1 || !isDrawerSubResourceCell(row, item)) {
           onSelectNonSubResource();
         }
         return;
@@ -2179,7 +2269,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           visibleFieldKeys
         );
         applySelectionState(next);
-        if (next.selectedKeys.size > 1 || !isDrawerSubResourceField(item)) {
+        if (next.selectedKeys.size > 1 || !isDrawerSubResourceCell(row, item)) {
           onSelectNonSubResource();
         }
         return;
@@ -2297,7 +2387,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       applySelectionState,
       armModifierClickSuppression,
       blurGridControlFocus,
-      isDrawerSubResourceField,
+      isDrawerSubResourceCell,
       onSelectNonSubResource,
     ]
   );
@@ -2444,6 +2534,77 @@ export const DataGrid: React.FC<DataGridProps> = ({
       editingAlias.draft.trim()
     );
     setEditingAlias(null);
+  };
+
+  const renderGroupTitleText = (
+    rawLabel: string,
+    customGroupName: string,
+    showRawAlias: boolean,
+    parentSubField?: GdFieldDef
+  ) => {
+    if (parentSubField) {
+      const effectiveCustom = customGroupName || getAlias(parentSubField);
+      const rawParentGroup = [parentSubField.category, parentSubField.group]
+        .filter(Boolean)
+        .join(" / ");
+      const parentGroupDisplay = rawParentGroup
+        ? getGroupCustomName(rawParentGroup) || rawParentGroup
+        : null;
+      const { primaryTitle, rawTitle, parentGroupLabel } =
+        resolveFlattenedSubResourceHeaderDisplay(
+          parentSubField.name,
+          effectiveCustom,
+          parentGroupDisplay
+        );
+
+      return (
+        <>
+          <span
+            aria-hidden="true"
+            className="w-1.5 h-1.5 rounded-full bg-[#9a86c8] shrink-0"
+          />
+          <span className="font-semibold text-[#ececf0] truncate">
+            {primaryTitle}
+          </span>
+          {rawTitle &&
+            showRawAlias &&
+            displaySettings.aliasDisplayMode === "alias_with_raw" && (
+              <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] truncate">
+                {rawTitle}
+              </span>
+            )}
+          {parentGroupLabel !== null && (
+            <span className="text-[0.88em] font-normal text-[#7e7e8c] truncate">
+              · {parentGroupLabel}
+            </span>
+          )}
+        </>
+      );
+    }
+
+    const { primaryTitle, rawTitle, categoryBadge } = resolveGroupHeaderDisplay(
+      rawLabel,
+      customGroupName
+    );
+    return (
+      <>
+        <span className="font-semibold text-[#ececf0] truncate">
+          {primaryTitle}
+        </span>
+        {rawTitle &&
+          showRawAlias &&
+          displaySettings.aliasDisplayMode === "alias_with_raw" && (
+            <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] truncate">
+              {rawTitle}
+            </span>
+          )}
+        {categoryBadge !== null && (
+          <span className="inline-block px-1.5 py-[1px] rounded-full text-[0.76em] leading-[1.3] font-normal text-[#9494a2] bg-[#2a2a31] border border-[#35353f] shrink-0 max-w-[140px] truncate">
+            {categoryBadge}
+          </span>
+        )}
+      </>
+    );
   };
 
   // Render the single-line field header content (Alias + optional rawName on left, inline right-aligned Type on right!)
@@ -2818,6 +2979,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
     </>
   );
 
+  const stickyHeaderBottomShadow = (
+    <div
+      aria-hidden="true"
+      style={{
+        top: headerShadowMetrics.top,
+        left: 0,
+        right: headerShadowMetrics.rightInset,
+        background:
+          "linear-gradient(to bottom, rgba(0, 0, 0, 0.28), transparent)",
+      }}
+      className={`pointer-events-none absolute h-[10px] z-[25] transition-opacity duration-150 ${
+        isScrolledY && headerShadowMetrics.top > 0
+          ? "opacity-100"
+          : "opacity-0"
+      }`}
+    />
+  );
+
   // =========================================================================
   // VIEW 1 (DEFAULT): TRANSPOSED — Fields as Rows, .tres Files as Columns
   // =========================================================================
@@ -2832,20 +3011,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
       propColWidth + fileColWidths.reduce((sum, w) => sum + w, 0);
 
     return (
-      <div
-        ref={scrollContainerRef}
-        data-grid-scroll
-        onScroll={handleGridScroll}
-        onMouseDownCapture={handleGridMouseDownCapture}
-        onMouseDown={handleMiddleDragStart}
-        onClickCapture={handleGridClickCapture}
-        onDoubleClickCapture={handleGridDoubleClickCapture}
-        onClick={handleBlankAreaClick}
-        className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
-      >
+      <div className="relative isolate flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-[#18181b]">
+        <div
+          ref={scrollContainerRef}
+          data-grid-scroll
+          onScroll={handleGridScroll}
+          onMouseDownCapture={handleGridMouseDownCapture}
+          onMouseDown={handleMiddleDragStart}
+          onClickCapture={handleGridClickCapture}
+          onDoubleClickCapture={handleGridDoubleClickCapture}
+          onClick={handleBlankAreaClick}
+          className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
+        >
         <table
           style={rows.length > 0 ? { width: totalTableWidth } : undefined}
-          className={`border-collapse table-fixed ${
+          className={`border-separate border-spacing-0 table-fixed ${
             rows.length === 0 ? "w-full" : ""
           } ${fontCls}`}
         >
@@ -2927,7 +3107,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, row });
                       }}
-                      className={`relative border-r border-[#303036] px-2.5 py-1.5 text-left align-middle transition-colors touch-none ${
+                      className={`relative border-r border-r-[#303036] px-2.5 py-1.5 text-left align-middle transition-colors touch-none ${
                         rows.length > 1
                           ? "cursor-grab active:cursor-grabbing"
                           : "cursor-default"
@@ -3054,7 +3234,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         currentCustomName: customGroupName,
                       });
                     }}
-                    className="bg-[#222226] border-b border-[#303036] select-none"
+                    className="bg-[#222226] select-none"
                   >
                     <td
                       colSpan={rows.length + 1}
@@ -3064,7 +3244,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           onToggleGroup(group.groupKey);
                         }
                       }}
-                      className="p-0 border-r border-[#303036] cursor-pointer hover:bg-[#28282e] transition-colors"
+                      className="p-0 bg-[#222226] border-b border-b-[#303036] border-r border-r-[#303036] cursor-pointer hover:bg-[#28282e] transition-colors"
                     >
                       <div
                         className={`sticky left-0 inline-flex items-center gap-1.5 max-w-full overflow-hidden px-3 ${densityPad.groupPy} ${fontCls} font-semibold leading-snug text-[#c8c8d2]`}
@@ -3087,7 +3267,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           <input
                             autoFocus
                             value={editingGroupName.draft}
-                            placeholder={group.label}
+                            placeholder={
+                              group.parentSubField
+                                ? group.parentSubField.name
+                                : group.label
+                            }
                             onClick={(e) => e.stopPropagation()}
                             onDoubleClick={(e) => e.stopPropagation()}
                             onChange={(e) =>
@@ -3112,7 +3296,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         ) : (
                           <span
                             data-tooltip={
-                              customGroupName ? group.label : undefined
+                              customGroupName ||
+                              (group.parentSubField &&
+                                getAlias(group.parentSubField))
+                                ? group.label
+                                : undefined
                             }
                             onClick={(e) => {
                               e.stopPropagation();
@@ -3137,20 +3325,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             }}
                             className="inline-flex items-center gap-1.5 min-w-0 truncate"
                           >
-                            {customGroupName ? (
-                              <>
-                                <span className="text-[#e4e4e7] truncate">
-                                  {customGroupName}
-                                </span>
-                                {displaySettings.aliasDisplayMode ===
-                                  "alias_with_raw" && (
-                                  <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] truncate">
-                                    {group.label}
-                                  </span>
-                                )}
-                              </>
-                            ) : (
-                              <span className="truncate">{group.label}</span>
+                            {renderGroupTitleText(
+                              group.label,
+                              customGroupName,
+                              true,
+                              group.parentSubField
                             )}
                           </span>
                         )}
@@ -3186,7 +3365,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       return (
                         <tr
                           key={item.key}
-                          className="border-b border-[#27272d] hover:bg-[#1e1e23] transition-colors"
+                          className="hover:bg-[#1e1e23] transition-colors group"
                         >
                           {/* Frozen Left Field Label Cell — SINGLE LINE with right-aligned type & double-click alias */}
                           <td
@@ -3210,7 +3389,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 currentAlias: alias,
                               });
                             }}
-                            className={`sticky left-0 z-10 bg-[#1c1c20] px-3 ${densityPad.labelPy} text-left align-middle select-none cursor-default ${frozenRightEdgeCls}`}
+                            className={`sticky left-0 z-10 bg-[#1c1c20] group-hover:bg-[#212126] border-b border-b-[#27272d] px-3 ${densityPad.labelPy} text-left align-middle select-none cursor-default ${frozenRightEdgeCls}`}
                           >
                             {renderFieldLabelSingleLine(
                               item,
@@ -3287,7 +3466,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 onContextMenu={(e) =>
                                   handleCellContextMenu(e, row, item)
                                 }
-                                className={`group/cell relative border-r border-[#27272d] px-2 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                                className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-2 ${densityPad.cellPy} text-left align-middle transition-colors ${
                                   isDraggingCol
                                     ? "opacity-50 bg-[#1f222c]"
                                     : isCellEditing
@@ -3378,6 +3557,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
         </table>
 
         {contextMenuPortals}
+        </div>
+        {stickyHeaderBottomShadow}
       </div>
     );
   }
@@ -3414,22 +3595,23 @@ export const DataGrid: React.FC<DataGridProps> = ({
     frozenWidth + classicColWidths.reduce((sum, w) => sum + w, 0);
 
   return (
-    <div
-      ref={scrollContainerRef}
-      data-grid-scroll
-      onScroll={handleGridScroll}
-      onMouseDownCapture={handleGridMouseDownCapture}
-      onMouseDown={handleMiddleDragStart}
-      onClickCapture={handleGridClickCapture}
-      onDoubleClickCapture={handleGridDoubleClickCapture}
-      onClick={handleBlankAreaClick}
-      className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
-    >
+    <div className="relative isolate flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-[#18181b]">
+      <div
+        ref={scrollContainerRef}
+        data-grid-scroll
+        onScroll={handleGridScroll}
+        onMouseDownCapture={handleGridMouseDownCapture}
+        onMouseDown={handleMiddleDragStart}
+        onClickCapture={handleGridClickCapture}
+        onDoubleClickCapture={handleGridDoubleClickCapture}
+        onClick={handleBlankAreaClick}
+        className="flex-1 min-w-0 h-full overflow-auto relative bg-[#18181b]"
+      >
       <table
         style={
           visibleColumns.length > 0 ? { width: classicTotalWidth } : undefined
         }
-        className={`border-collapse table-fixed ${
+        className={`border-separate border-spacing-0 table-fixed ${
           visibleColumns.length === 0 ? "w-full" : ""
         } ${fontCls}`}
       >
@@ -3451,7 +3633,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           )}
         </colgroup>
         <thead ref={theadRef} className="sticky top-0 z-20 select-none">
-          <tr className="bg-[#222226] border-b border-[#303036]">
+          <tr className="bg-[#222226]">
             <th
               rowSpan={2}
               style={{
@@ -3493,7 +3675,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   <th
                     key={g.groupKey}
                     colSpan={g.items.length}
-                    className="border-r border-[#303036] px-2 py-1 text-left bg-[#222226]"
+                    className="border-r border-r-[#303036] border-b border-b-[#303036] px-2 py-1 text-left bg-[#222226]"
                   />
                 );
               }
@@ -3512,11 +3694,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     currentCustomName: customGroupName,
                   });
                 }}
-                className="border-r border-[#303036] px-2 py-1 text-left bg-[#222226] hover:bg-[#28282e] transition-colors"
+                className="border-r border-r-[#303036] border-b border-b-[#303036] px-2 py-1 text-left bg-[#222226] hover:bg-[#28282e] transition-colors"
               >
                 <button
                   type="button"
-                  data-tooltip={customGroupName ? g.label : undefined}
+                  data-tooltip={
+                    customGroupName ||
+                    (g.parentSubField && getAlias(g.parentSubField))
+                      ? g.label
+                      : undefined
+                  }
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggleGroup(g.groupKey);
@@ -3532,8 +3719,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   ) : (
                     <ChevronDown className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
                   )}
-                  <span className="truncate">
-                    {customGroupName || g.label}
+                  <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                    {renderGroupTitleText(
+                      g.label,
+                      customGroupName,
+                      false,
+                      g.parentSubField
+                    )}
                   </span>
                   <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
                     ({g.items.length})
@@ -3551,7 +3743,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   <th
                     key={`col_collapsed_${entry.groupKey}`}
                     style={{ width: 64, minWidth: 64, maxWidth: 64 }}
-                    className={`relative border-r border-[#303036] px-2 py-1 text-left text-[0.85em] text-[#71717a] bg-[#202024] ${frozenBottomEdgeCls}`}
+                    className={`relative border-r border-r-[#303036] px-2 py-1 text-left text-[0.85em] text-[#71717a] bg-[#202024] ${frozenBottomEdgeCls}`}
                   >
                     <button
                       type="button"
@@ -3604,7 +3796,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       currentAlias: alias,
                     });
                   }}
-                  className={`relative border-r border-[#303036] px-2.5 py-1.5 text-left font-medium text-[#d4d4d8] align-middle ${frozenBottomEdgeCls}`}
+                  className={`relative bg-[#242428] border-r border-r-[#303036] px-2.5 py-1.5 text-left font-medium text-[#d4d4d8] align-middle ${frozenBottomEdgeCls}`}
                 >
                   {renderFieldLabelSingleLine(item, canFlatten, isFlattenedFirst)}
                   <div
@@ -3696,7 +3888,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     e.preventDefault();
                     setContextMenu({ x: e.clientX, y: e.clientY, row });
                   }}
-                  className={`border-b border-[#27272d] hover:bg-[#1e1e23] transition-colors group ${
+                  className={`hover:bg-[#1e1e23] transition-colors group ${
                     isDraggingRow ? "opacity-55" : ""
                   }`}
                 >
@@ -3712,7 +3904,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         : row.resPath
                     }
                     onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
-                    className={`sticky left-0 z-10 px-3 ${densityPad.labelPy} select-none touch-none ${
+                    className={`sticky left-0 z-10 border-b border-b-[#27272d] px-3 ${densityPad.labelPy} select-none touch-none ${
                       rows.length > 1
                         ? "cursor-grab active:cursor-grabbing"
                         : ""
@@ -3766,7 +3958,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         <td
                           key={`cell_col_${row.resPath}_${entry.groupKey}`}
                           style={{ width: 64, minWidth: 64, maxWidth: 64 }}
-                          className={`border-r border-[#27272d] bg-[#1a1a1e] text-left px-2 text-[#52525b] select-none ${rowDropIndicatorCls}`}
+                          className={`border-r border-r-[#27272d] border-b border-b-[#27272d] bg-[#1a1a1e] text-left px-2 text-[#52525b] select-none ${rowDropIndicatorCls}`}
                         >
                           ···
                         </td>
@@ -3821,7 +4013,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         onContextMenu={(e) =>
                           handleCellContextMenu(e, row, item)
                         }
-                        className={`group/cell relative border-r border-[#27272d] px-1.5 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                        className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-1.5 ${densityPad.cellPy} text-left align-middle transition-colors ${
                           isCellEditing
                             ? "z-[3] bg-[#222530] outline outline-2 -outline-offset-2 outline-[#7ea1e8]"
                             : isSingleSelected
@@ -3899,6 +4091,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       </table>
 
       {contextMenuPortals}
+      </div>
+      {stickyHeaderBottomShadow}
     </div>
   );
 };

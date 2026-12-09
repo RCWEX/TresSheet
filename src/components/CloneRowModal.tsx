@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { CopyPlus, X } from "lucide-react";
+import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { LoadedTresRow } from "../types/workspace";
 
 interface CloneRowModalProps {
@@ -18,6 +19,7 @@ export const CloneRowModal: React.FC<CloneRowModalProps> = ({
   const baseName = sourceRow.fileName.replace(/\.tres$/i, "");
   const [name, setName] = useState(`${baseName}_copy.tres`);
   const [error, setError] = useState<string | null>(null);
+  const backdropDismiss = useBackdropDismiss(onClose);
 
   const dirPrefix = sourceRow.resPath.slice(
     0,
@@ -45,7 +47,7 @@ export const CloneRowModal: React.FC<CloneRowModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
-      onClick={onClose}
+      {...backdropDismiss}
     >
       <form
         onSubmit={handleSubmit}

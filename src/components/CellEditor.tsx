@@ -27,13 +27,16 @@ import {
   buildTypedArrayValue,
   createSubResourceForClass,
   ensureExtResource,
+  getSubResourceClassChoices,
   getTwoFieldSubResourceSpec,
   inferExtResourceType,
+  resolveSingleSubResourceCellMode,
   resolveSubResourceClass,
   setPropertyInList,
   TwoFieldSubResourceSpec,
 } from "../godot/subResourceOps";
 import { usePointerListReorder } from "../hooks/usePointerListReorder";
+import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { RowDensity } from "../types/workspace";
 import {
   parseStrictClampedFloat,
@@ -1597,6 +1600,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
 
   const [multilineOpen, setMultilineOpen] = useState(false);
   const [multilineDraft, setMultilineDraft] = useState("");
+  const multilineBackdrop = useBackdropDismiss(() => setMultilineOpen(false));
 
   const [flagsOpen, setFlagsOpen] = useState(false);
   const flagsBtnRef = useRef<HTMLButtonElement>(null);
@@ -1960,7 +1964,18 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               role="dialog"
               data-popover-open="true"
               className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
-              onClick={() => setMultilineOpen(false)}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                multilineBackdrop.onMouseDown(e);
+              }}
+              onMouseUp={(e) => {
+                e.stopPropagation();
+                multilineBackdrop.onMouseUp(e);
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                multilineBackdrop.onClick(e);
+              }}
             >
               <div
                 className="w-full max-w-lg rounded-lg border border-[#3a3a42] bg-[#1e1e21] shadow-2xl p-4 flex flex-col gap-3"
@@ -2390,35 +2405,103 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     );
   }
 
-  // 10. SINGLE SUB_RESOURCE
+  // 10. SINGLE SUB_RESOURCE (inline SubResource OR external .tres ExtResource OR empty Resource slot)
   if (field.kind === "sub_resource") {
-    const twoFieldSpec =
-      compact && onMutateDoc ? getTwoFieldSubResourceSpec(field, index) : null;
+    const cellMode = resolveSingleSubResourceCellMode(
+      field,
+      value,
+      index,
+      Boolean(compact && onMutateDoc)
+    );
 
-    if (twoFieldSpec && onMutateDoc) {
-      const sub =
-        effective?.kind === "sub_resource"
-          ? doc.subResources.find((s) => s.id === effective.id)
-          : undefined;
+    if (cellMode === "inline_two_field" && onMutateDoc) {
+      const twoFieldSpec = getTwoFieldSubResourceSpec(field, index);
+      if (twoFieldSpec) {
+        const sub =
+          effective?.kind === "sub_resource"
+            ? doc.subResources.find((s) => s.id === effective.id)
+            : undefined;
+
+        return (
+          <SingleTwoFieldInlineEditor
+            projectRoot={projectRoot}
+            field={field}
+            spec={twoFieldSpec}
+            sub={sub}
+            doc={doc}
+            index={index}
+            controlH={controlH}
+            rowDensity={rowDensity}
+            onMutateDoc={onMutateDoc}
+            onOpenSubResourceDrawer={onOpenSubResourceDrawer}
+            onSelectCell={onSelectCell}
+            deferSubEdit={compositeDefer}
+          />
+        );
+      }
+    }
+
+    if (cellMode === "inline_ext_picker") {
+      let curPath = "";
+      let missingExtPlaceholder = "";
+      if (effective?.kind === "ext_resource") {
+        const ext = doc.extResources.find((e) => e.id === effective.id);
+        if (ext) {
+          curPath = ext.path;
+        } else {
+          missingExtPlaceholder = `Ext(${effective.id})`;
+        }
+      }
+      const subChoices = getSubResourceClassChoices(field.resourceType, index);
 
       return (
-        <SingleTwoFieldInlineEditor
+        <ExtResourcePicker
           projectRoot={projectRoot}
-          field={field}
-          spec={twoFieldSpec}
-          sub={sub}
-          doc={doc}
+          currentPath={curPath}
+          resourceType={field.resourceType}
           index={index}
-          controlH={controlH}
-          rowDensity={rowDensity}
-          onMutateDoc={onMutateDoc}
-          onOpenSubResourceDrawer={onOpenSubResourceDrawer}
-          onSelectCell={onSelectCell}
-          deferSubEdit={compositeDefer}
+          compact={compact}
+          controlHeightClass={controlH}
+          fontCls={fontCls}
+          placeholder={missingExtPlaceholder}
+          triggerOpenToken={triggerOpenToken}
+          onTriggerClick={onSelectCell}
+          deferOpenUntilSelected={deferSubEdit}
+          leadingIndicator="dot"
+          inlineSubResourceChoices={subChoices}
+          onCreateSubResource={(className) => {
+            onSelectCell?.();
+            onChange((draftDoc) => {
+              const created = createSubResourceForClass(
+                draftDoc,
+                className,
+                index
+              );
+              return { kind: "sub_resource", id: created.id };
+            });
+            onOpenSubResourceDrawer?.();
+          }}
+          onSelect={(resPath) => {
+            if (!resPath) {
+              onChange({ kind: "null" });
+              return;
+            }
+            const resType = inferExtResourceType(resPath, "Resource");
+            onChange((draftDoc) => {
+              const extId = ensureExtResource(
+                draftDoc,
+                resPath,
+                resType,
+                index
+              );
+              return { kind: "ext_resource", id: extId };
+            });
+          }}
         />
       );
     }
 
+    // Inline SubResource (e.g. DamageProfile): keep existing summary button -> opens right drawer
     let label = "";
     let dotCls: string | null = null;
     if (effective?.kind === "sub_resource") {
@@ -2431,27 +2514,6 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         label = `SubResource(${effective.id})`;
         dotCls = "bg-[#71717a]";
       }
-    } else if (effective?.kind === "ext_resource") {
-      const ext = doc.extResources.find((e) => e.id === effective.id);
-      label = ext ? `${ext.path.split("/").pop()}` : `Ext(${effective.id})`;
-      dotCls = "bg-[#6ba587]";
-    }
-
-    if (!label) {
-      return (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onSelectCell?.();
-            onOpenSubResourceDrawer?.();
-          }}
-          className={`w-full flex items-center justify-end gap-1 rounded border border-transparent hover:border-[#34343c] hover:bg-[#25252a] ${controlH} px-1.5 opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity`}
-        >
-          <Plus className="w-3 h-3 text-[#71717a]" />
-          <ChevronRight className="w-3.5 h-3.5 text-[#71717a]" />
-        </button>
-      );
     }
 
     return (

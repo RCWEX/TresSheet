@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileImage, X } from "lucide-react";
+import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { loadProjectImageDataUrl } from "../services/tauriApi";
 
 interface ProjectImageThumbProps {
@@ -30,6 +31,7 @@ export const ProjectImageThumb: React.FC<ProjectImageThumbProps> = ({
   );
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
+  const lightboxBackdrop = useBackdropDismiss(() => setLightboxOpen(false));
 
   useEffect(() => {
     if (!lazy || visible) return;
@@ -192,7 +194,18 @@ export const ProjectImageThumb: React.FC<ProjectImageThumbProps> = ({
         createPortal(
           <div
             className="fixed inset-0 z-[70] bg-black/70 flex items-center justify-center p-6"
-            onClick={() => setLightboxOpen(false)}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              lightboxBackdrop.onMouseDown(e);
+            }}
+            onMouseUp={(e) => {
+              e.stopPropagation();
+              lightboxBackdrop.onMouseUp(e);
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              lightboxBackdrop.onClick(e);
+            }}
           >
             <div
               onClick={(e) => e.stopPropagation()}
