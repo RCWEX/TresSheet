@@ -28,6 +28,10 @@
 
 **TresSheet** 是一个仅约 10 MB 的独立绿色桌面小工具，**无需在 Godot 工程里安装任何插件，不污染 `addons/` 目录**。双击即可直接扫描你的 Godot 项目脚本与 `.tres` 文件，让你像操作 Excel 一样批量查看和编辑游戏数据。
 
+### 定位与适用场景
+
+TresSheet 专注于中小规模独立游戏的原生 `.tres` 可视化配置，开箱即用，无需搭建 Excel / CSV 导表管线。它尤其适合单表几十个左右、包含图标贴图、子资源（`SubResource`）或组件引用的实体配置；如果是动辄上千条纯数值的传统表驱动项目，更推荐使用 Excel / CSV 流程。
+
 ### 主要特性
 
 - **零侵入独立运行**：基于 Tauri v2 构建的单文件便携版，无需启动 Godot 编辑器即可随时调表。
@@ -80,6 +84,10 @@ npm run tauri build  # 构建发布版本
 Editing dozens of `.tres` resource files one by one inside the Godot Inspector is tedious and makes side-by-side balancing difficult. Managing data in external spreadsheets like Excel often leads to sync issues with your GDScript classes.
 
 **TresSheet** is a lightweight (~10 MB), standalone desktop spreadsheet editor for Godot `.tres` files. **No Godot plugin installation required, and zero clutter in your `addons/` folder.** Just open your Godot project directory and edit your resources like a native spreadsheet.
+
+### Positioning & Best Fit
+
+TresSheet focuses on visual editing of native `.tres` resources for small-to-medium indie games—ready to use out of the box without setting up an Excel/CSV export pipeline. It is especially well-suited for entity configs of a few dozen entries per table that include icons, inline `SubResource`s, or component references; for traditional table-driven projects with thousands of pure-numeric rows, an Excel/CSV workflow is still recommended.
 
 ### Features
 
