@@ -22,6 +22,7 @@ import {
   listenCloseRequested,
   loadWorkspaceConfig,
   pickDirectoryDialog,
+  readProjectTresText,
   readTresFilesInDir,
   saveWorkspaceConfig,
   scanGodotProject,
@@ -45,6 +46,18 @@ import {
 } from "./types/workspace";
 import { computeReorderedFilePaths, sortTresRows } from "./utils/fileOrder";
 import { isEditableContextMenuTarget } from "./utils/editableTarget";
+import {
+  CellUpdateHistoryOptions,
+  CoalescedEditFinishMode,
+  HistoryEntry,
+  popCoalescedHistoryEntry,
+  pushOrMergeHistoryEntry,
+  RowHistoryChange,
+} from "./utils/editHistory";
+import {
+  normalizeProjectPathKey,
+  resolveProjectAliasesWithMigration,
+} from "./utils/projectAliases";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar, ZOOM_STEPS } from "./components/Toolbar";
 import { DataGrid } from "./components/DataGrid";
@@ -55,26 +68,9 @@ import { CloneRowModal } from "./components/CloneRowModal";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { GlobalTooltipHost } from "./components/GlobalTooltipHost";
 
-interface RowHistoryChange {
-  rowResPath: string;
-  beforeDoc: TresDocument;
-  afterDoc: TresDocument;
-  beforeDirtyFields: string[];
-  afterDirtyFields: string[];
-}
-
-interface HistoryEntry {
-  sheetId: string;
-  changes: RowHistoryChange[];
-}
-
 function parseScriptClassFromHeaderLine(firstLine: string): string | undefined {
   const m = /script_class="([^"]+)"/.exec(firstLine);
   return m ? m[1] : undefined;
-}
-
-function normalizeProjectKey(root: string): string {
-  return root.replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
 }
 
 export const App: React.FC = () => {
@@ -89,8 +85,8 @@ export const App: React.FC = () => {
     drawerWidth: 420,
     drawerPinned: false,
     display: { ...DEFAULT_DISPLAY_SETTINGS },
-    fieldAliases: {},
-    groupAliases: {},
+    fieldAliasesByProject: {},
+    groupAliasesByProject: {},
     columnWidths: {},
     collapsedGroups: {},
     customFileOrders: {},
@@ -108,6 +104,21 @@ export const App: React.FC = () => {
   const [rowsBySheet, setRowsBySheet] = useState<Record<string, LoadedTresRow[]>>(
     {}
   );
+  const [externalTresCache, setExternalTresCache] = useState<
+    Record<string, TresDocument | null>
+  >({});
+  const externalTresCacheRef = useRef<Record<string, TresDocument | null>>({});
+  externalTresCacheRef.current = externalTresCache;
+  const loadingExternalTresRef = useRef<Set<string>>(new Set());
+  const [extInlineBaselines, setExtInlineBaselines] = useState<
+    Record<string, { extPath: string; doc: TresDocument }>
+  >({});
+  const [locateTarget, setLocateTarget] = useState<{
+    sheetId: string;
+    resPath: string;
+    token: number;
+  } | null>(null);
+  const locateTokenRef = useRef(0);
 
   const [fileSearchQuery, setFileSearchQuery] = useState("");
   const [fieldSearchQuery, setFieldSearchQuery] = useState("");
@@ -127,6 +138,14 @@ export const App: React.FC = () => {
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
+  const undoStackRef = useRef<HistoryEntry[]>(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef<HistoryEntry[]>(redoStack);
+  redoStackRef.current = redoStack;
+  const coalescedRedoBackupRef = useRef<{
+    mergeKey: string;
+    redoStack: HistoryEntry[];
+  } | null>(null);
 
   const cellClipboardRef = useRef<GridClipboardPayload | null>(null);
   const commitActiveGridCellRef = useRef<(() => void) | null>(null);
@@ -227,6 +246,10 @@ export const App: React.FC = () => {
       const session = ++projectSessionRef.current;
       setScanning(true);
       clearImageCache();
+      loadingExternalTresRef.current.clear();
+      setExternalTresCache({});
+      setExtInlineBaselines({});
+      setLocateTarget(null);
       try {
         const scan = await scanGodotProject(projectRoot);
         if (projectSessionRef.current !== session) return;
@@ -284,6 +307,10 @@ export const App: React.FC = () => {
       try {
         const saved = await loadWorkspaceConfig();
         if (saved) {
+          const migratedAliases = resolveProjectAliasesWithMigration(
+            saved,
+            saved.projectRoot ?? null
+          );
           setConfig({
             projectRoot: saved.projectRoot ?? null,
             sheets: saved.sheets ?? [],
@@ -295,8 +322,14 @@ export const App: React.FC = () => {
             drawerWidth: saved.drawerWidth ?? 420,
             drawerPinned: saved.drawerPinned ?? false,
             display: { ...DEFAULT_DISPLAY_SETTINGS, ...(saved.display ?? {}) },
-            fieldAliases: saved.fieldAliases ?? {},
-            groupAliases: saved.groupAliases ?? {},
+            ...(migratedAliases.legacyFieldAliases
+              ? { fieldAliases: migratedAliases.legacyFieldAliases }
+              : {}),
+            ...(migratedAliases.legacyGroupAliases
+              ? { groupAliases: migratedAliases.legacyGroupAliases }
+              : {}),
+            fieldAliasesByProject: migratedAliases.fieldAliasesByProject,
+            groupAliasesByProject: migratedAliases.groupAliasesByProject,
             columnWidths: saved.columnWidths ?? {},
             collapsedGroups: saved.collapsedGroups ?? {},
             customFileOrders: saved.customFileOrders ?? {},
@@ -324,10 +357,11 @@ export const App: React.FC = () => {
     if (!dir) return;
     const isSame =
       config.projectRoot !== null &&
-      normalizeProjectKey(dir) === normalizeProjectKey(config.projectRoot);
+      normalizeProjectPathKey(dir) ===
+        normalizeProjectPathKey(config.projectRoot);
     const nextSnapshots = { ...(config.projectSnapshots ?? {}) };
     if (!isSame && config.projectRoot) {
-      nextSnapshots[normalizeProjectKey(config.projectRoot)] = {
+      nextSnapshots[normalizeProjectPathKey(config.projectRoot)] = {
         sheets: config.sheets,
         activeSheetId: config.activeSheetId,
         customFileOrders: config.customFileOrders ?? {},
@@ -335,7 +369,7 @@ export const App: React.FC = () => {
       };
     }
     const restored = !isSame
-      ? nextSnapshots[normalizeProjectKey(dir)]
+      ? nextSnapshots[normalizeProjectPathKey(dir)]
       : undefined;
     const nextSheets = isSame ? config.sheets : restored?.sheets ?? [];
     const nextActiveSheetId = isSame
@@ -351,17 +385,34 @@ export const App: React.FC = () => {
       ? config.sortModeBySheet ?? {}
       : restored?.sortModeBySheet ?? {};
 
-    setConfig((prev) => ({
-      ...prev,
-      projectRoot: dir,
-      sheets: nextSheets,
-      activeSheetId: nextActiveSheetId,
-      customFileOrders: nextCustomFileOrders,
-      sortModeBySheet: nextSortModeBySheet,
-      projectSnapshots: nextSnapshots,
-    }));
+    setConfig((prev) => {
+      const migratedAliases = resolveProjectAliasesWithMigration(prev, dir);
+      const {
+        fieldAliases: _legacyFieldAliases,
+        groupAliases: _legacyGroupAliases,
+        ...restPrev
+      } = prev;
+      return {
+        ...restPrev,
+        projectRoot: dir,
+        sheets: nextSheets,
+        activeSheetId: nextActiveSheetId,
+        customFileOrders: nextCustomFileOrders,
+        sortModeBySheet: nextSortModeBySheet,
+        projectSnapshots: nextSnapshots,
+        fieldAliasesByProject: migratedAliases.fieldAliasesByProject,
+        groupAliasesByProject: migratedAliases.groupAliasesByProject,
+      };
+    });
     if (!isSame) {
       setRowsBySheet({});
+      loadingExternalTresRef.current.clear();
+      setExternalTresCache({});
+      setExtInlineBaselines({});
+      setLocateTarget(null);
+      coalescedRedoBackupRef.current = null;
+      undoStackRef.current = [];
+      redoStackRef.current = [];
       setUndoStack([]);
       setRedoStack([]);
       setDrawerTarget(null);
@@ -379,7 +430,7 @@ export const App: React.FC = () => {
     setConfig((prev) => {
       const nextSnapshots = { ...(prev.projectSnapshots ?? {}) };
       if (prev.projectRoot) {
-        nextSnapshots[normalizeProjectKey(prev.projectRoot)] = {
+        nextSnapshots[normalizeProjectPathKey(prev.projectRoot)] = {
           sheets: prev.sheets,
           activeSheetId: prev.activeSheetId,
           customFileOrders: prev.customFileOrders ?? {},
@@ -401,6 +452,13 @@ export const App: React.FC = () => {
     setSubdirs([]);
     setScanning(false);
     setRowsBySheet({});
+    loadingExternalTresRef.current.clear();
+    setExternalTresCache({});
+    setExtInlineBaselines({});
+    setLocateTarget(null);
+    coalescedRedoBackupRef.current = null;
+    undoStackRef.current = [];
+    redoStackRef.current = [];
     setUndoStack([]);
     setRedoStack([]);
     setDrawerTarget(null);
@@ -567,7 +625,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleBatchUpdateRowDocs = useCallback(
-    (updates: BatchPasteRowUpdate[]) => {
+    (updates: BatchPasteRowUpdate[], options?: CellUpdateHistoryOptions) => {
       if (!activeSheet || updates.length === 0) return;
       const sheetId = activeSheet.id;
       const sheetRows = rowsBySheetRef.current[sheetId] ?? [];
@@ -606,8 +664,42 @@ export const App: React.FC = () => {
 
       if (changes.length === 0) return;
 
-      setUndoStack((u) => [...u.slice(-99), { sheetId, changes }]);
+      const mergeKey = options?.historyMergeKey;
+      const { nextStack, merged } = pushOrMergeHistoryEntry(
+        undoStackRef.current,
+        { sheetId, changes, mergeKey },
+        100
+      );
+      if (mergeKey) {
+        if (!merged) {
+          coalescedRedoBackupRef.current = {
+            mergeKey,
+            redoStack: redoStackRef.current,
+          };
+        }
+      } else {
+        coalescedRedoBackupRef.current = null;
+      }
+
+      undoStackRef.current = nextStack;
+      redoStackRef.current = [];
+      setUndoStack(nextStack);
       setRedoStack([]);
+
+      const nextList = sheetRows.map((r) => {
+        const nextState = computedByPath.get(r.resPath);
+        if (!nextState) return r;
+        return {
+          ...r,
+          doc: nextState.doc,
+          dirtyFields: nextState.dirtyFields,
+          isDirty: nextState.isDirty,
+        };
+      });
+      rowsBySheetRef.current = {
+        ...rowsBySheetRef.current,
+        [sheetId]: nextList,
+      };
       setRowsBySheet((prev) => {
         const list = prev[sheetId];
         if (!list) return prev;
@@ -630,28 +722,114 @@ export const App: React.FC = () => {
   );
 
   const handleUpdateRowDoc = useCallback(
-    (rowResPath: string, nextDoc: TresDocument, dirtyFieldName: string) => {
-      handleBatchUpdateRowDocs([
-        { rowResPath, nextDoc, dirtyFieldNames: [dirtyFieldName] },
-      ]);
+    (
+      rowResPath: string,
+      nextDoc: TresDocument,
+      dirtyFieldName: string,
+      options?: CellUpdateHistoryOptions
+    ) => {
+      handleBatchUpdateRowDocs(
+        [{ rowResPath, nextDoc, dirtyFieldNames: [dirtyFieldName] }],
+        options
+      );
     },
     [handleBatchUpdateRowDocs]
   );
 
-  const undoStackRef = useRef<HistoryEntry[]>(undoStack);
-  undoStackRef.current = undoStack;
-  const redoStackRef = useRef<HistoryEntry[]>(redoStack);
-  redoStackRef.current = redoStack;
+  const handleFinishCoalescedEdit = useCallback(
+    (mergeKey: string, mode: CoalescedEditFinishMode) => {
+      const popped = popCoalescedHistoryEntry(undoStackRef.current, mergeKey);
+      const redoBackup =
+        coalescedRedoBackupRef.current?.mergeKey === mergeKey
+          ? coalescedRedoBackupRef.current.redoStack
+          : null;
+      if (coalescedRedoBackupRef.current?.mergeKey === mergeKey) {
+        coalescedRedoBackupRef.current = null;
+      }
+      if (!popped) return;
+
+      undoStackRef.current = popped.nextStack;
+      setUndoStack(popped.nextStack);
+      if (redoBackup) {
+        redoStackRef.current = redoBackup;
+        setRedoStack(redoBackup);
+      }
+
+      if (mode === "revert") {
+        const { entry } = popped;
+        const changeByPath = new Map(
+          entry.changes.map((c) => [c.rowResPath, c])
+        );
+        const fallbackCls = resolveSheetBaseClass(entry.sheetId);
+        const curList = rowsBySheetRef.current[entry.sheetId];
+        if (curList) {
+          const restoredList = curList.map((row) => {
+            const change = changeByPath.get(row.resPath);
+            if (!change) return row;
+            const restoredDoc = cloneTresDocument(change.beforeDoc);
+            const { dirtyFields, isDirty } = computeRowDirtyState(
+              row.baselineDoc,
+              restoredDoc,
+              row.isNew,
+              indexRef.current,
+              fallbackCls
+            );
+            return {
+              ...row,
+              doc: restoredDoc,
+              dirtyFields,
+              isDirty,
+            };
+          });
+          rowsBySheetRef.current = {
+            ...rowsBySheetRef.current,
+            [entry.sheetId]: restoredList,
+          };
+        }
+        setRowsBySheet((sheets) => {
+          const list = sheets[entry.sheetId];
+          if (!list) return sheets;
+          return {
+            ...sheets,
+            [entry.sheetId]: list.map((row) => {
+              const change = changeByPath.get(row.resPath);
+              if (!change) return row;
+              const restoredDoc = cloneTresDocument(change.beforeDoc);
+              const { dirtyFields, isDirty } = computeRowDirtyState(
+                row.baselineDoc,
+                restoredDoc,
+                row.isNew,
+                indexRef.current,
+                fallbackCls
+              );
+              return {
+                ...row,
+                doc: restoredDoc,
+                dirtyFields,
+                isDirty,
+              };
+            }),
+          };
+        });
+      }
+    },
+    [resolveSheetBaseClass]
+  );
 
   const handleUndo = useCallback(() => {
     const stack = undoStackRef.current;
     if (stack.length === 0) return;
+    coalescedRedoBackupRef.current = null;
     const last = stack[stack.length - 1];
     const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
     const fallbackCls = resolveSheetBaseClass(last.sheetId);
 
-    setUndoStack((prev) => prev.slice(0, -1));
-    setRedoStack((r) => [...r, last]);
+    const nextUndo = stack.slice(0, -1);
+    const nextRedo = [...redoStackRef.current, last];
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
     setRowsBySheet((sheets) => {
       const list = sheets[last.sheetId];
       if (!list) return sheets;
@@ -682,12 +860,17 @@ export const App: React.FC = () => {
   const handleRedo = useCallback(() => {
     const stack = redoStackRef.current;
     if (stack.length === 0) return;
+    coalescedRedoBackupRef.current = null;
     const last = stack[stack.length - 1];
     const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
     const fallbackCls = resolveSheetBaseClass(last.sheetId);
 
-    setRedoStack((prev) => prev.slice(0, -1));
-    setUndoStack((u) => [...u, last]);
+    const nextRedo = stack.slice(0, -1);
+    const nextUndo = [...undoStackRef.current, last];
+    redoStackRef.current = nextRedo;
+    undoStackRef.current = nextUndo;
+    setRedoStack(nextRedo);
+    setUndoStack(nextUndo);
     setRowsBySheet((sheets) => {
       const list = sheets[last.sheetId];
       if (!list) return sheets;
@@ -803,7 +986,7 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Escape") {
-        if (e.defaultPrevented) return;
+        if (e.defaultPrevented || e.isComposing) return;
         if (
           !diffModalOpen &&
           !closeConfirmOpen &&
@@ -819,16 +1002,20 @@ export const App: React.FC = () => {
       }
 
       if (!isMod) return;
-      const tag = (document.activeElement?.tagName ?? "").toLowerCase();
+      if (e.isComposing || e.key === "Process") return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isImeProxy = activeEl?.dataset?.imeProxy === "true";
+      const tag = (activeEl?.tagName ?? "").toLowerCase();
       const inputType =
         tag === "input"
-          ? ((document.activeElement as HTMLInputElement).type || "").toLowerCase()
+          ? ((activeEl as HTMLInputElement).type || "").toLowerCase()
           : "";
       if (
-        (tag === "input" &&
+        !isImeProxy &&
+        ((tag === "input" &&
           inputType !== "checkbox" &&
           inputType !== "button") ||
-        tag === "textarea"
+          tag === "textarea")
       ) {
         return;
       }
@@ -1022,6 +1209,19 @@ export const App: React.FC = () => {
   const handleRevertRow = (row: LoadedTresRow) => {
     if (!activeSheet) return;
     const restored = cloneTresDocument(row.baselineDoc);
+    const prefix = `${activeSheet.id}::${row.resPath}::`;
+    setExtInlineBaselines((prev) => {
+      let changed = false;
+      const next: Record<string, { extPath: string; doc: TresDocument }> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
     setRowsBySheet((prev) => ({
       ...prev,
       [activeSheet.id]: (prev[activeSheet.id] ?? []).map((r) =>
@@ -1068,6 +1268,10 @@ export const App: React.FC = () => {
 
       const mtimeByAbs = new Map(res.written.map((w) => [w.absPath, w.mtimeMs]));
       const contentByRes = new Map(files.map((f) => [f.resPath, f.content]));
+      const savedParsedByRes = new Map<string, TresDocument>();
+      for (const f of files) {
+        savedParsedByRes.set(f.resPath, parseTres(f.content));
+      }
 
       setRowsBySheet((prev) => {
         const next: Record<string, LoadedTresRow[]> = {};
@@ -1075,7 +1279,7 @@ export const App: React.FC = () => {
           next[sid] = rows.map((r) => {
             const savedContent = contentByRes.get(r.resPath);
             if (savedContent === undefined) return r;
-            const savedDoc = parseTres(savedContent);
+            const savedDoc = cloneTresDocument(savedParsedByRes.get(r.resPath)!);
             return {
               ...r,
               originalContent: savedContent,
@@ -1089,6 +1293,33 @@ export const App: React.FC = () => {
           });
         }
         return next;
+      });
+
+      setExternalTresCache((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [resPath, savedDoc] of savedParsedByRes.entries()) {
+          if (Object.prototype.hasOwnProperty.call(next, resPath)) {
+            next[resPath] = cloneTresDocument(savedDoc);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      setExtInlineBaselines((prev) => {
+        let changed = false;
+        const next: Record<string, { extPath: string; doc: TresDocument }> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          const parts = k.split("::");
+          const rowResPath = parts[1];
+          if (rowResPath && contentByRes.has(rowResPath)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
       });
 
       setDiffModalOpen(false);
@@ -1191,8 +1422,25 @@ export const App: React.FC = () => {
     ...DEFAULT_DISPLAY_SETTINGS,
     ...(config.display ?? {}),
   };
-  const fieldAliases = config.fieldAliases ?? {};
-  const groupAliases = config.groupAliases ?? {};
+  const activeProjectKey = useMemo(
+    () =>
+      config.projectRoot ? normalizeProjectPathKey(config.projectRoot) : "",
+    [config.projectRoot]
+  );
+  const fieldAliases = useMemo(
+    () =>
+      activeProjectKey
+        ? config.fieldAliasesByProject?.[activeProjectKey] ?? {}
+        : {},
+    [activeProjectKey, config.fieldAliasesByProject]
+  );
+  const groupAliases = useMemo(
+    () =>
+      activeProjectKey
+        ? config.groupAliasesByProject?.[activeProjectKey] ?? {}
+        : {},
+    [activeProjectKey, config.groupAliasesByProject]
+  );
 
   const handleDisplaySettingsChange = (patch: Partial<DisplaySettings>) => {
     setConfig((prev) => {
@@ -1238,15 +1486,29 @@ export const App: React.FC = () => {
     alias: string
   ) => {
     setConfig((prev) => {
-      const all = { ...(prev.fieldAliases ?? {}) };
-      const clsMap = { ...(all[definedInClass] ?? {}) };
+      const projectKey = prev.projectRoot
+        ? normalizeProjectPathKey(prev.projectRoot)
+        : "";
+      if (!projectKey) return prev;
+      const byProject = { ...(prev.fieldAliasesByProject ?? {}) };
+      const projectMap = { ...(byProject[projectKey] ?? {}) };
+      const clsMap = { ...(projectMap[definedInClass] ?? {}) };
       if (alias) {
         clsMap[fieldName] = alias;
       } else {
         delete clsMap[fieldName];
       }
-      all[definedInClass] = clsMap;
-      return { ...prev, fieldAliases: all };
+      if (Object.keys(clsMap).length > 0) {
+        projectMap[definedInClass] = clsMap;
+      } else {
+        delete projectMap[definedInClass];
+      }
+      if (Object.keys(projectMap).length > 0) {
+        byProject[projectKey] = projectMap;
+      } else {
+        delete byProject[projectKey];
+      }
+      return { ...prev, fieldAliasesByProject: byProject };
     });
   };
 
@@ -1256,17 +1518,150 @@ export const App: React.FC = () => {
     customName: string
   ) => {
     setConfig((prev) => {
-      const all = { ...(prev.groupAliases ?? {}) };
-      const clsMap = { ...(all[className] ?? {}) };
+      const projectKey = prev.projectRoot
+        ? normalizeProjectPathKey(prev.projectRoot)
+        : "";
+      if (!projectKey) return prev;
+      const byProject = { ...(prev.groupAliasesByProject ?? {}) };
+      const projectMap = { ...(byProject[projectKey] ?? {}) };
+      const clsMap = { ...(projectMap[className] ?? {}) };
       if (customName) {
         clsMap[rawGroupName] = customName;
       } else {
         delete clsMap[rawGroupName];
       }
-      all[className] = clsMap;
-      return { ...prev, groupAliases: all };
+      if (Object.keys(clsMap).length > 0) {
+        projectMap[className] = clsMap;
+      } else {
+        delete projectMap[className];
+      }
+      if (Object.keys(projectMap).length > 0) {
+        byProject[projectKey] = projectMap;
+      } else {
+        delete byProject[projectKey];
+      }
+      return { ...prev, groupAliasesByProject: byProject };
     });
   };
+
+  const ensureExternalTresLoaded = useCallback(
+    (resPaths: string[]) => {
+      const projectRoot = config.projectRoot;
+      if (!projectRoot || resPaths.length === 0) return;
+
+      const loadedInSheets = new Set<string>();
+      for (const list of Object.values(rowsBySheetRef.current)) {
+        for (const r of list) loadedInSheets.add(r.resPath);
+      }
+
+      const toLoad: string[] = [];
+      for (const p of resPaths) {
+        if (!p || !p.toLowerCase().endsWith(".tres")) continue;
+        if (loadedInSheets.has(p)) continue;
+        if (Object.prototype.hasOwnProperty.call(externalTresCacheRef.current, p)) {
+          continue;
+        }
+        if (loadingExternalTresRef.current.has(p)) continue;
+        loadingExternalTresRef.current.add(p);
+        toLoad.push(p);
+      }
+
+      if (toLoad.length === 0) return;
+      const session = projectSessionRef.current;
+
+      Promise.all(
+        toLoad.map(async (resPath) => {
+          const text = await readProjectTresText(projectRoot, resPath);
+          let parsed: TresDocument | null = null;
+          if (text !== null) {
+            try {
+              parsed = parseTres(text);
+            } catch {
+              parsed = null;
+            }
+          }
+          return [resPath, parsed] as const;
+        })
+      ).then((entries) => {
+        for (const [resPath] of entries) {
+          loadingExternalTresRef.current.delete(resPath);
+        }
+        if (projectSessionRef.current !== session) return;
+        setExternalTresCache((prev) => {
+          const next = { ...prev };
+          for (const [resPath, parsed] of entries) {
+            next[resPath] = parsed;
+          }
+          return next;
+        });
+      });
+    },
+    [config.projectRoot]
+  );
+
+  const handleRecordExtInlineBaseline = useCallback(
+    (
+      rowResPath: string,
+      parentFieldName: string,
+      subResourceId: string,
+      extPath: string,
+      extDoc: TresDocument
+    ) => {
+      if (!activeSheet) return;
+      const key = `${activeSheet.id}::${rowResPath}::${parentFieldName}::${subResourceId}`;
+      setExtInlineBaselines((prev) => ({
+        ...prev,
+        [key]: { extPath, doc: cloneTresDocument(extDoc) },
+      }));
+    },
+    [activeSheet]
+  );
+
+  const handleSelectSheet = useCallback((sheetId: string) => {
+    commitActiveGridCellRef.current?.();
+    setConfig((prev) =>
+      prev.activeSheetId === sheetId ? prev : { ...prev, activeSheetId: sheetId }
+    );
+    setDrawerTarget(null);
+    setSubDirFilter("__ALL__");
+  }, []);
+
+  const handleNavigateToExternalResource = useCallback(
+    (targetSheetId: string, targetResPath: string) => {
+      const targetSheet = config.sheets.find((s) => s.id === targetSheetId);
+      if (!targetSheet) return;
+
+      handleSelectSheet(targetSheetId);
+      setFileSearchQuery("");
+
+      if (
+        !rowsBySheetRef.current[targetSheetId] &&
+        config.projectRoot &&
+        indexRef.current
+      ) {
+        loadSheetRows(config.projectRoot, targetSheet, indexRef.current);
+      }
+
+      setLocateTarget({
+        sheetId: targetSheetId,
+        resPath: targetResPath,
+        token: ++locateTokenRef.current,
+      });
+    },
+    [config.sheets, config.projectRoot, handleSelectSheet, loadSheetRows]
+  );
+
+  const activeSheetExtInlineBaselines = useMemo(() => {
+    if (!activeSheet) return {};
+    const prefix = `${activeSheet.id}::`;
+    const result: Record<string, { extPath: string; doc: TresDocument }> = {};
+    for (const [k, v] of Object.entries(extInlineBaselines)) {
+      if (k.startsWith(prefix)) {
+        result[k.slice(prefix.length)] = v;
+      }
+    }
+    return result;
+  }, [activeSheet, extInlineBaselines]);
 
   return (
     <div className="w-screen h-screen overflow-hidden flex bg-[#18181b] text-[#e4e4e7]">
@@ -1296,9 +1691,8 @@ export const App: React.FC = () => {
           }}
           onCloseProject={handleCloseProject}
           onSelectSheet={(sheetId) => {
-            setConfig((prev) => ({ ...prev, activeSheetId: sheetId }));
-            setDrawerTarget(null);
-            setSubDirFilter("__ALL__");
+            setLocateTarget(null);
+            handleSelectSheet(sheetId);
           }}
           onAddSheet={() => setAddSheetModalState({ open: true, editing: null })}
           onEditSheet={(sheet) =>
@@ -1382,6 +1776,15 @@ export const App: React.FC = () => {
                 fieldSearchGroupOnly={fieldSearchGroupOnly}
                 baseClass={activeBaseClass}
                 rows={displayedRows}
+                sheets={config.sheets}
+                rowsBySheet={rowsBySheet}
+                externalTresCache={externalTresCache}
+                extInlineBaselines={activeSheetExtInlineBaselines}
+                locateTarget={
+                  locateTarget && locateTarget.sheetId === activeSheet.id
+                    ? locateTarget
+                    : null
+                }
                 index={index}
                 columnWidths={config.columnWidths ?? {}}
                 collapsedGroups={config.collapsedGroups ?? {}}
@@ -1411,10 +1814,22 @@ export const App: React.FC = () => {
                     },
                   }))
                 }
+                onExpandGroup={(groupKey) =>
+                  setConfig((prev) => {
+                    if (!prev.collapsedGroups?.[groupKey]) return prev;
+                    const nextCollapsed = { ...prev.collapsedGroups };
+                    delete nextCollapsed[groupKey];
+                    return {
+                      ...prev,
+                      collapsedGroups: nextCollapsed,
+                    };
+                  })
+                }
                 onSetFieldAlias={handleSetFieldAlias}
                 onSetGroupAlias={handleSetGroupAlias}
                 onUpdateRowDoc={handleUpdateRowDoc}
                 onBatchUpdateRowDocs={handleBatchUpdateRowDocs}
+                onFinishCoalescedEdit={handleFinishCoalescedEdit}
                 onOpenSubResourceDrawer={(rowResPath, fieldName) =>
                   setDrawerTarget({ rowResPath, fieldName })
                 }
@@ -1423,6 +1838,9 @@ export const App: React.FC = () => {
                 onCopyFullTres={handleCopyFullTres}
                 onRevertRow={handleRevertRow}
                 onNotify={notify}
+                onEnsureExternalTresLoaded={ensureExternalTresLoaded}
+                onRecordExtInlineBaseline={handleRecordExtInlineBaseline}
+                onNavigateToExternalResource={handleNavigateToExternalResource}
                 cellClipboardRef={cellClipboardRef}
                 onRegisterCommitActiveCell={handleRegisterCommitActiveCell}
               />

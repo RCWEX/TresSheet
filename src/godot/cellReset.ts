@@ -1,5 +1,10 @@
 import { BatchPasteRowUpdate } from "./cellClipboard";
-import { cloneTresDocument, deletePropertyInList } from "./subResourceOps";
+import { getImplicitFieldFallback, tresValuesDeepEqual } from "./dirtyState";
+import {
+  cloneTresDocument,
+  deletePropertyInList,
+  setPropertyInList,
+} from "./subResourceOps";
 import {
   collectSubResourceRefsInValue,
   gcAndTopoSortSubResources,
@@ -9,11 +14,36 @@ import {
   GdProjectIndex,
   TresDocument,
   TresProperty,
+  TresValue,
 } from "./types";
 
 function normalizeRawType(rawType: string): string {
   return rawType.replace(/\s+/g, "").trim();
 }
+
+const CLEARABLE_READONLY_VALUE_TYPES = new Set([
+  "NodePath",
+  "Vector3",
+  "Vector3i",
+  "Vector4",
+  "Vector4i",
+  "Rect2",
+  "Rect2i",
+  "Transform2D",
+  "Transform3D",
+  "Basis",
+  "Quaternion",
+  "AABB",
+  "PackedByteArray",
+  "PackedInt32Array",
+  "PackedInt64Array",
+  "PackedFloat32Array",
+  "PackedFloat64Array",
+  "PackedStringArray",
+  "PackedVector2Array",
+  "PackedVector3Array",
+  "PackedColorArray",
+]);
 
 /**
  * Returns whether a field supports resetting (removing its `.tres` override key
@@ -209,5 +239,266 @@ export function executeBatchReset(
     resetCount,
     skippedCount,
     alreadyDefaultCount,
+  };
+}
+
+/**
+ * Returns whether a field supports safe `Delete` / `Ctrl+X` clearing or resetting
+ * without risking invalid `.tres` output.
+ */
+export function isClearableField(field: GdFieldDef): boolean {
+  if (isResettableField(field)) return true;
+  if (field.name === "script" || field.name.startsWith("metadata/")) {
+    return false;
+  }
+  if (field.kind === "readonly") {
+    const norm = normalizeRawType(field.rawType);
+    return CLEARABLE_READONLY_VALUE_TYPES.has(norm);
+  }
+  return false;
+}
+
+type FieldClearRule =
+  | { mode: "empty_string"; targetValue: TresValue }
+  | { mode: "null"; targetValue: TresValue }
+  | { mode: "reset_default" };
+
+function resolveFieldClearRule(field: GdFieldDef): FieldClearRule {
+  if (field.kind === "String" || field.kind === "file") {
+    return { mode: "empty_string", targetValue: { kind: "string", value: "" } };
+  }
+  if (field.kind === "StringName") {
+    return {
+      mode: "empty_string",
+      targetValue: { kind: "string_name", value: "" },
+    };
+  }
+  if (field.kind === "readonly" && normalizeRawType(field.rawType) === "NodePath") {
+    return {
+      mode: "empty_string",
+      targetValue: { kind: "raw", text: 'NodePath("")' },
+    };
+  }
+  if (field.kind === "ext_resource" || field.kind === "sub_resource") {
+    return { mode: "null", targetValue: { kind: "null" } };
+  }
+  return { mode: "reset_default" };
+}
+
+export interface BatchClearResult {
+  updates: BatchPasteRowUpdate[];
+  clearedCount: number;
+  skippedCount: number;
+  alreadyClearedCount: number;
+}
+
+/**
+ * Executes type-safe `Delete` / `Ctrl+X` clearing across one or more target cells:
+ * - `String` / `StringName` / `@export_file` / `NodePath`: clears to `""` / `&""` / `NodePath("")`
+ *   (writes the empty value explicitly if the script declares a non-empty default; removes key if default is already empty).
+ * - `ext_resource` & nullable `sub_resource`: clears to `null` (removing key when default is null,
+ *   or writing explicit `null` when default is non-null) and GCs orphaned `[sub_resource]` blocks.
+ * - All other primitives & composite types (`int`, `float`, `bool`, `enum`, `flags`, `Vector2/3`,
+ *   `Color`, `Array`, `Dictionary`, etc.): resets to script-declared default (or safe type zero value)
+ *   by removing the override key.
+ * - Groups multiple edits to the same `.tres` into one cloned `TresDocument` for atomic Undo/Redo.
+ */
+export function executeBatchClear(
+  docsByResPath: Map<string, TresDocument>,
+  targets: BatchResetTargetCell[],
+  index?: GdProjectIndex | null
+): BatchClearResult {
+  const workingDrafts = new Map<string, TresDocument>();
+  const dirtyFieldsByRow = new Map<string, Set<string>>();
+  const rowsNeedingSubGc = new Set<string>();
+  let clearedCount = 0;
+  let skippedCount = 0;
+  let alreadyClearedCount = 0;
+
+  for (const target of targets) {
+    const baseDoc = docsByResPath.get(target.rowResPath);
+    if (!baseDoc) continue;
+
+    if (!isClearableField(target.field)) {
+      skippedCount++;
+      continue;
+    }
+
+    const existingDraft = workingDrafts.get(target.rowResPath);
+    const probeDoc = existingDraft ?? baseDoc;
+
+    // Locate target property container (root [resource] or flattened [sub_resource])
+    let existingProp: TresProperty | undefined;
+    let probeSubFound = true;
+    if (target.parentSubField) {
+      const parentProp = probeDoc.resource.properties.find(
+        (p) => p.key === target.parentSubField!.name
+      );
+      const subId =
+        parentProp?.value.kind === "sub_resource"
+          ? parentProp.value.id
+          : undefined;
+      const sub = subId
+        ? probeDoc.subResources.find((s) => s.id === subId)
+        : undefined;
+      if (!sub) {
+        probeSubFound = false;
+      } else {
+        existingProp = sub.properties.find((p) => p.key === target.field.name);
+      }
+    } else {
+      existingProp = probeDoc.resource.properties.find(
+        (p) => p.key === target.field.name
+      );
+    }
+
+    if (!probeSubFound) {
+      alreadyClearedCount++;
+      continue;
+    }
+
+    const rule = resolveFieldClearRule(target.field);
+    const scriptDefault = getImplicitFieldFallback(target.field, index);
+
+    // Determine whether an actual mutation is needed before cloning
+    let action: "skip" | "delete" | "set" = "skip";
+    let valueToSet: TresValue | undefined;
+
+    if (rule.mode === "empty_string" || rule.mode === "null") {
+      const currentEffective = existingProp?.value ?? scriptDefault;
+      if (
+        tresValuesDeepEqual(
+          currentEffective,
+          probeDoc,
+          rule.targetValue,
+          probeDoc,
+          index
+        )
+      ) {
+        action = "skip";
+      } else {
+        const defaultEqualsTarget =
+          rule.mode === "null"
+            ? !scriptDefault || scriptDefault.kind === "null"
+            : scriptDefault !== undefined &&
+              tresValuesDeepEqual(
+                scriptDefault,
+                probeDoc,
+                rule.targetValue,
+                probeDoc,
+                index
+              );
+        if (defaultEqualsTarget) {
+          action = existingProp ? "delete" : "skip";
+        } else {
+          action = "set";
+          valueToSet = rule.targetValue;
+        }
+      }
+    } else {
+      // reset_default
+      if (!existingProp) {
+        action = "skip";
+      } else if (
+        scriptDefault !== undefined &&
+        tresValuesDeepEqual(
+          existingProp.value,
+          probeDoc,
+          scriptDefault,
+          probeDoc,
+          index
+        )
+      ) {
+        action = "skip";
+      } else {
+        action = "delete";
+      }
+    }
+
+    if (action === "skip") {
+      alreadyClearedCount++;
+      continue;
+    }
+
+    const draft = existingDraft ?? cloneTresDocument(baseDoc);
+    if (!existingDraft) {
+      workingDrafts.set(target.rowResPath, draft);
+    }
+
+    let targetProps: TresProperty[];
+    let dirtyFieldName: string;
+
+    if (target.parentSubField) {
+      const parentName = target.parentSubField.name;
+      const parentProp = draft.resource.properties.find(
+        (p) => p.key === parentName
+      );
+      const subId =
+        parentProp?.value.kind === "sub_resource"
+          ? parentProp.value.id
+          : undefined;
+      const sub = subId
+        ? draft.subResources.find((s) => s.id === subId)
+        : undefined;
+      if (!sub) {
+        alreadyClearedCount++;
+        continue;
+      }
+      targetProps = sub.properties;
+      dirtyFieldName = parentName;
+    } else {
+      targetProps = draft.resource.properties;
+      dirtyFieldName = target.field.name;
+    }
+
+    const prevProp = targetProps.find((p) => p.key === target.field.name);
+    if (prevProp) {
+      const removedRefs = new Set<string>();
+      collectSubResourceRefsInValue(prevProp.value, removedRefs);
+      if (removedRefs.size > 0) {
+        rowsNeedingSubGc.add(target.rowResPath);
+      }
+    }
+
+    if (action === "delete") {
+      deletePropertyInList(targetProps, target.field.name);
+    } else if (action === "set" && valueToSet) {
+      setPropertyInList(targetProps, target.field.name, valueToSet);
+    }
+
+    clearedCount++;
+
+    let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+    if (!dirtySet) {
+      dirtySet = new Set<string>();
+      dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+    }
+    dirtySet.add(dirtyFieldName);
+  }
+
+  for (const rowResPath of rowsNeedingSubGc) {
+    const draft = workingDrafts.get(rowResPath);
+    if (draft) {
+      draft.subResources = gcAndTopoSortSubResources(draft);
+    }
+  }
+
+  const updates: BatchPasteRowUpdate[] = [];
+  for (const [rowResPath, nextDoc] of workingDrafts.entries()) {
+    const dirtySet = dirtyFieldsByRow.get(rowResPath);
+    if (dirtySet && dirtySet.size > 0) {
+      updates.push({
+        rowResPath,
+        nextDoc,
+        dirtyFieldNames: Array.from(dirtySet),
+      });
+    }
+  }
+
+  return {
+    updates,
+    clearedCount,
+    skippedCount,
+    alreadyClearedCount,
   };
 }

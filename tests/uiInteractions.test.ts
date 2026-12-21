@@ -13,15 +13,24 @@ import {
   SIDEBAR_MIN_WIDTH,
 } from "../src/types/workspace";
 import {
+  buildFlattenedSubResourceGroupKey,
   resolveFlattenedSubResourceHeaderDisplay,
   resolveGroupHeaderDisplay,
   splitGroupHierarchyLabel,
 } from "../src/utils/groupLabel";
 import { createBackdropDismissController } from "../src/utils/modalBackdrop";
 import {
+  computeAnchoredPopoverLayout,
   computeFixedPopoverLayout,
+  isInsideOwnedPopover,
   shouldDismissPopoverOnScroll,
 } from "../src/utils/pickerLayout";
+import {
+  HistoryEntry,
+  popCoalescedHistoryEntry,
+  pushOrMergeHistoryEntry,
+} from "../src/utils/editHistory";
+import { TresDocument } from "../src/godot/types";
 
 describe("ExtResourcePicker fixed panel layout (no collapse during search)", () => {
   it("locks panel height to defaultHeight and tightens width to 288~300px below trigger", () => {
@@ -84,6 +93,54 @@ describe("ExtResourcePicker fixed panel layout (no collapse during search)", () 
     expect(shouldDismissPopoverOnScroll(externalGrid, popoverMock)).toBe(true);
     expect(shouldDismissPopoverOnScroll(null, popoverMock)).toBe(true);
     expect(shouldDismissPopoverOnScroll(internalList, null)).toBe(true);
+  });
+
+  it("constrains height tightly above trigger without overlapping when both above and below space are tight", () => {
+    // viewportHeight=300, trigger at 160..186 => spaceBelow=98, spaceAbove=144 (< minHeight 160)
+    const tightAbove = computeFixedPopoverLayout(
+      { top: 160, bottom: 186, left: 100, width: 180 },
+      1280,
+      300
+    );
+    expect(tightAbove.placement).toBe("above");
+    expect(tightAbove.height).toBe(144);
+    expect(tightAbove.top).toBe(12);
+    expect(tightAbove.top + tightAbove.height).toBe(156); // 4px gap above trigger top 160
+  });
+
+  it("computes anchored popover flip-upward and maxHeight for variable-height popovers", () => {
+    const flipped = computeAnchoredPopoverLayout(
+      { top: 520, bottom: 546, left: 900, width: 180 },
+      1024,
+      600,
+      { width: 320, preferredHeight: 270, maxHeight: 460 }
+    );
+    expect(flipped.placement).toBe("above");
+    expect(flipped.bottom).toBe(600 - 520 + 4);
+    expect(flipped.top).toBeUndefined();
+    expect(flipped.left).toBe(1024 - 320 - 8);
+    expect(flipped.maxHeight).toBeLessThanOrEqual(520 - 12);
+  });
+
+  it("recognizes nested portal targets owned by parent popover ID so nested enum selection is not dismissed", () => {
+    const insideTarget = {
+      closest: (sel: string) =>
+        sel === '[data-owner-popover="array-pop-1"]' ? ({} as Element) : null,
+    } as unknown as EventTarget;
+    const outsideTarget = {
+      closest: () => null,
+    } as unknown as EventTarget;
+    const emptyBox = { contains: () => false };
+
+    expect(
+      isInsideOwnedPopover(insideTarget, emptyBox, emptyBox, "array-pop-1")
+    ).toBe(true);
+    expect(
+      isInsideOwnedPopover(outsideTarget, emptyBox, emptyBox, "array-pop-1")
+    ).toBe(false);
+    expect(
+      isInsideOwnedPopover(insideTarget, emptyBox, emptyBox, "other-pop")
+    ).toBe(false);
   });
 });
 
@@ -409,5 +466,106 @@ describe("Sidebar width clamping, sheet rename fallback, and Group-first header 
       rawTitle: null,
       parentGroupLabel: "Battle / Combat",
     });
+  });
+
+  it("builds consistent flattened SubResource group keys for force-expand on flatten", () => {
+    expect(
+      buildFlattenedSubResourceGroupKey("sheet_1", { name: "equipment" })
+    ).toBe("sheet_1::equipment");
+    expect(
+      buildFlattenedSubResourceGroupKey("sheet_1", {
+        name: "equipment",
+        group: "Combat",
+      })
+    ).toBe("sheet_1::Combat › equipment");
+    expect(
+      buildFlattenedSubResourceGroupKey("sheet_1", {
+        name: "equipment",
+        category: "Stats",
+        group: "Combat",
+      })
+    ).toBe("sheet_1::Stats / Combat › equipment");
+  });
+
+  it("coalesces live multiline keystrokes into one undo entry and cleanly reverts on Esc", () => {
+    const makeDoc = (text: string): TresDocument => ({
+      header: { type: "Resource", format: 3, rawHeaderLine: "[gd_resource type=\"Resource\" format=3]" },
+      extResources: [],
+      subResources: [],
+      resource: {
+        properties: [{ key: "description", value: { kind: "string", value: text } }],
+      },
+    });
+
+    const doc0 = makeDoc("initial");
+    const doc1 = makeDoc("initial\nline2");
+    const doc2 = makeDoc("initial\nline2\nline3");
+
+    let stack: HistoryEntry[] = [];
+
+    // First live keystroke starts coalesced session
+    const r1 = pushOrMergeHistoryEntry(stack, {
+      sheetId: "sheet_1",
+      mergeKey: "multiline:sheet_1:10",
+      changes: [
+        {
+          rowResPath: "res://items/a.tres",
+          beforeDoc: doc0,
+          afterDoc: doc1,
+          beforeDirtyFields: [],
+          afterDirtyFields: ["description"],
+        },
+      ],
+    });
+    expect(r1.merged).toBe(false);
+    expect(r1.nextStack).toHaveLength(1);
+    stack = r1.nextStack;
+
+    // Subsequent live keystroke merges into the exact same entry preserving original beforeDoc
+    const r2 = pushOrMergeHistoryEntry(stack, {
+      sheetId: "sheet_1",
+      mergeKey: "multiline:sheet_1:10",
+      changes: [
+        {
+          rowResPath: "res://items/a.tres",
+          beforeDoc: doc1,
+          afterDoc: doc2,
+          beforeDirtyFields: ["description"],
+          afterDirtyFields: ["description"],
+        },
+      ],
+    });
+    expect(r2.merged).toBe(true);
+    expect(r2.nextStack).toHaveLength(1);
+    expect(r2.nextStack[0].changes[0].beforeDoc).toBe(doc0);
+    expect(r2.nextStack[0].changes[0].afterDoc).toBe(doc2);
+    stack = r2.nextStack;
+
+    // New edit session with a different mergeKey creates a separate undo entry
+    const doc3 = makeDoc("second session");
+    const r3 = pushOrMergeHistoryEntry(stack, {
+      sheetId: "sheet_1",
+      mergeKey: "multiline:sheet_1:11",
+      changes: [
+        {
+          rowResPath: "res://items/a.tres",
+          beforeDoc: doc2,
+          afterDoc: doc3,
+          beforeDirtyFields: ["description"],
+          afterDirtyFields: ["description"],
+        },
+      ],
+    });
+    expect(r3.merged).toBe(false);
+    expect(r3.nextStack).toHaveLength(2);
+
+    // Esc revert pops only the matching active session and exposes its original beforeDoc
+    expect(popCoalescedHistoryEntry(r3.nextStack, "multiline:sheet_1:10")).toBeNull();
+    const popped = popCoalescedHistoryEntry(r3.nextStack, "multiline:sheet_1:11");
+    expect(popped).not.toBeNull();
+    expect(popped!.entry.changes[0].beforeDoc).toBe(doc2);
+    expect(popped!.nextStack).toHaveLength(1);
+    expect(popped!.nextStack[0].changes[0].beforeDoc).toBe(doc0);
+    expect(popped!.nextStack[0].changes[0].afterDoc).toBe(doc2);
   });
 });

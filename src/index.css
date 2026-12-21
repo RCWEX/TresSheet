@@ -58,6 +58,38 @@
   background: #18181b;
 }
 
+/* Slim dark scrollbar for expanded @export_multiline cells and in-place textareas */
+.ts-thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #3f3f4a transparent;
+}
+.ts-thin-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.ts-thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ts-thin-scrollbar::-webkit-scrollbar-thumb {
+  background-color: #3f3f4a;
+  background-clip: content-box;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  min-width: 24px;
+  min-height: 24px;
+}
+.ts-thin-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #5a5a6a;
+  border: 0;
+}
+.ts-thin-scrollbar::-webkit-scrollbar-thumb:active {
+  background-color: #6e6e80;
+  border: 0;
+}
+.ts-thin-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 /* Clean numeric inputs */
 input[type="number"]::-webkit-inner-spin-button,
 input[type="number"]::-webkit-outer-spin-button {
@@ -110,4 +142,58 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .ts-copy-source-flash {
   animation: ts-copy-source-flash 190ms ease-out;
+}
+
+@keyframes ts-locate-fade {
+  0% {
+    opacity: 1;
+  }
+  25% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.ts-locate-header-col::before,
+.ts-locate-col-cell::before,
+.ts-locate-header-row::before,
+.ts-locate-row-cell::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+  animation: ts-locate-fade 800ms ease-out forwards;
+}
+
+.ts-locate-header-col::before {
+  background-color: rgba(92, 133, 214, 0.28);
+  box-shadow:
+    inset 0 2px 0 rgba(92, 133, 214, 0.92),
+    inset 1px 0 0 rgba(92, 133, 214, 0.45),
+    inset -1px 0 0 rgba(92, 133, 214, 0.45);
+}
+
+.ts-locate-col-cell::before {
+  background-color: rgba(92, 133, 214, 0.16);
+  box-shadow:
+    inset 1px 0 0 rgba(92, 133, 214, 0.38),
+    inset -1px 0 0 rgba(92, 133, 214, 0.38);
+}
+
+.ts-locate-header-row::before {
+  background-color: rgba(92, 133, 214, 0.28);
+  box-shadow:
+    inset 2px 0 0 rgba(92, 133, 214, 0.92),
+    inset 0 1px 0 rgba(92, 133, 214, 0.45),
+    inset 0 -1px 0 rgba(92, 133, 214, 0.45);
+}
+
+.ts-locate-row-cell::before {
+  background-color: rgba(92, 133, 214, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(92, 133, 214, 0.38),
+    inset 0 -1px 0 rgba(92, 133, 214, 0.38);
 }

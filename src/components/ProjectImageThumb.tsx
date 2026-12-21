@@ -10,6 +10,8 @@ interface ProjectImageThumbProps {
   size?: number; // px (default 20)
   lazy?: boolean;
   enablePreview?: boolean;
+  /** Whether clicking the thumbnail opens the fullscreen lightbox (defaults to enablePreview) */
+  enableClickLightbox?: boolean;
 }
 
 export const ProjectImageThumb: React.FC<ProjectImageThumbProps> = ({
@@ -18,7 +20,9 @@ export const ProjectImageThumb: React.FC<ProjectImageThumbProps> = ({
   size = 20,
   lazy = false,
   enablePreview = true,
+  enableClickLightbox,
 }) => {
+  const canClickLightbox = enableClickLightbox ?? enablePreview;
   const wrapRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(!lazy);
   const [dataUrl, setDataUrl] = useState<string | null>(null);
@@ -125,14 +129,14 @@ export const ProjectImageThumb: React.FC<ProjectImageThumbProps> = ({
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
         onClick={(e) => {
-          if (enablePreview && dataUrl) {
+          if (canClickLightbox && dataUrl) {
             e.stopPropagation();
             handleMouseLeave();
             setLightboxOpen(true);
           }
         }}
         className={`rounded-[3px] border border-[#3a3a42] ts-checkerboard overflow-hidden flex items-center justify-center shrink-0 ${
-          enablePreview && dataUrl ? "cursor-zoom-in" : ""
+          canClickLightbox && dataUrl ? "cursor-zoom-in" : ""
         }`}
       >
         {dataUrl && !failed ? (

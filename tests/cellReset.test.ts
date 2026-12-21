@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { executeBatchReset } from "../src/godot/cellReset";
+import { executeBatchClear, executeBatchReset } from "../src/godot/cellReset";
 import { parseTres } from "../src/godot/tresParser";
 import { serializeTres } from "../src/godot/tresSerializer";
 import { GdFieldDef, GdProjectIndex, TresDocument } from "../src/godot/types";
@@ -294,5 +294,168 @@ base_cost = SubResource("Resource_cost1")
       kind: "int",
       value: 1,
     });
+  });
+
+  it("executeBatchClear clears String/StringName/NodePath to empty string even when script declares non-empty defaults", () => {
+    const sampleTres = `[gd_resource type="Resource" script_class="Test" load_steps=1 format=3]
+
+[resource]
+empty_default_str = "Changed"
+non_empty_str = "Custom"
+tag_name = &"boss"
+target_node = NodePath("Child/Node")
+`;
+    const doc = parseTres(sampleTres);
+    const docs = new Map<string, TresDocument>([["res://a.tres", doc]]);
+
+    const emptyDefaultStr = makeField("empty_default_str", "String", "String", {
+      defaultValue: { kind: "string", value: "" },
+    });
+    const nonEmptyDefaultStr = makeField("non_empty_str", "String", "String", {
+      defaultValue: { kind: "string", value: "DefaultTitle" },
+    });
+    const omittedNonEmptyStr = makeField("omitted_title", "String", "String", {
+      defaultValue: { kind: "string", value: "Hero" },
+    });
+    const tagName = makeField("tag_name", "StringName", "StringName", {
+      defaultValue: { kind: "string_name", value: "unit" },
+    });
+    const nodePath = makeField("target_node", "readonly", "NodePath", {
+      defaultValue: { kind: "raw", text: 'NodePath("")' },
+    });
+    const nonEmptyNodePath = makeField("other_node", "readonly", "NodePath", {
+      defaultValue: { kind: "raw", text: 'NodePath("Root")' },
+    });
+
+    const res = executeBatchClear(
+      docs,
+      [
+        { rowResPath: "res://a.tres", field: emptyDefaultStr },
+        { rowResPath: "res://a.tres", field: nonEmptyDefaultStr },
+        { rowResPath: "res://a.tres", field: omittedNonEmptyStr },
+        { rowResPath: "res://a.tres", field: tagName },
+        { rowResPath: "res://a.tres", field: nodePath },
+        { rowResPath: "res://a.tres", field: nonEmptyNodePath },
+      ],
+      EMPTY_INDEX
+    );
+
+    expect(res.clearedCount).toBe(6);
+    expect(res.skippedCount).toBe(0);
+    expect(res.updates).toHaveLength(1);
+
+    const nextDoc = res.updates[0].nextDoc;
+    const prop = (k: string) =>
+      nextDoc.resource.properties.find((p) => p.key === k);
+
+    // Default is already "" -> key removed cleanly
+    expect(prop("empty_default_str")).toBeUndefined();
+    // Script declares non-empty default -> explicitly written as "" / &"" / NodePath("")
+    expect(prop("non_empty_str")?.value).toEqual({ kind: "string", value: "" });
+    expect(prop("omitted_title")?.value).toEqual({ kind: "string", value: "" });
+    expect(prop("tag_name")?.value).toEqual({ kind: "string_name", value: "" });
+    expect(prop("target_node")).toBeUndefined();
+    expect(prop("other_node")?.value).toEqual({
+      kind: "raw",
+      text: 'NodePath("")',
+    });
+
+    // Serialized .tres stays valid Godot 4 syntax
+    const serialized = serializeTres(nextDoc);
+    expect(serialized).toContain('non_empty_str = ""');
+    expect(serialized).toContain('omitted_title = ""');
+    expect(serialized).toContain('tag_name = &""');
+    expect(serialized).toContain('other_node = NodePath("")');
+
+    // Second Delete on already-empty cells is a clean no-op
+    const resAgain = executeBatchClear(
+      new Map([["res://a.tres", nextDoc]]),
+      [
+        { rowResPath: "res://a.tres", field: emptyDefaultStr },
+        { rowResPath: "res://a.tres", field: nonEmptyDefaultStr },
+        { rowResPath: "res://a.tres", field: omittedNonEmptyStr },
+        { rowResPath: "res://a.tres", field: tagName },
+        { rowResPath: "res://a.tres", field: nodePath },
+        { rowResPath: "res://a.tres", field: nonEmptyNodePath },
+      ],
+      EMPTY_INDEX
+    );
+    expect(resAgain.updates).toHaveLength(0);
+    expect(resAgain.clearedCount).toBe(0);
+    expect(resAgain.alreadyClearedCount).toBe(6);
+  });
+
+  it("executeBatchClear clears ExtResource/SubResource to null with GC and resets primitives/composites to script defaults", () => {
+    const sampleTres = `[gd_resource type="Resource" script_class="Test" load_steps=4 format=3]
+
+[ext_resource type="Texture2D" path="res://icon.png" id="1_icon"]
+[ext_resource type="Script" path="res://sub.gd" id="2_sub"]
+
+[sub_resource type="Resource" id="Resource_sub1"]
+script = ExtResource("2_sub")
+val = 9
+
+[resource]
+icon = ExtResource("1_icon")
+ability = SubResource("Resource_sub1")
+hp = 250
+already_def_hp = 100
+pos = Vector3(1, 2, 3)
+tags = Array[String](["a"])
+meta = {"k": 1}
+`;
+    const doc = parseTres(sampleTres);
+    const docs = new Map<string, TresDocument>([["res://a.tres", doc]]);
+
+    const iconField = makeField("icon", "ext_resource", "Texture2D", {
+      resourceType: "Texture2D",
+      defaultValue: { kind: "null" },
+    });
+    const abilityField = makeField("ability", "sub_resource", "Ability", {
+      resourceType: "Ability",
+      defaultValue: { kind: "null" },
+    });
+    const hpField = makeField("hp", "int", "int", {
+      defaultValue: { kind: "int", value: 100 },
+    });
+    const alreadyDefHp = makeField("already_def_hp", "int", "int", {
+      defaultValue: { kind: "int", value: 100 },
+    });
+    const posField = makeField("pos", "readonly", "Vector3");
+    const tagsField = makeField("tags", "array", "Array[String]", {
+      elementKind: "String",
+      elementRawType: "String",
+      defaultValue: { kind: "array", items: [] },
+    });
+    const metaField = makeField("meta", "readonly", "Dictionary");
+
+    const res = executeBatchClear(
+      docs,
+      [
+        { rowResPath: "res://a.tres", field: iconField },
+        { rowResPath: "res://a.tres", field: abilityField },
+        { rowResPath: "res://a.tres", field: hpField },
+        { rowResPath: "res://a.tres", field: alreadyDefHp },
+        { rowResPath: "res://a.tres", field: posField },
+        { rowResPath: "res://a.tres", field: tagsField },
+        { rowResPath: "res://a.tres", field: metaField },
+      ],
+      EMPTY_INDEX
+    );
+
+    expect(res.clearedCount).toBe(6);
+    expect(res.alreadyClearedCount).toBe(1); // already_def_hp equals script default 100
+    expect(res.skippedCount).toBe(0);
+    expect(res.updates).toHaveLength(1);
+
+    const nextDoc = res.updates[0].nextDoc;
+    expect(nextDoc.resource.properties.find((p) => p.key === "icon")).toBeUndefined();
+    expect(nextDoc.resource.properties.find((p) => p.key === "ability")).toBeUndefined();
+    expect(nextDoc.resource.properties.find((p) => p.key === "hp")).toBeUndefined();
+    expect(nextDoc.resource.properties.find((p) => p.key === "pos")).toBeUndefined();
+    expect(nextDoc.resource.properties.find((p) => p.key === "tags")).toBeUndefined();
+    expect(nextDoc.resource.properties.find((p) => p.key === "meta")).toBeUndefined();
+    // Orphaned sub_resource was GC'd
+    expect(nextDoc.subResources).toHaveLength(0);
   });
 });

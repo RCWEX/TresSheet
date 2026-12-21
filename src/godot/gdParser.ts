@@ -518,8 +518,12 @@ function parseDefaultValue(
   expr: string | undefined,
   kind: GdFieldKind,
   enumDef?: GdEnumDef,
-  inlineEnumOptions?: GdEnumOption[]
+  inlineEnumOptions?: GdEnumOption[],
+  elementKind?: GdFieldKind,
+  rawType?: string
 ): TresValue | undefined {
+  const normRaw = rawType ? rawType.replace(/\s+/g, "").trim() : "";
+
   if (!expr) {
     // Implicit Godot default values
     switch (kind) {
@@ -547,6 +551,17 @@ function parseDefaultValue(
       case "ext_resource":
       case "sub_resource":
         return { kind: "null" };
+      case "readonly":
+        if (normRaw === "Dictionary" || normRaw.startsWith("Dictionary[")) {
+          return { kind: "dict", entries: [] };
+        }
+        if (normRaw === "Array") {
+          return { kind: "array", items: [] };
+        }
+        if (normRaw === "NodePath") {
+          return { kind: "raw", text: 'NodePath("")' };
+        }
+        return undefined;
       default:
         return undefined;
     }
@@ -641,8 +656,62 @@ function parseDefaultValue(
     }
   }
 
-  if (kind === "array" && t === "[]") {
-    return { kind: "array", items: [] };
+  if (kind === "array") {
+    let listLiteral = t;
+    const typedMatch = /^Array\s*\[[^\]]+\]\s*\(\s*(\[[\s\S]*\])\s*\)$/.exec(t);
+    if (typedMatch) {
+      listLiteral = typedMatch[1].trim();
+    }
+    if (listLiteral.startsWith("[") && listLiteral.endsWith("]")) {
+      const inner = listLiteral.slice(1, -1).trim();
+      if (!inner) {
+        return { kind: "array", items: [] };
+      }
+      if (elementKind) {
+        const parts = splitTopLevelArgs(inner);
+        const items: TresValue[] = [];
+        for (const part of parts) {
+          const parsedItem = parseDefaultValue(
+            part,
+            elementKind,
+            enumDef,
+            inlineEnumOptions
+          );
+          if (!parsedItem) return undefined;
+          items.push(parsedItem);
+        }
+        return { kind: "array", items };
+      }
+    }
+  }
+
+  if (kind === "readonly") {
+    if (
+      (normRaw === "Dictionary" || normRaw.startsWith("Dictionary[")) &&
+      t === "{}"
+    ) {
+      return { kind: "dict", entries: [] };
+    }
+    if (normRaw === "Array" && t === "[]") {
+      return { kind: "array", items: [] };
+    }
+    if (normRaw === "NodePath") {
+      if (t.startsWith("NodePath(") && t.endsWith(")")) {
+        return { kind: "raw", text: t };
+      }
+      if (
+        (t.startsWith('^"') && t.endsWith('"')) ||
+        (t.startsWith("^'") && t.endsWith("'"))
+      ) {
+        return { kind: "raw", text: `NodePath("${unquoteString(t.slice(1))}")` };
+      }
+      if (
+        (t.startsWith('"') && t.endsWith('"')) ||
+        (t.startsWith("'") && t.endsWith("'"))
+      ) {
+        return { kind: "raw", text: `NodePath("${unquoteString(t)}")` };
+      }
+    }
   }
 
   return undefined;
@@ -750,6 +819,9 @@ export function buildGdProjectIndex(
         : [];
       return { kind: "file", fileFilters: filters };
     }
+    if (annotation === "@export_multiline" && (t === "" || t === "Variant")) {
+      return { kind: "String" };
+    }
 
     const range =
       annotation === "@export_range" && annotationArgs
@@ -827,7 +899,9 @@ export function buildGdProjectIndex(
         rf.defaultExpr,
         info.kind,
         enumDef,
-        info.inlineEnumOptions
+        info.inlineEnumOptions,
+        info.elementKind,
+        rf.rawType
       );
       return {
         name: rf.name,

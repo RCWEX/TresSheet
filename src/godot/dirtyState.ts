@@ -21,6 +21,22 @@ function isNullishValue(val: TresValue | undefined): boolean {
   return val === undefined || val.kind === "null";
 }
 
+function normalizeRawText(text: string): string {
+  const t = text.trim();
+  // Normalize Godot NodePath literal forms: ^"foo" <-> NodePath("foo")
+  if (
+    (t.startsWith('^"') && t.endsWith('"')) ||
+    (t.startsWith("^'") && t.endsWith("'"))
+  ) {
+    return `NodePath("${t.slice(2, -1)}")`;
+  }
+  const npMatch = /^NodePath\s*\(\s*(['"])([\s\S]*)\1\s*\)$/.exec(t);
+  if (npMatch) {
+    return `NodePath("${npMatch[2]}")`;
+  }
+  return t;
+}
+
 /**
  * Returns the effective default value when a property is omitted in a `.tres` file.
  * Mirrors the defaults rendered by `CellEditor` so editing an implicit default
@@ -58,12 +74,25 @@ export function getImplicitFieldFallback(
     case "Vector2i":
       return { kind: "vector2i", x: 0, y: 0 };
     case "Color":
-      return { kind: "color", r: 1, g: 1, b: 1, a: 1 };
+      return { kind: "color", r: 0, g: 0, b: 0, a: 1 };
     case "ext_resource":
     case "sub_resource":
       return { kind: "null" };
     case "array":
       return { kind: "array", items: [] };
+    case "readonly": {
+      const norm = field.rawType.replace(/\s+/g, "").trim();
+      if (norm === "Dictionary" || norm.startsWith("Dictionary[")) {
+        return { kind: "dict", entries: [] };
+      }
+      if (norm === "Array") {
+        return { kind: "array", items: [] };
+      }
+      if (norm === "NodePath") {
+        return { kind: "raw", text: 'NodePath("")' };
+      }
+      return undefined;
+    }
     default:
       return undefined;
   }
@@ -231,10 +260,28 @@ export function tresValuesDeepEqual(
       return true;
     }
     case "raw":
-      return b.kind === "raw" && a.text.trim() === b.text.trim();
+      return b.kind === "raw" && normalizeRawText(a.text) === normalizeRawText(b.text);
     default:
       return false;
   }
+}
+
+/**
+ * Real-time semantic comparison checking whether a cell's current value equals
+ * the script-declared default value (or Godot type default when omitted),
+ * independent of whether the `.tres` file explicitly wrote the property or
+ * whether the cell has unsaved modifications.
+ */
+export function isFieldValueEqualToDefault(
+  field: GdFieldDef,
+  value: TresValue | undefined,
+  doc: TresDocument,
+  index?: GdProjectIndex | null
+): boolean {
+  if (value === undefined) return true;
+  const defaultVal = getImplicitFieldFallback(field, index);
+  if (defaultVal === undefined) return false;
+  return tresValuesDeepEqual(value, doc, defaultVal, doc, index);
 }
 
 export interface RowDirtyState {
@@ -297,4 +344,202 @@ export function computeRowDirtyState(
     dirtyFields,
     isDirty: Boolean(isNew) || dirtyFields.length > 0,
   };
+}
+
+export type ExternalDocResolver = (
+  resPath: string
+) => TresDocument | null | undefined;
+
+export interface FlattenedSubFieldDirtyOptions {
+  /** Resolves external `.tres` documents by `res://` path (used when comparing `ExtResource` values). */
+  resolveExternalDoc?: ExternalDocResolver;
+  /**
+   * Pre-conversion external `.tres` snapshot ONLY when the current inline `SubResource`
+   * was created via "转为内联" (converting an `ExtResource` into inline).
+   * When omitted and `baseParentVal` is `ext_resource` while `currParentVal` is `sub_resource`,
+   * the current inline `SubResource` is a freshly created blank inline resource whose
+   * per-field baseline is the script-declared default value.
+   */
+  convertedFromExtDoc?: TresDocument | null;
+}
+
+function resolveFlattenedParentSubFieldValue(
+  doc: TresDocument,
+  parentVal: TresValue | undefined,
+  subField: GdFieldDef,
+  index?: GdProjectIndex | null,
+  resolveExternalDoc?: ExternalDocResolver
+): { value: TresValue | undefined; ownerDoc: TresDocument } | null {
+  if (isNullishValue(parentVal)) {
+    return {
+      value: getImplicitFieldFallback(subField, index),
+      ownerDoc: doc,
+    };
+  }
+
+  if (parentVal?.kind === "sub_resource") {
+    const sub = doc.subResources.find((s) => s.id === parentVal.id);
+    if (!sub) return null;
+    const prop = sub.properties.find((p) => p.key === subField.name);
+    return {
+      value: prop?.value ?? getImplicitFieldFallback(subField, index),
+      ownerDoc: doc,
+    };
+  }
+
+  if (parentVal?.kind === "ext_resource") {
+    const ext = doc.extResources.find((e) => e.id === parentVal.id);
+    if (!ext) return null;
+    const extDoc = resolveExternalDoc?.(ext.path);
+    if (!extDoc) return null;
+    const prop = extDoc.resource.properties.find((p) => p.key === subField.name);
+    return {
+      value: prop?.value ?? getImplicitFieldFallback(subField, index),
+      ownerDoc: extDoc,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Checks whether a single flattened SubResource child field cell is dirty
+ * relative to `baselineDoc` by strict per-field value comparison:
+ *
+ * - Current parent cleared to `null` (or still `null`) -> `false` (no sub-field highlight;
+ *   the group header cell carries the structural change indicator).
+ * - Previously inline `SubResource` -> baseline is the saved snapshot's sub-field value.
+ * - Previously `null` -> baseline is the script-declared default value (unchanged defaults stay clean).
+ * - Previously `ExtResource` + freshly created blank inline `SubResource` (`convertedFromExtDoc` omitted) ->
+ *   baseline is the script-declared default value (all default sub-fields stay clean; only header marks dirty).
+ * - Previously `ExtResource` + converted via "转为内联" (`convertedFromExtDoc` provided) ->
+ *   baseline is the pre-conversion external `.tres` field value (clean right after conversion;
+ *   only subsequently edited sub-fields mark dirty).
+ */
+export function isFlattenedSubFieldDirty(
+  baselineDoc: TresDocument,
+  currentDoc: TresDocument,
+  parentSubField: GdFieldDef,
+  subField: GdFieldDef,
+  index?: GdProjectIndex | null,
+  optionsOrResolver?: FlattenedSubFieldDirtyOptions | ExternalDocResolver
+): boolean {
+  const options: FlattenedSubFieldDirtyOptions =
+    typeof optionsOrResolver === "function"
+      ? { resolveExternalDoc: optionsOrResolver }
+      : optionsOrResolver ?? {};
+  const { resolveExternalDoc, convertedFromExtDoc } = options;
+
+  const baseParentProp = baselineDoc.resource.properties.find(
+    (p) => p.key === parentSubField.name
+  );
+  const currParentProp = currentDoc.resource.properties.find(
+    (p) => p.key === parentSubField.name
+  );
+  const baseParentVal =
+    baseParentProp?.value ?? getImplicitFieldFallback(parentSubField, index);
+  const currParentVal =
+    currParentProp?.value ?? getImplicitFieldFallback(parentSubField, index);
+
+  if (isNullishValue(currParentVal)) {
+    return false;
+  }
+
+  if (
+    baseParentVal?.kind === "ext_resource" &&
+    currParentVal?.kind === "ext_resource" &&
+    tresValuesDeepEqual(baseParentVal, baselineDoc, currParentVal, currentDoc, index)
+  ) {
+    return false;
+  }
+
+  const resolvedCurr = resolveFlattenedParentSubFieldValue(
+    currentDoc,
+    currParentVal,
+    subField,
+    index,
+    resolveExternalDoc
+  );
+  if (!resolvedCurr) {
+    return false;
+  }
+
+  // Distinguish "转为内联" (uses pre-conversion external .tres field values) from
+  // "+ 新建内联 SubResource" replacing an ExtResource (uses script-declared defaults).
+  if (
+    baseParentVal?.kind === "ext_resource" &&
+    currParentVal?.kind === "sub_resource"
+  ) {
+    const resolvedBase = convertedFromExtDoc
+      ? {
+          value:
+            convertedFromExtDoc.resource.properties.find(
+              (p) => p.key === subField.name
+            )?.value ?? getImplicitFieldFallback(subField, index),
+          ownerDoc: convertedFromExtDoc,
+        }
+      : {
+          value: getImplicitFieldFallback(subField, index),
+          ownerDoc: baselineDoc,
+        };
+    return !tresValuesDeepEqual(
+      resolvedBase.value,
+      resolvedBase.ownerDoc,
+      resolvedCurr.value,
+      resolvedCurr.ownerDoc,
+      index
+    );
+  }
+
+  const resolvedBase = resolveFlattenedParentSubFieldValue(
+    baselineDoc,
+    baseParentVal,
+    subField,
+    index,
+    resolveExternalDoc
+  );
+  if (!resolvedBase) {
+    return false;
+  }
+
+  return !tresValuesDeepEqual(
+    resolvedBase.value,
+    resolvedBase.ownerDoc,
+    resolvedCurr.value,
+    resolvedCurr.ownerDoc,
+    index
+  );
+}
+
+/**
+ * Checks whether a flattened SubResource group header cell (for a specific file column/row)
+ * should display the overall dirty indicator — true for ANY structural change
+ * (`null` <-> inline, `ExtResource` -> inline, replacing `ExtResource`) OR any sub-field edit,
+ * regardless of whether the group is expanded or collapsed.
+ */
+export function isFlattenedSubResourceHeaderDirty(
+  dirtyFields: readonly string[],
+  parentSubFieldName: string
+): boolean {
+  return dirtyFields.includes(parentSubFieldName);
+}
+
+export interface DirtyGroupRowCheckInput {
+  parentSubFieldName?: string;
+  fieldNames: string[];
+}
+
+/**
+ * Checks whether a collapsible field group (`@export_group` or flattened SubResource group)
+ * contains any unsaved dirty field for a given row.
+ */
+export function isGroupDirtyForRow(
+  dirtyFields: readonly string[],
+  group: DirtyGroupRowCheckInput
+): boolean {
+  if (dirtyFields.length === 0) return false;
+  if (group.parentSubFieldName) {
+    return dirtyFields.includes(group.parentSubFieldName);
+  }
+  return group.fieldNames.some((name) => dirtyFields.includes(name));
 }

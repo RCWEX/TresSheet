@@ -322,4 +322,34 @@ unit_name = "Cloned Unit"
       reparsed.extResources.length + reparsed.subResources.length + 1
     );
   });
+
+  it("escapes and round-trips @export_multiline strings with Godot-compliant \\n sequences", () => {
+    const doc = parseTres(`[gd_resource type="Resource" script_class="ItemData" load_steps=2 format=3 uid="uid://mltest001"]
+
+[ext_resource type="Script" uid="uid://smplitem00001" path="res://scripts/resources/item_data.gd" id="1_item"]
+
+[resource]
+script = ExtResource("1_item")
+description = "单行描述"
+`);
+
+    const multilineText = '第一行 "引号" \\ 路径\n第二行\n\n第四行：结尾';
+    setPropertyInList(doc.resource.properties, "description", {
+      kind: "string",
+      value: multilineText,
+    });
+
+    const serialized = serializeTres(doc);
+    expect(serialized).toContain(
+      'description = "第一行 \\"引号\\" \\\\ 路径\\n第二行\\n\\n第四行：结尾"'
+    );
+
+    const reparsed = parseTres(serialized);
+    expect(
+      reparsed.resource.properties.find((p) => p.key === "description")?.value
+    ).toEqual({
+      kind: "string",
+      value: multilineText,
+    });
+  });
 });

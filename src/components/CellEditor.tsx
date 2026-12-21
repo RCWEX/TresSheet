@@ -1,4 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronDown,
@@ -7,7 +14,6 @@ import {
   FolderOpen,
   GripVertical,
   Lock,
-  Maximize2,
   Pencil,
   Plus,
   Search,
@@ -23,6 +29,7 @@ import {
   TresValue,
 } from "../godot/types";
 import { formatTresValue } from "../godot/tresSerializer";
+import { isFieldValueEqualToDefault } from "../godot/dirtyState";
 import {
   buildTypedArrayValue,
   createSubResourceForClass,
@@ -36,7 +43,6 @@ import {
   TwoFieldSubResourceSpec,
 } from "../godot/subResourceOps";
 import { usePointerListReorder } from "../hooks/usePointerListReorder";
-import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { RowDensity } from "../types/workspace";
 import {
   parseStrictClampedFloat,
@@ -44,8 +50,19 @@ import {
   parseStrictHexColor,
   parseStrictInt,
 } from "../utils/parsedInput";
+import {
+  computeAnchoredPopoverLayout,
+  isInsideOwnedPopover,
+} from "../utils/pickerLayout";
 import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
+import { ProjectImageThumb } from "./ProjectImageThumb";
+
+const IMAGE_EXTS = [".png", ".svg", ".webp", ".jpg", ".jpeg", ".bmp", ".gif"];
+function isImagePath(p: string): boolean {
+  const lower = p.toLowerCase();
+  return IMAGE_EXTS.some((ext) => lower.endsWith(ext));
+}
 
 export type { CellEditCompleteAction };
 
@@ -83,6 +100,14 @@ interface CellEditorProps {
   onSelectCell?: () => void;
   onRequestEdit?: (mode?: "edit" | "replace", initialDraft?: string) => void;
   onEditComplete?: (action: CellEditCompleteAction) => void;
+  /** When true, displays @export_multiline text in fixed-height top-aligned scrollable mode */
+  multilineExpanded?: boolean;
+  /** Called on Esc inside an active live-syncing multiline edit session to revert session edits */
+  onRevertEdit?: () => void;
+  /** Called on normal exit of a live-syncing multiline edit session (unchanged=true allows discarding no-op history) */
+  onCommitEditSession?: (unchanged: boolean) => void;
+  /** When true, displays real value in a non-editable read-only locked state (e.g. flattened ExtResource sub-field) */
+  readOnly?: boolean;
 }
 
 const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
@@ -260,6 +285,8 @@ interface CompactEnumSelectProps {
   triggerOpenToken?: number;
   onTriggerClick?: () => void;
   deferOpenUntilSelected?: boolean;
+  /** Optional parent popover ID so nested portals are not treated as outside clicks */
+  ownerPopoverId?: string;
 }
 
 const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
@@ -274,9 +301,12 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   triggerOpenToken = 0,
   onTriggerClick,
   deferOpenUntilSelected = false,
+  ownerPopoverId,
 }) => {
   const [open, setOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const highlightIdxRef = useRef(0);
+  highlightIdxRef.current = highlightIdx;
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const lastTriggerTokenRef = useRef(triggerOpenToken);
@@ -286,7 +316,8 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
     bottom?: number;
     left: number;
     width: number;
-  }>({ top: 0, left: 0, width: 140 });
+    maxHeight: number;
+  }>({ top: 0, left: 0, width: 140, maxHeight: 240 });
 
   useEffect(() => {
     if (triggerOpenToken !== lastTriggerTokenRef.current) {
@@ -299,21 +330,40 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
     }
   }, [triggerOpenToken, options, value]);
 
+  useLayoutEffect(() => {
+    if (!open || !btnRef.current) return;
+    const r = btnRef.current.getBoundingClientRect();
+    const viewportW = document.documentElement.clientWidth || window.innerWidth;
+    const viewportH =
+      document.documentElement.clientHeight || window.innerHeight;
+    const width = Math.max(140, r.width);
+    const estH = Math.min(240, options.length * 28 + 12);
+    const layout = computeAnchoredPopoverLayout(
+      { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+      viewportW,
+      viewportH,
+      {
+        width,
+        preferredHeight: estH,
+        maxHeight: 240,
+        minHeight: 96,
+        viewportMargin: 8,
+        gap: 3,
+      }
+    );
+    setPos({
+      top: layout.top,
+      bottom: layout.bottom,
+      left: layout.left,
+      width,
+      maxHeight: layout.maxHeight,
+    });
+  }, [open, options.length]);
+
   useEffect(() => {
     if (!open) return;
     const curIdx = options.findIndex((o) => o.value === value);
     setHighlightIdx(curIdx >= 0 ? curIdx : 0);
-    if (btnRef.current) {
-      const r = btnRef.current.getBoundingClientRect();
-      const width = Math.max(140, r.width);
-      const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
-      const estH = Math.min(240, options.length * 28 + 12);
-      if (window.innerHeight - r.bottom < estH + 8 && r.top > estH + 8) {
-        setPos({ bottom: window.innerHeight - r.top + 3, left, width });
-      } else {
-        setPos({ top: r.bottom + 3, left, width });
-      }
-    }
     const onDown = (e: MouseEvent) => {
       if (
         popRef.current &&
@@ -348,11 +398,8 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        setHighlightIdx((cur) => {
-          const picked = options[cur];
-          if (picked) onChange(picked.value);
-          return cur;
-        });
+        const picked = options[highlightIdxRef.current];
+        if (picked) onChange(picked.value);
         setOpen(false);
       }
     };
@@ -401,7 +448,7 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
             : "px-2 bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
         } ${
           open ? "border-[#5c85d6]" : ""
-        } ${isImplicitDefault ? "text-[#9a9aa6]" : "text-[#e4e4e7]"}`}
+        } ${isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"}`}
       >
         <span className="truncate flex-1 min-w-0">{displayLabel}</span>
         {minimalChevron ? (
@@ -423,14 +470,16 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
             ref={popRef}
             role="listbox"
             data-popover-open="true"
+            data-owner-popover={ownerPopoverId}
             style={{
               top: pos.top,
               bottom: pos.bottom,
               left: pos.left,
               minWidth: pos.width,
+              maxHeight: pos.maxHeight,
             }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 max-h-60 overflow-y-auto rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 py-1"
+            className="fixed z-[60] overflow-y-auto rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 py-1"
           >
             {options.map((opt, idx) => {
               const selected = opt.value === value;
@@ -970,6 +1019,7 @@ interface PrimitiveOrPathArrayEditorProps {
   onUpdateItems: (nextItems: TresValue[]) => void;
   triggerOpenToken?: number;
   onTriggerClick?: () => void;
+  isDefaultValue?: boolean;
 }
 
 const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
@@ -983,7 +1033,9 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
   onUpdateItems,
   triggerOpenToken = 0,
   onTriggerClick,
+  isDefaultValue = false,
 }) => {
+  const popoverId = useId();
   const [open, setOpen] = useState(false);
   const lastTriggerTokenRef = useRef(triggerOpenToken);
   useEffect(() => {
@@ -998,7 +1050,8 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
     top?: number;
     bottom?: number;
     left: number;
-  }>({ top: 0, left: 0 });
+    maxHeight: number;
+  }>({ top: 0, left: 0, maxHeight: 380 });
 
   // Path-picker state inside popover (for res:// string arrays)
   const [pickingForIdx, setPickingForIdx] = useState<number | "new" | null>(null);
@@ -1103,36 +1156,71 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
 
   const reorder = usePointerListReorder(items.length, handleReorder);
 
+  useLayoutEffect(() => {
+    if (!open) return;
+
+    const updateLayout = () => {
+      if (!btnRef.current) return;
+      const r = btnRef.current.getBoundingClientRect();
+      const viewportW =
+        document.documentElement.clientWidth || window.innerWidth;
+      const viewportH =
+        document.documentElement.clientHeight || window.innerHeight;
+      const popW = isPathStringArray ? 360 : 320;
+      const preferredH = pickingForIdx !== null ? 360 : 270;
+      const layout = computeAnchoredPopoverLayout(
+        { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+        viewportW,
+        viewportH,
+        {
+          width: popW,
+          preferredHeight: preferredH,
+          maxHeight: 460,
+          minHeight: 160,
+          viewportMargin: 8,
+          gap: 4,
+        }
+      );
+      setPos({
+        top: layout.top,
+        bottom: layout.bottom,
+        left: layout.left,
+        maxHeight: layout.maxHeight,
+      });
+    };
+
+    updateLayout();
+    window.addEventListener("resize", updateLayout);
+    return () => {
+      window.removeEventListener("resize", updateLayout);
+    };
+  }, [open, isPathStringArray, pickingForIdx]);
+
   useEffect(() => {
     if (!open) {
       setPickingForIdx(null);
       setFileQuery("");
       return;
     }
-    if (btnRef.current) {
-      const r = btnRef.current.getBoundingClientRect();
-      const popW = isPathStringArray ? 360 : 320;
-      const left = Math.max(8, Math.min(r.left, window.innerWidth - popW - 8));
-      const spaceBelow = window.innerHeight - r.bottom;
-      if (spaceBelow < 270 && r.top > 240) {
-        setPos({ bottom: window.innerHeight - r.top + 4, left });
-      } else {
-        setPos({ top: r.bottom + 4, left });
-      }
-    }
 
     const onDown = (e: MouseEvent) => {
       if (
-        popRef.current &&
-        !popRef.current.contains(e.target as Node) &&
-        btnRef.current &&
-        !btnRef.current.contains(e.target as Node)
+        !isInsideOwnedPopover(
+          e.target,
+          popRef.current,
+          btnRef.current,
+          popoverId
+        )
       ) {
         setOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // Let nested CompactEnumSelect dropdown handle Escape first
+        if (document.querySelector(`[data-owner-popover="${popoverId}"]`)) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -1149,7 +1237,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, isPathStringArray, pickingForIdx]);
+  }, [open, pickingForIdx, popoverId]);
 
   useEffect(() => {
     if (pickingForIdx !== null) {
@@ -1213,7 +1301,9 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
             {items.slice(0, 3).map((it, idx) => (
               <span
                 key={idx}
-                className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
+                className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] ${
+                  isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
+                } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
               >
                 {formatItemChip(it)}
               </span>
@@ -1239,8 +1329,9 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
               bottom: pos.bottom,
               left: pos.left,
               width: isPathStringArray ? 360 : 320,
+              maxHeight: pos.maxHeight,
             }}
-            className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-2xl shadow-black/70 p-2.5 flex flex-col gap-2"
+            className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-2xl shadow-black/70 p-2.5 flex flex-col gap-2 overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
@@ -1259,7 +1350,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
 
             {/* Items List with Pointer Events Drag-to-Reorder */}
             {items.length > 0 && (
-              <div className="max-h-52 overflow-y-auto flex flex-col gap-1">
+              <div className="min-h-0 max-h-52 overflow-y-auto flex flex-col gap-1">
                 {items.map((it, idx) => {
                   const isDragging = reorder.draggingIdx === idx;
                   const isDropAbove =
@@ -1305,6 +1396,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                             compact={false}
                             controlH="h-7"
                             fontCls="text-xs"
+                            ownerPopoverId={popoverId}
                             onChange={(nextVal) => {
                               const next = [...items];
                               next[idx] = { kind: "int", value: nextVal };
@@ -1561,6 +1653,178 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
   );
 };
 
+function formatMultilineCellPreview(val: string): string {
+  return val.replace(/\r?\n/g, " ↵ ");
+}
+
+interface InPlaceMultilineTextareaProps {
+  value: string;
+  initialDraft?: string;
+  fontCls: string;
+  onLiveChange: (nextValue: string) => void;
+  onRevertEdit?: () => void;
+  onCommitEditSession?: (unchanged: boolean) => void;
+  onEditComplete?: (action: CellEditCompleteAction) => void;
+}
+
+const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
+  value,
+  initialDraft,
+  fontCls,
+  onLiveChange,
+  onRevertEdit,
+  onCommitEditSession,
+  onEditComplete,
+}) => {
+  const initialValueRef = useRef(value);
+  const [draft, setDraft] = useState(() =>
+    initialDraft !== undefined ? initialDraft : value
+  );
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const lastSyncedRef = useRef(value);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
+  const skipNextBlurRef = useRef(false);
+  const doneRef = useRef(false);
+
+  const syncLiveValue = (raw: string): string => {
+    const normalized = raw.replace(/\r\n/g, "\n");
+    if (normalized !== lastSyncedRef.current) {
+      lastSyncedRef.current = normalized;
+      onLiveChange(normalized);
+    }
+    return normalized;
+  };
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) {
+      el.focus({ preventScroll: true });
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection range errors
+      }
+      el.scrollTop = el.scrollHeight;
+    }
+    if (initialDraft !== undefined) {
+      syncLiveValue(initialDraft);
+    }
+    // Only run once when mounting this edit session
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const finishNormally = (action: CellEditCompleteAction) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    const normalized = syncLiveValue(draftRef.current);
+    onCommitEditSession?.(normalized === initialValueRef.current);
+    onEditComplete?.(action);
+  };
+
+  const cancelAndRevert = () => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    onRevertEdit?.();
+    onEditComplete?.("escape");
+  };
+
+  return (
+    <textarea
+      ref={textareaRef}
+      data-draft-input="true"
+      data-multiline-inline="true"
+      spellCheck={false}
+      value={draft}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onChange={(e) => {
+        const next = e.target.value;
+        draftRef.current = next;
+        setDraft(next);
+        if (!composingRef.current) {
+          syncLiveValue(next);
+        }
+      }}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={(e) => {
+        composingRef.current = false;
+        const next = e.currentTarget.value;
+        draftRef.current = next;
+        setDraft(next);
+        syncLiveValue(next);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          if (composingRef.current || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.nativeEvent.stopImmediatePropagation();
+          if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+            const el = e.currentTarget;
+            const start = el.selectionStart ?? draftRef.current.length;
+            const end = el.selectionEnd ?? start;
+            const nextVal =
+              draftRef.current.slice(0, start) +
+              "\n" +
+              draftRef.current.slice(end);
+            draftRef.current = nextVal;
+            setDraft(nextVal);
+            syncLiveValue(nextVal);
+            window.requestAnimationFrame(() => {
+              if (textareaRef.current) {
+                textareaRef.current.setSelectionRange(start + 1, start + 1);
+                if (start + 1 === nextVal.length) {
+                  textareaRef.current.scrollTop =
+                    textareaRef.current.scrollHeight;
+                }
+              }
+            });
+            return;
+          }
+          skipNextBlurRef.current = true;
+          finishNormally(e.shiftKey ? "shift-enter" : "enter");
+          textareaRef.current?.blur();
+          return;
+        }
+        if (e.key === "Escape") {
+          if (composingRef.current || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.nativeEvent.stopImmediatePropagation();
+          skipNextBlurRef.current = true;
+          cancelAndRevert();
+          textareaRef.current?.blur();
+          return;
+        }
+        if (e.key === "Tab") {
+          if (composingRef.current || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.nativeEvent.stopImmediatePropagation();
+          skipNextBlurRef.current = true;
+          finishNormally(e.shiftKey ? "shift-tab" : "tab");
+          textareaRef.current?.blur();
+        }
+      }}
+      onBlur={() => {
+        composingRef.current = false;
+        if (skipNextBlurRef.current) {
+          skipNextBlurRef.current = false;
+          return;
+        }
+        finishNormally("blur");
+      }}
+      className={`block w-full h-[100px] px-1.5 py-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6]/80 ${fontCls} text-left text-[#e4e4e7] leading-[1.5] resize-none overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words ts-thin-scrollbar`}
+    />
+  );
+};
+
 export const CellEditor: React.FC<CellEditorProps> = ({
   projectRoot,
   field,
@@ -1582,9 +1846,14 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   onSelectCell,
   onRequestEdit,
   onEditComplete,
+  multilineExpanded = false,
+  onRevertEdit,
+  onCommitEditSession,
+  readOnly = false,
 }) => {
   const effective = value ?? field.defaultValue;
-  const isImplicitDefault = value === undefined;
+  const isDefaultValue = isFieldValueEqualToDefault(field, value, doc, index);
+  const defaultTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
   const compositeDefer = Boolean(deferSubEdit || (gridManaged && !isSelected));
   const compactH = getCompactHeightClass(rowDensity);
   const controlH = compact ? compactH : "h-7";
@@ -1598,15 +1867,16 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       } rounded ${fontCls} text-left border focus:bg-[#2a2a2f] focus:border-[#5c85d6]/70 transition-colors`
     : `w-full h-7 px-2 rounded ${fontCls} text-left bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] transition-colors`;
 
-  const [multilineOpen, setMultilineOpen] = useState(false);
-  const [multilineDraft, setMultilineDraft] = useState("");
-  const multilineBackdrop = useBackdropDismiss(() => setMultilineOpen(false));
-
   const [flagsOpen, setFlagsOpen] = useState(false);
   const flagsBtnRef = useRef<HTMLButtonElement>(null);
   const flagsPopRef = useRef<HTMLDivElement>(null);
   const flagsDeferredRef = useRef(false);
-  const [flagsPos, setFlagsPos] = useState({ top: 0, left: 0 });
+  const [flagsPos, setFlagsPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight: number;
+  }>({ top: 0, left: 0, maxHeight: 280 });
 
   const vecXRef = useRef<HTMLInputElement>(null);
   const vecYRef = useRef<HTMLInputElement>(null);
@@ -1617,59 +1887,77 @@ export const CellEditor: React.FC<CellEditorProps> = ({
 
   // Programmatic trigger handling for composite cells (F2) & flags popover (Space)
   useEffect(() => {
+    if (readOnly) return;
     const token = editRequest?.token ?? 0;
     if (token === lastEditReqTokenRef.current || token === 0) return;
     lastEditReqTokenRef.current = token;
 
     if (editRequest?.mode === "trigger" && field.kind === "flags") {
-      if (flagsBtnRef.current) {
-        const r = flagsBtnRef.current.getBoundingClientRect();
-        setFlagsPos({ top: r.bottom + 4, left: r.left });
-      }
       setFlagsOpen(true);
       return;
     }
 
     if (editRequest?.mode === "edit") {
       if (field.kind === "Vector2" || field.kind === "Vector2i") {
-        const el = vecXRef.current;
-        if (el) {
-          el.focus({ preventScroll: true });
-          const len = el.value.length;
-          try {
-            el.setSelectionRange(len, len);
-          } catch {
-            // ignore
+        // Never steal focus back to X when user is already focusing X or Y directly
+        const active = document.activeElement;
+        if (active !== vecXRef.current && active !== vecYRef.current) {
+          const el = vecXRef.current;
+          if (el) {
+            el.focus({ preventScroll: true });
+            const len = el.value.length;
+            try {
+              el.setSelectionRange(len, len);
+            } catch {
+              // ignore
+            }
           }
         }
       } else if (field.kind === "Color") {
-        const el = colorHexRef.current;
-        if (el) {
-          el.focus({ preventScroll: true });
-          const len = el.value.length;
-          try {
-            el.setSelectionRange(len, len);
-          } catch {
-            // ignore
+        // Never steal focus back to Hex when user is already focusing Hex or Alpha directly
+        const active = document.activeElement;
+        if (active !== colorHexRef.current && active !== colorAlphaRef.current) {
+          const el = colorHexRef.current;
+          if (el) {
+            el.focus({ preventScroll: true });
+            const len = el.value.length;
+            try {
+              el.setSelectionRange(len, len);
+            } catch {
+              // ignore
+            }
           }
         }
       }
     }
   }, [editRequest, field.kind]);
 
-  useEffect(() => {
-    if (!multilineOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setMultilineOpen(false);
+  useLayoutEffect(() => {
+    if (!flagsOpen || !flagsBtnRef.current) return;
+    const r = flagsBtnRef.current.getBoundingClientRect();
+    const viewportW = document.documentElement.clientWidth || window.innerWidth;
+    const viewportH =
+      document.documentElement.clientHeight || window.innerHeight;
+    const layout = computeAnchoredPopoverLayout(
+      { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+      viewportW,
+      viewportH,
+      {
+        width: 208,
+        preferredHeight: 220,
+        maxHeight: 320,
+        minHeight: 120,
+        viewportMargin: 8,
+        gap: 4,
       }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [multilineOpen]);
+    );
+    setFlagsPos({
+      top: layout.top,
+      bottom: layout.bottom,
+      left: layout.left,
+      maxHeight: layout.maxHeight,
+    });
+  }, [flagsOpen]);
 
   useEffect(() => {
     if (!flagsOpen) return;
@@ -1705,6 +1993,31 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   // 1. BOOL
   if (field.kind === "bool") {
     const checked = effective?.kind === "bool" ? effective.value : false;
+    if (readOnly) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`flex items-center justify-start gap-1.5 w-full cursor-default select-none ${controlH} ${
+            compact ? "px-1.5" : "px-0.5"
+          }`}
+        >
+          <input
+            type="checkbox"
+            tabIndex={-1}
+            checked={checked}
+            disabled
+            onChange={() => {}}
+            className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] accent-[#5c85d6] shrink-0 pointer-events-none opacity-75"
+          />
+          <span className={`${fontCls} cursor-default ${defaultTextCls}`}>
+            {checked ? "true" : "false"}
+          </span>
+        </div>
+      );
+    }
     if (gridManaged) {
       return (
         <div
@@ -1731,11 +2044,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             }}
             className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6] shrink-0"
           />
-          <span
-            className={`${fontCls} cursor-default ${
-              checked ? "text-[#d4d4d8]" : "text-[#71717a]"
-            }`}
-          >
+          <span className={`${fontCls} cursor-default ${defaultTextCls}`}>
             {checked ? "true" : "false"}
           </span>
         </div>
@@ -1761,11 +2070,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           }}
           className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6]"
         />
-        <span
-          className={`${fontCls} ${
-            checked ? "text-[#d4d4d8]" : "text-[#71717a]"
-          }`}
-        >
+        <span className={`${fontCls} ${defaultTextCls}`}>
           {checked ? "true" : "false"}
         </span>
       </label>
@@ -1790,9 +2095,22 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       : undefined;
     const colorCls = outOfRange
       ? "text-[#e58585] border-[#7a3e3e]"
-      : isImplicitDefault
-      ? "text-[#71717a]"
-      : "text-[#e4e4e7]";
+      : defaultTextCls;
+
+    if (readOnly) {
+      return (
+        <div
+          data-tooltip={rangeTitle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`${baseInputCls} !hover:bg-transparent flex items-center font-mono tabular-nums select-none cursor-default truncate ${colorCls}`}
+        >
+          <span className="truncate">{String(numVal)}</span>
+        </div>
+      );
+    }
 
     if (gridManaged && !isEditing) {
       return (
@@ -1844,6 +2162,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           );
         }}
         className={`${baseInputCls} font-mono tabular-nums ${colorCls} ${
+          outOfRange ? "" : "focus:text-[#e4e4e7]"
+        } ${
           gridManaged && isEditing ? "!bg-[#2a2a2f] !border-[#5c85d6]/80" : ""
         }`}
       />
@@ -1860,6 +2180,44 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       field.kind === "StringName"
         ? { kind: "string_name", value: v }
         : { kind: "string", value: v };
+    const hasLineBreak = /[\r\n]/.test(strVal);
+    const singleLinePreview = field.multiline
+      ? formatMultilineCellPreview(strVal)
+      : strVal;
+
+    if (readOnly) {
+      if (field.multiline && multilineExpanded) {
+        return (
+          <div
+            data-multiline-scroll="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+            }}
+            className={`w-full h-[100px] px-1.5 py-1.5 rounded border border-transparent ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${defaultTextCls}`}
+          >
+            {strVal}
+          </div>
+        );
+      }
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          data-tooltip={strVal || undefined}
+          data-tooltip-overflow={
+            field.multiline && hasLineBreak ? undefined : "true"
+          }
+          className={`${baseInputCls} !hover:bg-transparent flex items-center min-w-0 truncate select-none cursor-default ${defaultTextCls}`}
+        >
+          <span data-tooltip-overflow-target className="truncate">
+            {singleLinePreview}
+          </span>
+        </div>
+      );
+    }
 
     return (
       <div className="flex items-center w-full gap-1 min-w-0">
@@ -1868,161 +2226,139 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             value={strVal}
             rows={3}
             onChange={(e) => onChange(makeVal(e.target.value))}
-            className={`w-full rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] px-2 py-1.5 ${fontCls} text-left text-[#e4e4e7] resize-y leading-relaxed`}
+            className={`w-full rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] px-2 py-1.5 ${fontCls} text-left ${defaultTextCls} focus:text-[#e4e4e7] resize-y leading-relaxed ts-thin-scrollbar`}
           />
-        ) : (
-          <>
-            {gridManaged && !isEditing ? (
-              <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (isSelected) {
-                    onRequestEdit?.("edit");
-                  } else {
-                    onSelectCell?.();
-                  }
-                }}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  onRequestEdit?.("edit");
-                }}
-                data-tooltip={strVal || undefined}
-                data-tooltip-overflow="true"
-                className={`${baseInputCls} flex items-center min-w-0 truncate select-none cursor-default ${
-                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
-                }`}
-              >
-                <span data-tooltip-overflow-target className="truncate">
-                  {strVal}
-                </span>
-              </div>
-            ) : gridManaged ? (
-              <DraftParsedInput<string>
-                key={`edit_${editRequest?.token ?? 0}`}
-                value={strVal}
-                format={(v) => v}
-                parse={(d) => d}
-                isEqual={(a, b) => a === b}
-                autoFocus
-                initialDraft={
-                  editRequest?.mode === "replace"
-                    ? editRequest.initialDraft
-                    : undefined
-                }
-                caretAtEnd
-                interceptTab
-                onEditComplete={onEditComplete}
-                onCommit={(nextStr) => onChange(makeVal(nextStr))}
-                className={`${baseInputCls} min-w-0 !bg-[#2a2a2f] !border-[#5c85d6]/80 ${
-                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
-                }`}
-              />
-            ) : inlinePair ? (
-              <DraftParsedInput<string>
-                value={strVal}
-                format={(v) => v}
-                parse={(d) => d}
-                isEqual={(a, b) => a === b}
-                deferFocusUntilSelected={deferSubEdit}
-                onDeferSelectCell={onSelectCell}
-                onCommit={(nextStr) => onChange(makeVal(nextStr))}
-                className={`${baseInputCls} min-w-0 truncate ${
-                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
-                }`}
-              />
-            ) : (
-              <input
-                type="text"
-                value={strVal}
-                onChange={(e) => onChange(makeVal(e.target.value))}
-                className={`${baseInputCls} min-w-0 truncate ${
-                  isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"
-                }`}
-              />
-            )}
-            {field.multiline && (
-              <button
-                type="button"
-                data-tooltip="多行编辑"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectCell?.();
-                  setMultilineDraft(strVal);
-                  setMultilineOpen(true);
-                }}
-                className="p-1 text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2e2e36] rounded shrink-0 opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity"
-              >
-                <Maximize2 className="w-3 h-3" />
-              </button>
-            )}
-          </>
-        )}
-
-        {multilineOpen &&
-          createPortal(
+        ) : gridManaged && field.multiline ? (
+          isEditing ? (
+            <InPlaceMultilineTextarea
+              key={`multiline_${editRequest?.token ?? 0}`}
+              value={strVal}
+              initialDraft={
+                editRequest?.mode === "replace"
+                  ? editRequest.initialDraft
+                  : undefined
+              }
+              fontCls={fontCls}
+              onLiveChange={(nextStr) => onChange(makeVal(nextStr))}
+              onRevertEdit={onRevertEdit}
+              onCommitEditSession={onCommitEditSession}
+              onEditComplete={onEditComplete}
+            />
+          ) : multilineExpanded ? (
             <div
-              role="dialog"
-              data-popover-open="true"
-              className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                multilineBackdrop.onMouseDown(e);
-              }}
-              onMouseUp={(e) => {
-                e.stopPropagation();
-                multilineBackdrop.onMouseUp(e);
-              }}
+              data-multiline-scroll="true"
               onClick={(e) => {
                 e.stopPropagation();
-                multilineBackdrop.onClick(e);
+                if (
+                  e.currentTarget.scrollHeight > e.currentTarget.clientHeight &&
+                  e.nativeEvent.offsetX >= e.currentTarget.clientWidth
+                ) {
+                  if (!isSelected) onSelectCell?.();
+                  return;
+                }
+                if (isSelected) {
+                  onRequestEdit?.("edit");
+                } else {
+                  onSelectCell?.();
+                }
               }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (
+                  e.currentTarget.scrollHeight > e.currentTarget.clientHeight &&
+                  e.nativeEvent.offsetX >= e.currentTarget.clientWidth
+                ) {
+                  return;
+                }
+                onRequestEdit?.("edit");
+              }}
+              className={`w-full h-[100px] px-1.5 py-1.5 rounded border border-transparent hover:bg-[#26262c] transition-colors ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${defaultTextCls}`}
             >
-              <div
-                className="w-full max-w-lg rounded-lg border border-[#3a3a42] bg-[#1e1e21] shadow-2xl p-4 flex flex-col gap-3"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="text-sm font-semibold text-[#e4e4e7] font-mono">
-                    {field.name}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMultilineOpen(false)}
-                    className="p-1 text-[#8a8a96] hover:text-[#e4e4e7] rounded"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <textarea
-                  autoFocus
-                  rows={8}
-                  value={multilineDraft}
-                  onChange={(e) => setMultilineDraft(e.target.value)}
-                  className="w-full rounded border border-[#36363e] bg-[#18181b] p-3 text-sm text-[#e4e4e7] focus:border-[#5c85d6] leading-relaxed text-left"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setMultilineOpen(false)}
-                    className="px-3 py-1.5 text-xs rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#32323a]"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChange(makeVal(multilineDraft));
-                      setMultilineOpen(false);
-                    }}
-                    className="px-3 py-1.5 text-xs rounded bg-[#5c85d6] text-white hover:bg-[#6b91dd] font-medium"
-                  >
-                    确认
-                  </button>
-                </div>
-              </div>
-            </div>,
-            document.body
-          )}
+              {strVal}
+            </div>
+          ) : (
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                if (isSelected) {
+                  onRequestEdit?.("edit");
+                } else {
+                  onSelectCell?.();
+                }
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onRequestEdit?.("edit");
+              }}
+              data-tooltip={strVal || undefined}
+              data-tooltip-overflow={hasLineBreak ? undefined : "true"}
+              className={`${baseInputCls} flex items-center min-w-0 truncate select-none cursor-default ${defaultTextCls}`}
+            >
+              <span data-tooltip-overflow-target className="truncate">
+                {singleLinePreview}
+              </span>
+            </div>
+          )
+        ) : gridManaged && !isEditing ? (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              if (isSelected) {
+                onRequestEdit?.("edit");
+              } else {
+                onSelectCell?.();
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onRequestEdit?.("edit");
+            }}
+            data-tooltip={strVal || undefined}
+            data-tooltip-overflow="true"
+            className={`${baseInputCls} flex items-center min-w-0 truncate select-none cursor-default ${defaultTextCls}`}
+          >
+            <span data-tooltip-overflow-target className="truncate">
+              {strVal}
+            </span>
+          </div>
+        ) : gridManaged ? (
+          <DraftParsedInput<string>
+            key={`edit_${editRequest?.token ?? 0}`}
+            value={strVal}
+            format={(v) => v}
+            parse={(d) => d}
+            isEqual={(a, b) => a === b}
+            autoFocus
+            initialDraft={
+              editRequest?.mode === "replace"
+                ? editRequest.initialDraft
+                : undefined
+            }
+            caretAtEnd
+            interceptTab
+            onEditComplete={onEditComplete}
+            onCommit={(nextStr) => onChange(makeVal(nextStr))}
+            className={`${baseInputCls} min-w-0 !bg-[#2a2a2f] !border-[#5c85d6]/80 ${defaultTextCls} focus:text-[#e4e4e7]`}
+          />
+        ) : inlinePair ? (
+          <DraftParsedInput<string>
+            value={strVal}
+            format={(v) => v}
+            parse={(d) => d}
+            isEqual={(a, b) => a === b}
+            deferFocusUntilSelected={deferSubEdit}
+            onDeferSelectCell={onSelectCell}
+            onCommit={(nextStr) => onChange(makeVal(nextStr))}
+            className={`${baseInputCls} min-w-0 truncate ${defaultTextCls} focus:text-[#e4e4e7]`}
+          />
+        ) : (
+          <input
+            type="text"
+            value={strVal}
+            onChange={(e) => onChange(makeVal(e.target.value))}
+            className={`${baseInputCls} min-w-0 truncate ${defaultTextCls} focus:text-[#e4e4e7]`}
+          />
+        )}
       </div>
     );
   }
@@ -2033,11 +2369,34 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     const curInt =
       effective?.kind === "int" ? effective.value : options[0]?.value ?? 0;
 
+    if (readOnly) {
+      const currentOpt = options.find((o) => o.value === curInt);
+      const displayLabel = currentOpt ? currentOpt.name : String(curInt);
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          data-tooltip={
+            currentOpt ? `${currentOpt.name} (${currentOpt.value})` : String(curInt)
+          }
+          className={`w-full rounded ${fontCls} text-left flex items-center gap-1 select-none cursor-default ${controlH} ${
+            compact
+              ? "px-1.5 bg-[#232328] border border-[#2f2f37]"
+              : "px-2 bg-[#26262c] border border-[#32323a]"
+          } ${isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"}`}
+        >
+          <span className="truncate flex-1 min-w-0">{displayLabel}</span>
+        </div>
+      );
+    }
+
     return (
       <CompactEnumSelect
         options={options}
         value={curInt}
-        isImplicitDefault={isImplicitDefault}
+        isImplicitDefault={isDefaultValue}
         compact={compact}
         minimalChevron={inlinePair}
         controlH={controlH}
@@ -2057,6 +2416,27 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     const activeNames = options
       .filter((o) => (mask & o.value) !== 0)
       .map((o) => o.name);
+
+    if (readOnly) {
+      const flagsText = activeNames.length > 0 ? activeNames.join(" | ") : "0";
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          data-tooltip={flagsText}
+          data-tooltip-overflow="true"
+          className={`w-full min-w-0 text-left flex items-center rounded bg-[#232328] border border-[#2f2f37] ${fontCls} ${defaultTextCls} truncate select-none cursor-default ${controlH} ${
+            compact ? "px-1.5" : "px-2"
+          }`}
+        >
+          <span data-tooltip-overflow-target className="truncate">
+            {flagsText}
+          </span>
+        </div>
+      );
+    }
 
     return (
       <>
@@ -2083,13 +2463,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               return;
             }
             onSelectCell?.();
-            if (flagsBtnRef.current) {
-              const r = flagsBtnRef.current.getBoundingClientRect();
-              setFlagsPos({ top: r.bottom + 4, left: r.left });
-            }
             setFlagsOpen((v) => !v);
           }}
-          className={`w-full min-w-0 text-left rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#484852] ${fontCls} text-[#d4d4d8] truncate ${controlH} ${
+          className={`w-full min-w-0 text-left rounded bg-[#2a2a2f] border border-[#36363e] hover:border-[#484852] ${fontCls} ${defaultTextCls} truncate ${controlH} ${
             compact ? "px-1.5" : "px-2"
           }`}
         >
@@ -2100,8 +2476,13 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             <div
               ref={flagsPopRef}
               data-popover-open="true"
-              style={{ top: flagsPos.top, left: flagsPos.left }}
-              className="fixed z-50 w-52 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl p-2 flex flex-col gap-1"
+              style={{
+                top: flagsPos.top,
+                bottom: flagsPos.bottom,
+                left: flagsPos.left,
+                maxHeight: flagsPos.maxHeight,
+              }}
+              className="fixed z-50 w-52 overflow-y-auto rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl p-2 flex flex-col gap-1"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="text-[11px] font-medium text-[#8a8a96] px-1 pb-1 border-b border-[#303036] tabular-nums">
@@ -2152,7 +2533,43 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         : 0;
     const vecInputCls = `w-full min-w-0 ${controlH} ${
       compact ? "px-1" : "px-1.5"
-    } rounded bg-[#25252a] border border-[#33333b] focus:border-[#5c85d6] ${fontCls} font-mono tabular-nums text-left text-[#e4e4e7]`;
+    } rounded bg-[#25252a] border border-[#33333b] focus:border-[#5c85d6] ${fontCls} font-mono tabular-nums text-left ${defaultTextCls} focus:text-[#e4e4e7]`;
+
+    if (readOnly) {
+      const roBoxCls = `w-full min-w-0 ${controlH} ${
+        compact ? "px-1" : "px-1.5"
+      } rounded bg-[#232328] border border-[#2f2f37] ${fontCls} font-mono tabular-nums text-left flex items-center truncate select-none cursor-default ${defaultTextCls}`;
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className="flex items-center justify-start gap-1 w-full min-w-0"
+        >
+          <div className="flex items-center gap-0.5 flex-1 min-w-0">
+            <span
+              className={`${CELL_AUX_FONT_CLS} leading-none text-[#71717a] font-mono shrink-0 select-none`}
+            >
+              X
+            </span>
+            <div className={roBoxCls}>
+              <span className="truncate">{String(x)}</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-0.5 flex-1 min-w-0">
+            <span
+              className={`${CELL_AUX_FONT_CLS} leading-none text-[#71717a] font-mono shrink-0 select-none`}
+            >
+              Y
+            </span>
+            <div className={roBoxCls}>
+              <span className="truncate">{String(y)}</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div className="flex items-center justify-start gap-1 w-full min-w-0">
@@ -2245,8 +2662,44 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     const col =
       effective?.kind === "color"
         ? effective
-        : { kind: "color" as const, r: 1, g: 1, b: 1, a: 1 };
+        : { kind: "color" as const, r: 0, g: 0, b: 0, a: 1 };
     const hex = rgbaToHex(col.r, col.g, col.b);
+    if (readOnly) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`flex items-center justify-start gap-1 w-full min-w-0 overflow-hidden select-none cursor-default ${controlH}`}
+        >
+          <span
+            className={`relative ${
+              compact ? "w-4 h-4" : "w-5 h-5"
+            } rounded border border-[#45454f] shrink-0 overflow-hidden`}
+          >
+            <span
+              className="block w-full h-full"
+              style={{
+                backgroundColor: `rgba(${Math.round(col.r * 255)}, ${Math.round(
+                  col.g * 255
+                )}, ${Math.round(col.b * 255)}, ${col.a})`,
+              }}
+            />
+          </span>
+          <span
+            className={`flex-1 min-w-0 px-1 ${fontCls} font-mono tabular-nums text-left truncate ${defaultTextCls}`}
+          >
+            {hex.toUpperCase()}
+          </span>
+          <span
+            className={`w-[3.1em] min-w-[30px] max-w-[46px] shrink-0 bg-[#232328] border border-[#2f2f37] rounded px-1 ${fontCls} font-mono tabular-nums text-left flex items-center ${defaultTextCls} ${controlH}`}
+          >
+            {Number(col.a.toFixed(2))}
+          </span>
+        </div>
+      );
+    }
     return (
       <div className="flex items-center justify-start gap-1 w-full min-w-0 overflow-hidden">
         <label
@@ -2306,7 +2759,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           onCommit={([r, g, b]) =>
             onChange({ kind: "color", r, g, b, a: col.a })
           }
-          className={`flex-1 min-w-0 bg-transparent hover:bg-[#26262c] focus:bg-[#2a2a2f] border border-transparent focus:border-[#5c85d6] rounded px-1 ${fontCls} font-mono tabular-nums text-left text-[#d4d4d8] transition-colors ${controlH}`}
+          className={`flex-1 min-w-0 bg-transparent hover:bg-[#26262c] focus:bg-[#2a2a2f] border border-transparent focus:border-[#5c85d6] rounded px-1 ${fontCls} font-mono tabular-nums text-left ${defaultTextCls} focus:text-[#e4e4e7] transition-colors ${controlH}`}
         />
         <DraftParsedInput
           inputRefExternal={colorAlphaRef}
@@ -2343,7 +2796,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               a,
             })
           }
-          className={`w-[3.1em] min-w-[30px] max-w-[46px] shrink-0 bg-[#2a2a2f] border border-[#36363e] rounded px-1 ${fontCls} font-mono tabular-nums text-left text-[#d4d4d8] focus:border-[#5c85d6] ${controlH}`}
+          className={`w-[3.1em] min-w-[30px] max-w-[46px] shrink-0 bg-[#2a2a2f] border border-[#36363e] rounded px-1 ${fontCls} font-mono tabular-nums text-left ${defaultTextCls} focus:text-[#e4e4e7] focus:border-[#5c85d6] ${controlH}`}
         />
       </div>
     );
@@ -2352,6 +2805,32 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   // 8. @export_file
   if (field.kind === "file") {
     const curPath = effective?.kind === "string" ? effective.value : "";
+    if (readOnly) {
+      const fileName = curPath ? curPath.split("/").pop() ?? curPath : "";
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          data-tooltip={curPath || undefined}
+          className={`w-full min-w-0 flex items-center gap-1.5 px-1.5 rounded select-none cursor-default truncate ${controlH} ${
+            curPath ? defaultTextCls : "text-[#52525b]"
+          }`}
+        >
+          {curPath && isImagePath(curPath) ? (
+            <ProjectImageThumb
+              projectRoot={projectRoot}
+              resPath={curPath}
+              size={16}
+            />
+          ) : curPath ? (
+            <FileCode2 className="w-3 h-3 text-[#71717a] shrink-0" />
+          ) : null}
+          <span className={`${fontCls} truncate`}>{fileName}</span>
+        </div>
+      );
+    }
     return (
       <ExtResourcePicker
         projectRoot={projectRoot}
@@ -2364,6 +2843,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         deferOpenUntilSelected={deferSubEdit}
+        selectOnlyOnClick={Boolean(gridManaged)}
+        isSelected={Boolean(isSelected)}
+        isDefaultValue={isDefaultValue}
         onSelect={(resPath) =>
           onChange({ kind: "string", value: resPath ?? "" })
         }
@@ -2378,6 +2860,32 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       const ext = doc.extResources.find((e) => e.id === effective.id);
       if (ext) curPath = ext.path;
     }
+    if (readOnly) {
+      const fileName = curPath ? curPath.split("/").pop() ?? curPath : "";
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          data-tooltip={curPath || undefined}
+          className={`w-full min-w-0 flex items-center gap-1.5 px-1.5 rounded select-none cursor-default truncate ${controlH} ${
+            curPath ? defaultTextCls : "text-[#52525b]"
+          }`}
+        >
+          {curPath && isImagePath(curPath) ? (
+            <ProjectImageThumb
+              projectRoot={projectRoot}
+              resPath={curPath}
+              size={16}
+            />
+          ) : curPath ? (
+            <FileCode2 className="w-3 h-3 text-[#71717a] shrink-0" />
+          ) : null}
+          <span className={`${fontCls} truncate`}>{fileName}</span>
+        </div>
+      );
+    }
     return (
       <ExtResourcePicker
         projectRoot={projectRoot}
@@ -2390,6 +2898,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         deferOpenUntilSelected={deferSubEdit}
+        selectOnlyOnClick={Boolean(gridManaged)}
+        isSelected={Boolean(isSelected)}
+        isDefaultValue={isDefaultValue}
         onSelect={(resPath) => {
           if (!resPath) {
             onChange({ kind: "null" });
@@ -2407,6 +2918,102 @@ export const CellEditor: React.FC<CellEditorProps> = ({
 
   // 10. SINGLE SUB_RESOURCE (inline SubResource OR external .tres ExtResource OR empty Resource slot)
   if (field.kind === "sub_resource") {
+    if (readOnly) {
+      if (effective?.kind === "ext_resource") {
+        const ext = doc.extResources.find((e) => e.id === effective.id);
+        const curPath = ext?.path ?? "";
+        const label = curPath
+          ? curPath.split("/").pop() ?? curPath
+          : `Ext(${effective.id})`;
+        return (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+            }}
+            data-tooltip={curPath || undefined}
+            className={`w-full min-w-0 flex items-center gap-1.5 px-1.5 rounded select-none cursor-default truncate ${controlH} ${defaultTextCls}`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[#6ba587] shrink-0" />
+            <span className={`${fontCls} truncate`}>{label}</span>
+          </div>
+        );
+      }
+      if (effective?.kind === "sub_resource") {
+        const sub = doc.subResources.find((s) => s.id === effective.id);
+        const twoFieldSpec = getTwoFieldSubResourceSpec(field, index);
+        if (twoFieldSpec && sub) {
+          const propA = sub.properties.find(
+            (p) => p.key === twoFieldSpec.fieldA.name
+          );
+          const propB = sub.properties.find(
+            (p) => p.key === twoFieldSpec.fieldB.name
+          );
+          const [slotACls, slotBCls] = getTwoFieldSlotClasses(
+            twoFieldSpec.fieldA,
+            twoFieldSpec.fieldB
+          );
+          return (
+            <div className="flex items-center gap-1 w-full min-w-0">
+              <div className={slotACls}>
+                <CellEditor
+                  projectRoot={projectRoot}
+                  field={twoFieldSpec.fieldA}
+                  value={propA?.value}
+                  doc={doc}
+                  index={index}
+                  compact
+                  inlinePair
+                  rowDensity={rowDensity}
+                  readOnly
+                  onSelectCell={onSelectCell}
+                  onChange={() => {}}
+                />
+              </div>
+              <div className={slotBCls}>
+                <CellEditor
+                  projectRoot={projectRoot}
+                  field={twoFieldSpec.fieldB}
+                  value={propB?.value}
+                  doc={doc}
+                  index={index}
+                  compact
+                  inlinePair
+                  rowDensity={rowDensity}
+                  readOnly
+                  onSelectCell={onSelectCell}
+                  onChange={() => {}}
+                />
+              </div>
+            </div>
+          );
+        }
+        const info = sub
+          ? summarizeSubResource(doc, sub, index)
+          : { className: `SubResource(${effective.id})`, summary: "" };
+        const label = info.summary
+          ? `${info.className}: ${info.summary}`
+          : info.className;
+        const dotCls = sub ? mutedDotClass(info.className) : "bg-[#71717a]";
+        return (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+            }}
+            data-tooltip={label}
+            className={`w-full min-w-0 overflow-hidden flex items-center gap-1.5 rounded border ${fontCls} text-left select-none cursor-default ${controlH} ${
+              compact ? "px-1.5" : "px-2"
+            } bg-[#232328] border-[#2f2f37] text-[#c4c4cc]`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
+            <span className="truncate">{label}</span>
+          </div>
+        );
+      }
+      return <div className={controlH} />;
+    }
+
     const cellMode = resolveSingleSubResourceCellMode(
       field,
       value,
@@ -2467,6 +3074,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           triggerOpenToken={triggerOpenToken}
           onTriggerClick={onSelectCell}
           deferOpenUntilSelected={deferSubEdit}
+          selectOnlyOnClick={Boolean(gridManaged)}
+          isSelected={Boolean(isSelected)}
+          isDefaultValue={isDefaultValue}
           leadingIndicator="dot"
           inlineSubResourceChoices={subChoices}
           onCreateSubResource={(className) => {
@@ -2543,6 +3153,76 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       effective?.kind === "typed_array" || effective?.kind === "array"
         ? effective.items
         : [];
+
+    if (readOnly) {
+      if (items.length === 0) return <div className={controlH} />;
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`w-full ${controlH} flex items-center justify-start gap-1 px-1.5 rounded overflow-hidden text-left select-none cursor-default`}
+        >
+          <span
+            className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+          >
+            {items.length}
+          </span>
+          {items.slice(0, 2).map((item, idx) => {
+            if (item.kind === "sub_resource") {
+              const sub = doc.subResources.find((s) => s.id === item.id);
+              const info = sub
+                ? summarizeSubResource(doc, sub, index)
+                : { className: "Sub", summary: item.id };
+              const shortCls = shortenClassNameForChip(info.className);
+              return (
+                <span
+                  key={idx}
+                  data-tooltip={`${info.className}${
+                    info.summary ? ": " + info.summary : ""
+                  }`}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#232328] border border-[#303038] text-[#c4c4cc] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[140px]`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${mutedDotClass(
+                      info.className
+                    )}`}
+                  />
+                  <span className="truncate">
+                    {info.summary
+                      ? `${shortCls}: ${info.summary}`
+                      : info.className}
+                  </span>
+                </span>
+              );
+            }
+            if (item.kind === "ext_resource") {
+              const ext = doc.extResources.find((e) => e.id === item.id);
+              const short = ext?.path.split("/").pop() ?? item.id;
+              return (
+                <span
+                  key={idx}
+                  data-tooltip={ext?.path || undefined}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#232328] border border-[#303038] text-[#c4c4cc] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[120px]`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
+                  <span className="truncate">{short}</span>
+                </span>
+              );
+            }
+            return null;
+          })}
+          {items.length > 2 && (
+            <span
+              className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+            >
+              +{items.length - 2}
+            </span>
+          )}
+        </div>
+      );
+    }
 
     const twoFieldSpec =
       compact && onMutateDoc ? getTwoFieldSubResourceSpec(field, index) : null;
@@ -2668,6 +3348,53 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       effective?.kind === "typed_array" || effective?.kind === "array"
         ? effective.items
         : [];
+    if (readOnly) {
+      if (items.length === 0) return <div className={controlH} />;
+      const enumOpts = getEnumOptions(field, index);
+      const formatReadOnlyChip = (it: TresValue): string => {
+        if (field.elementKind === "enum" && it.kind === "int") {
+          return (
+            enumOpts.find((o) => o.value === it.value)?.name ?? String(it.value)
+          );
+        }
+        if (it.kind === "string") return it.value.split("/").pop() || it.value;
+        if (it.kind === "int" || it.kind === "float") return String(it.value);
+        if (it.kind === "vector2i") return `(${it.x},${it.y})`;
+        return formatTresValue(it);
+      };
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`w-full flex items-center gap-1 px-1.5 rounded overflow-hidden text-left select-none cursor-default ${controlH}`}
+        >
+          <span
+            className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+          >
+            {items.length}
+          </span>
+          {items.slice(0, 3).map((it, idx) => (
+            <span
+              key={idx}
+              className={`px-1.5 py-0.2 rounded bg-[#232328] border border-[#303038] ${
+                isDefaultValue ? "text-[#71717a]" : "text-[#c4c4cc]"
+              } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
+            >
+              {formatReadOnlyChip(it)}
+            </span>
+          ))}
+          {items.length > 3 && (
+            <span
+              className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+            >
+              +{items.length - 3}
+            </span>
+          )}
+        </div>
+      );
+    }
     const updateItems = (nextItems: TresValue[]) => {
       const elemName =
         field.elementKind === "enum"
@@ -2692,6 +3419,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         onUpdateItems={updateItems}
+        isDefaultValue={isDefaultValue}
       />
     );
   }

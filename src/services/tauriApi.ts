@@ -75,6 +75,32 @@ export async function readTresFilesInDir(
   });
 }
 
+export async function readProjectTresText(
+  projectRoot: string | null,
+  resPath: string
+): Promise<string | null> {
+  if (!projectRoot || !resPath) return null;
+  try {
+    if (import.meta.env.DEV && !isTauriRuntime()) {
+      const data = await getDevFixtures();
+      const hit = data.tresFiles.find((f) => f.resPath === resPath);
+      return hit ? hit.content : null;
+    }
+    const rel = resPath.replace(/^res:\/\//, "").replace(/^[/\\]+/, "");
+    if (!rel) return null;
+    const sep = projectRoot.includes("\\") ? "\\" : "/";
+    const absPath = `${projectRoot.replace(/[\\/]+$/, "")}${sep}${rel.replace(/\//g, sep)}`;
+    const res = await invoke<{
+      absPath: string;
+      content: string;
+      mtimeMs: number;
+    }>("read_text_file", { absPath });
+    return res.content;
+  } catch {
+    return null;
+  }
+}
+
 export async function listSubdirectories(
   projectRoot: string
 ): Promise<string[]> {

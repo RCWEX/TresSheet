@@ -524,3 +524,84 @@ export function duplicateSubResourceInDoc(
   const imported = importSubResourceBundle(doc, bundle, index);
   return imported.kind === "sub_resource" ? imported.id : undefined;
 }
+
+/**
+ * Deep-clones an external `.tres` document's root resource into a brand-new inline
+ * `[sub_resource]` inside `targetDoc`, remapping all transitive `ext_resource` and
+ * nested `sub_resource` IDs so the resulting document is self-contained and Godot-4-valid.
+ */
+export function inlineExternalTresAsSubResource(
+  targetDoc: TresDocument,
+  extDoc: TresDocument,
+  fallbackClassName: string | undefined,
+  index: GdProjectIndex
+): TresSubResource | null {
+  const cls =
+    resolveRootResourceClass(extDoc, index) ??
+    (fallbackClassName ? index.classes[fallbackClassName] : undefined);
+
+  const syntheticExtResources = extDoc.extResources.map((e) => ({ ...e }));
+  const syntheticProps: TresProperty[] = extDoc.resource.properties.map((p) =>
+    structuredClone(p)
+  );
+
+  if (cls) {
+    const hasScript = syntheticProps.some((p) => p.key === "script");
+    if (!hasScript) {
+      const existingExt = syntheticExtResources.find(
+        (e) => e.path === cls.resPath
+      );
+      let scriptExtId: string;
+      if (existingExt) {
+        scriptExtId = existingExt.id;
+      } else {
+        const existingIds = new Set(syntheticExtResources.map((e) => e.id));
+        scriptExtId = generateUniqueExtResourceId(existingIds);
+        syntheticExtResources.push({
+          type: "Script",
+          uid: cls.uid ?? index.uidsByPath[cls.resPath],
+          path: cls.resPath,
+          id: scriptExtId,
+        });
+      }
+      syntheticProps.unshift({
+        key: "script",
+        value: { kind: "ext_resource", id: scriptExtId },
+        modified: true,
+      });
+    }
+
+    const hasMetaScript = syntheticProps.some(
+      (p) => p.key === "metadata/_custom_type_script"
+    );
+    const uid = cls.uid ?? index.uidsByPath[cls.resPath];
+    if (!hasMetaScript && uid) {
+      syntheticProps.push({
+        key: "metadata/_custom_type_script",
+        value: { kind: "string", value: uid },
+        modified: true,
+      });
+    }
+  }
+
+  const syntheticId = "__inline_ext_root__";
+  const syntheticSub: TresSubResource = {
+    type: extDoc.header.type || "Resource",
+    id: syntheticId,
+    properties: syntheticProps,
+  };
+  const wrapperDoc: TresDocument = {
+    ...extDoc,
+    extResources: syntheticExtResources,
+    subResources: [...extDoc.subResources, syntheticSub],
+  };
+
+  const bundle = exportSubResourceBundle(
+    wrapperDoc,
+    { kind: "sub_resource", id: syntheticId },
+    false
+  );
+  const imported = importSubResourceBundle(targetDoc, bundle, index);
+  if (imported.kind !== "sub_resource") return null;
+  return targetDoc.subResources.find((s) => s.id === imported.id) ?? null;
+}

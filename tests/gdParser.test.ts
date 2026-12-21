@@ -206,4 +206,38 @@ extends Resource
     expect(extra.kind).toBe("sub_resource");
     expect(extra.resourceType).toBe("Resource");
   });
+
+  it("recognizes @export_multiline across typed, untyped, and multi-line annotation forms", () => {
+    const idx = buildGdProjectIndex([
+      {
+        resPath: "res://multiline_sample.gd",
+        content: `
+class_name MultilineSample
+extends Resource
+@export_multiline var typed_desc: String = ""
+@export_multiline
+var stacked_desc: String = "a\\nb"
+@export_multiline var untyped_note
+@export var plain_title: String = ""
+`,
+      },
+    ]);
+    const cls = idx.classes["MultilineSample"];
+    const typed = cls.allFields.find((f) => f.name === "typed_desc")!;
+    expect(typed.kind).toBe("String");
+    expect(typed.multiline).toBe(true);
+
+    const stacked = cls.allFields.find((f) => f.name === "stacked_desc")!;
+    expect(stacked.kind).toBe("String");
+    expect(stacked.multiline).toBe(true);
+    expect(stacked.defaultValue).toEqual({ kind: "string", value: "a\nb" });
+
+    const untyped = cls.allFields.find((f) => f.name === "untyped_note")!;
+    expect(untyped.kind).toBe("String");
+    expect(untyped.multiline).toBe(true);
+
+    const plain = cls.allFields.find((f) => f.name === "plain_title")!;
+    expect(plain.kind).toBe("String");
+    expect(plain.multiline).toBe(false);
+  });
 });

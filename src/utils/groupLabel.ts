@@ -109,3 +109,18 @@ export function resolveFlattenedSubResourceHeaderDisplay(
     parentGroupLabel: trimmedParent || null,
   };
 }
+
+/**
+ * Builds the `collapsedGroups` key used by DataGrid for a flattened SubResource group.
+ */
+export function buildFlattenedSubResourceGroupKey(
+  sheetId: string,
+  field: { name: string; category?: string; group?: string }
+): string {
+  const groupParts = [field.category, field.group].filter(Boolean);
+  const baseGroupName = groupParts.length > 0 ? groupParts.join(" / ") : "";
+  const flattenedGroupName = baseGroupName
+    ? `${baseGroupName} › ${field.name}`
+    : field.name;
+  return `${sheetId}::${flattenedGroupName}`;
+}

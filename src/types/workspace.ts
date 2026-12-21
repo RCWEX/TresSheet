@@ -75,10 +75,14 @@ export interface WorkspaceConfig {
   drawerWidth?: number; // default: 420 (320 ~ 640)
   drawerPinned?: boolean; // default: false
   display?: DisplaySettings;
-  /** Local-only field custom display names: className -> fieldName -> customName */
+  /** @deprecated Legacy global field aliases (migrated once into fieldAliasesByProject then cleared) */
   fieldAliases?: Record<string, Record<string, string>>;
-  /** Local-only group custom display names: className -> rawGroupName -> customName */
+  /** @deprecated Legacy global group aliases (migrated once into groupAliasesByProject then cleared) */
   groupAliases?: Record<string, Record<string, string>>;
+  /** Per-project field custom display names: normalizedProjectRoot -> className -> fieldName -> customName */
+  fieldAliasesByProject?: Record<string, Record<string, Record<string, string>>>;
+  /** Per-project group custom display names: normalizedProjectRoot -> className -> rawGroupName -> customName */
+  groupAliasesByProject?: Record<string, Record<string, Record<string, string>>>;
   columnWidths?: Record<string, number>;
   collapsedGroups?: Record<string, boolean>;
   /** Per-sheet custom display order of .tres files (sheetId -> ordered list of resPath) */

@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -41,6 +47,12 @@ interface ExtResourcePickerProps {
   onCreateSubResource?: (className: string) => void;
   /** Leading visual indicator on the trigger pill for non-image resources ("icon" default, "dot" for green ExtResource dot) */
   leadingIndicator?: "icon" | "dot";
+  /** When true (grid-managed cell), single click only selects/focuses the cell; open picker via double-click, Enter/Space/F2, or the dedicated picker icon button */
+  selectOnlyOnClick?: boolean;
+  /** Whether the hosting grid cell is currently selected (used to keep the picker icon button accessible on empty cells) */
+  isSelected?: boolean;
+  /** Whether the current value equals the script-declared default value (renders muted gray text) */
+  isDefaultValue?: boolean;
 }
 
 const TEXTURE_EXTS = [".png", ".svg", ".webp", ".jpg", ".jpeg", ".bmp", ".gif"];
@@ -139,6 +151,9 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   inlineSubResourceChoices,
   onCreateSubResource,
   leadingIndicator = "icon",
+  selectOnlyOnClick = false,
+  isSelected = false,
+  isDefaultValue = false,
 }) => {
   const [open, setOpen] = useState(false);
   const deferredOnMouseDownRef = useRef(false);
@@ -160,11 +175,13 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
     left: number;
     width: number;
     height: number;
+    placement: "below" | "above";
   }>({
     top: 0,
     left: 0,
     width: 288,
     height: 320,
+    placement: "below",
   });
 
   const canCreateInlineSub =
@@ -187,14 +204,16 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
     return list.filter((clsName) => clsName.toLowerCase().includes(q));
   }, [inlineSubResourceChoices, query]);
 
-  useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setPanelMode("ext");
-      return;
-    }
-    if (triggerRef.current) {
+  useLayoutEffect(() => {
+    if (!open) return;
+
+    const updateLayout = () => {
+      if (!triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
+      const viewportW =
+        document.documentElement.clientWidth || window.innerWidth;
+      const viewportH =
+        document.documentElement.clientHeight || window.innerHeight;
       const layout = computeFixedPopoverLayout(
         {
           top: rect.top,
@@ -202,8 +221,8 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           left: rect.left,
           width: rect.width,
         },
-        window.innerWidth,
-        window.innerHeight,
+        viewportW,
+        viewportH,
         {
           minWidth: 288,
           maxWidth: 300,
@@ -218,7 +237,22 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
         left: layout.left,
         width: layout.width,
         height: layout.height,
+        placement: layout.placement,
       });
+    };
+
+    updateLayout();
+    window.addEventListener("resize", updateLayout);
+    return () => {
+      window.removeEventListener("resize", updateLayout);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setPanelMode("ext");
+      return;
     }
     setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
 
@@ -264,12 +298,39 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
     (currentPath ? isImageResPath(currentPath) : false);
   const hCls = controlHeightClass ?? (compact ? "h-6" : "h-7");
 
+  const valueTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
+
   return (
     <div
       ref={triggerRef}
+      onClick={
+        selectOnlyOnClick
+          ? (e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              if (
+                document.activeElement instanceof HTMLElement &&
+                document.activeElement.dataset.imeProxy !== "true"
+              ) {
+                document.activeElement.blur();
+              }
+              onTriggerClick?.();
+            }
+          : undefined
+      }
+      onDoubleClick={
+        selectOnlyOnClick
+          ? (e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              onTriggerClick?.();
+              setOpen(true);
+            }
+          : undefined
+      }
       className="relative flex items-center w-full min-w-0 gap-1"
     >
-      {/* Real Thumbnail with Hover/Click Preview when currentPath is an image */}
+      {/* Real Thumbnail with Hover Preview (click lightbox disabled in grid select-only mode so single click selects cell) */}
       {isTexture && currentPath && (
         <ProjectImageThumb
           projectRoot={projectRoot}
@@ -277,70 +338,135 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           size={compact ? 20 : 22}
           lazy={false}
           enablePreview={true}
+          enableClickLightbox={!selectOnlyOnClick}
         />
       )}
 
-      <button
-        type="button"
-        onMouseDown={(e) => {
-          if (deferOpenUntilSelected && e.button === 0 && e.detail === 1) {
-            deferredOnMouseDownRef.current = true;
-            e.preventDefault();
+      {selectOnlyOnClick ? (
+        <div
+          data-tooltip={currentPath || undefined}
+          className={`flex items-center justify-start gap-1.5 flex-1 min-w-0 text-left rounded border ${fontCls} select-none cursor-default transition-all ${hCls} ${
+            compact ? "px-1.5" : "px-2"
+          } ${
+            currentPath
+              ? `bg-[#2a2a2f] border-[#383840] ${valueTextCls} hover:border-[#4b4b56]`
+              : "bg-transparent border-transparent text-[#71717a]"
+          }`}
+        >
+          {!currentPath &&
+            placeholder &&
+            (isTexture ? (
+              <FileImage className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
+            ) : (
+              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
+            ))}
+          {currentPath &&
+            !isTexture &&
+            (leadingIndicator === "dot" ? (
+              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
+            ) : (
+              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#8a8a96]" />
+            ))}
+          <span className="truncate flex-1 min-w-0 text-left">
+            {fileName || placeholder}
+          </span>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onMouseDown={(e) => {
+            if (deferOpenUntilSelected && e.button === 0 && e.detail === 1) {
+              deferredOnMouseDownRef.current = true;
+              e.preventDefault();
+              e.stopPropagation();
+              if (document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              onTriggerClick?.();
+            } else {
+              deferredOnMouseDownRef.current = false;
+            }
+          }}
+          onClick={(e) => {
             e.stopPropagation();
-            if (document.activeElement instanceof HTMLElement) {
-              document.activeElement.blur();
+            if (deferredOnMouseDownRef.current) {
+              deferredOnMouseDownRef.current = false;
+              return;
             }
             onTriggerClick?.();
-          } else {
-            deferredOnMouseDownRef.current = false;
-          }
-        }}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (deferredOnMouseDownRef.current) {
-            deferredOnMouseDownRef.current = false;
-            return;
-          }
-          onTriggerClick?.();
-          setOpen((v) => !v);
-        }}
-        data-tooltip={currentPath || undefined}
-        className={`flex items-center justify-start gap-1.5 flex-1 min-w-0 text-left rounded border ${fontCls} transition-all ${hCls} ${
-          compact ? "px-1.5" : "px-2"
-        } ${
-          currentPath
-            ? "bg-[#2a2a2f] border-[#383840] text-[#e4e4e7] hover:border-[#4b4b56]"
-            : compact
-            ? "bg-transparent border-transparent text-[#71717a] opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:bg-[#26262c] hover:border-[#34343c]"
-            : "bg-[#2a2a2f] border-[#36363e] text-[#71717a] hover:border-[#4b4b56]"
-        }`}
-      >
-        {!currentPath &&
-          (isTexture ? (
-            <FileImage className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
-          ) : (
-            <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
-          ))}
-        {currentPath && !isTexture &&
-          (leadingIndicator === "dot" ? (
-            <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
-          ) : (
-            <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#8a8a96]" />
-          ))}
-        <span className="truncate flex-1 min-w-0 text-left">
-          {fileName || placeholder}
-        </span>
-      </button>
+            setOpen((v) => !v);
+          }}
+          data-tooltip={currentPath || undefined}
+          className={`flex items-center justify-start gap-1.5 flex-1 min-w-0 text-left rounded border ${fontCls} transition-all ${hCls} ${
+            compact ? "px-1.5" : "px-2"
+          } ${
+            currentPath
+              ? `bg-[#2a2a2f] border-[#383840] ${valueTextCls} hover:border-[#4b4b56]`
+              : compact
+              ? "bg-transparent border-transparent text-[#71717a] opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:bg-[#26262c] hover:border-[#34343c]"
+              : "bg-[#2a2a2f] border-[#36363e] text-[#71717a] hover:border-[#4b4b56]"
+          }`}
+        >
+          {!currentPath &&
+            (isTexture ? (
+              <FileImage className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
+            ) : (
+              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
+            ))}
+          {currentPath &&
+            !isTexture &&
+            (leadingIndicator === "dot" ? (
+              <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
+            ) : (
+              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#8a8a96]" />
+            ))}
+          <span className="truncate flex-1 min-w-0 text-left">
+            {fileName || placeholder}
+          </span>
+        </button>
+      )}
+
+      {selectOnlyOnClick && (
+        <button
+          type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
+          data-tooltip={currentPath ? "选择/替换资源" : "选择资源"}
+          aria-label={currentPath ? "选择/替换资源" : "选择资源"}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.blur();
+            onTriggerClick?.();
+            setOpen((v) => !v);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className={`p-0.5 rounded shrink-0 transition-opacity ${
+            open
+              ? "text-[#7ea1e8] bg-[#2a2f3d] opacity-100"
+              : currentPath
+              ? "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+              : isSelected
+              ? "text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+              : "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-0 group-hover/cell:opacity-100"
+          }`}
+        >
+          <FolderOpen className="w-3 h-3" />
+        </button>
+      )}
 
       {currentPath && (
         <button
           type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
           data-tooltip="清空"
           onClick={(e) => {
             e.stopPropagation();
+            e.currentTarget.blur();
             onTriggerClick?.();
             onSelect(null);
           }}
+          onDoubleClick={(e) => e.stopPropagation()}
           className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] shrink-0"
         >
           <X className="w-3 h-3" />
@@ -352,11 +478,13 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           <div
             ref={popoverRef}
             data-popover-open="true"
+            data-placement={pos.placement}
             style={{
               top: pos.top,
               left: pos.left,
               width: pos.width,
               height: pos.height,
+              maxHeight: pos.height,
             }}
             className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 overflow-hidden overscroll-contain flex flex-col"
             onClick={(e) => e.stopPropagation()}

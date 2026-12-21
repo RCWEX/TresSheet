@@ -77,7 +77,12 @@ export function computeFixedPopoverLayout(
   }
 
   if (spaceBelow >= spaceAbove) {
-    const height = Math.max(effectiveMinHeight, Math.min(targetHeight, spaceBelow));
+    const height =
+      spaceBelow >= effectiveMinHeight
+        ? Math.min(targetHeight, spaceBelow)
+        : spaceBelow >= 96
+        ? spaceBelow
+        : Math.min(effectiveMinHeight, maxViewportHeight);
     const top = Math.max(
       margin,
       Math.min(triggerRect.bottom + gap, viewportHeight - margin - height)
@@ -91,8 +96,16 @@ export function computeFixedPopoverLayout(
     };
   }
 
-  const height = Math.max(effectiveMinHeight, Math.min(targetHeight, spaceAbove));
-  const top = Math.max(margin, triggerRect.top - gap - height);
+  const height =
+    spaceAbove >= effectiveMinHeight
+      ? Math.min(targetHeight, spaceAbove)
+      : spaceAbove >= 96
+      ? spaceAbove
+      : Math.min(effectiveMinHeight, maxViewportHeight);
+  const top = Math.max(
+    margin,
+    Math.min(triggerRect.top - gap - height, viewportHeight - margin - height)
+  );
   return {
     top,
     left,
@@ -100,6 +113,95 @@ export function computeFixedPopoverLayout(
     height,
     placement: "above",
   };
+}
+
+export interface AnchoredPopoverLayout {
+  top?: number;
+  bottom?: number;
+  left: number;
+  maxHeight: number;
+  placement: "below" | "above";
+}
+
+export interface AnchoredPopoverLayoutOptions {
+  width: number;
+  preferredHeight?: number;
+  maxHeight?: number;
+  minHeight?: number;
+  viewportMargin?: number;
+  gap?: number;
+}
+
+/**
+ * Computes viewport-clamped anchor coordinates (`top` or `bottom`, `left`, `maxHeight`)
+ * for variable-height popovers (e.g. Array editors and Flags menus).
+ * Automatically flips upward when below-trigger space is insufficient and above has more room.
+ */
+export function computeAnchoredPopoverLayout(
+  triggerRect: PopoverTriggerRect,
+  viewportWidth: number,
+  viewportHeight: number,
+  options: AnchoredPopoverLayoutOptions
+): AnchoredPopoverLayout {
+  const margin = options.viewportMargin ?? 8;
+  const gap = options.gap ?? 4;
+  const preferredHeight = options.preferredHeight ?? 280;
+  const preferredMaxHeight = options.maxHeight ?? 420;
+  const minHeight = options.minHeight ?? 120;
+
+  const left = Math.max(
+    margin,
+    Math.min(triggerRect.left, viewportWidth - options.width - margin)
+  );
+  const spaceBelow = Math.max(0, viewportHeight - triggerRect.bottom - margin - gap);
+  const spaceAbove = Math.max(0, triggerRect.top - margin - gap);
+
+  if (spaceBelow < preferredHeight && spaceAbove > spaceBelow) {
+    const maxHeight = Math.max(
+      Math.min(minHeight, spaceAbove),
+      Math.min(preferredMaxHeight, spaceAbove)
+    );
+    return {
+      bottom: Math.max(margin, viewportHeight - triggerRect.top + gap),
+      left,
+      maxHeight: Math.max(96, maxHeight),
+      placement: "above",
+    };
+  }
+
+  const maxHeight = Math.max(
+    Math.min(minHeight, spaceBelow),
+    Math.min(preferredMaxHeight, spaceBelow)
+  );
+  return {
+    top: Math.max(margin, triggerRect.bottom + gap),
+    left,
+    maxHeight: Math.max(96, maxHeight),
+    placement: "below",
+  };
+}
+
+/**
+ * Returns true when an event target resides inside the popover itself, its trigger,
+ * or any nested portal popover explicitly owned by `ownerPopoverId` (e.g. a CompactEnumSelect
+ * dropdown opened inside PrimitiveOrPathArrayEditor).
+ */
+export function isInsideOwnedPopover(
+  target: EventTarget | null,
+  popoverEl: { contains: (node: Node) => boolean } | null,
+  triggerEl: { contains: (node: Node) => boolean } | null,
+  ownerPopoverId?: string
+): boolean {
+  if (!target) return false;
+  if (popoverEl && popoverEl.contains(target as Node)) return true;
+  if (triggerEl && triggerEl.contains(target as Node)) return true;
+  if (ownerPopoverId && typeof (target as Element).closest === "function") {
+    const owned = (target as Element).closest(
+      `[data-owner-popover="${ownerPopoverId}"]`
+    );
+    if (owned) return true;
+  }
+  return false;
 }
 
 /**

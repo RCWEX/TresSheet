@@ -1,12 +1,15 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlignLeft,
+  ArrowUpRight,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
@@ -14,11 +17,14 @@ import {
   Columns3,
   Copy,
   CopyPlus,
+  Eraser,
   FileCode2,
   Folder,
   Pencil,
   RotateCcw,
+  Scissors,
   Trash2,
+  Unlink,
 } from "lucide-react";
 import {
   GdClassDef,
@@ -31,10 +37,17 @@ import {
   cloneTresDocument,
   createSubResourceForClass,
   getTwoFieldSubResourceSpec,
+  inlineExternalTresAsSubResource,
   resolveRootResourceClass,
   resolveSingleSubResourceCellMode,
+  resolveSubResourceClass,
   setPropertyInList,
 } from "../godot/subResourceOps";
+import {
+  isFlattenedSubFieldDirty,
+  isFlattenedSubResourceHeaderDirty,
+  isGroupDirtyForRow,
+} from "../godot/dirtyState";
 import {
   BatchPasteRowUpdate,
   BatchPasteTargetCell,
@@ -46,9 +59,14 @@ import {
 } from "../godot/cellClipboard";
 import {
   BatchResetTargetCell,
+  executeBatchClear,
   executeBatchReset,
 } from "../godot/cellReset";
 import { isEditableContextMenuTarget } from "../utils/editableTarget";
+import {
+  CellUpdateHistoryOptions,
+  CoalescedEditFinishMode,
+} from "../utils/editHistory";
 import {
   analyzeRectangularSelection,
   applyCtrlClickSelection,
@@ -70,8 +88,10 @@ import {
   DisplaySettings,
   LoadedTresRow,
   RowDensity,
+  SheetConfig,
   TableViewMode,
 } from "../types/workspace";
+import { findMatchingSheetForTres } from "../utils/sheetNavigation";
 import {
   CellEditCompleteAction,
   CellEditor,
@@ -90,6 +110,7 @@ import {
   parseFieldSearch,
 } from "../utils/fieldSearch";
 import {
+  buildFlattenedSubResourceGroupKey,
   resolveFlattenedSubResourceHeaderDisplay,
   resolveGroupHeaderDisplay,
 } from "../utils/groupLabel";
@@ -107,6 +128,11 @@ interface DataGridProps {
   fieldSearchGroupOnly: boolean;
   baseClass: GdClassDef;
   rows: LoadedTresRow[];
+  sheets?: SheetConfig[];
+  rowsBySheet?: Record<string, LoadedTresRow[]>;
+  externalTresCache?: Record<string, TresDocument | null>;
+  extInlineBaselines?: Record<string, { extPath: string; doc: TresDocument }>;
+  locateTarget?: { sheetId: string; resPath: string; token: number } | null;
   index: GdProjectIndex;
   columnWidths: Record<string, number>;
   collapsedGroups: Record<string, boolean>;
@@ -115,6 +141,7 @@ interface DataGridProps {
   onColumnWidthChange: (colKey: string, width: number) => void;
   onReorderRows: (fromResPath: string, toResPath: string) => void;
   onToggleGroup: (groupKey: string) => void;
+  onExpandGroup?: (groupKey: string) => void;
   onSetFieldAlias: (
     definedInClass: string,
     fieldName: string,
@@ -128,15 +155,35 @@ interface DataGridProps {
   onUpdateRowDoc: (
     rowResPath: string,
     nextDoc: TresDocument,
-    dirtyFieldName: string
+    dirtyFieldName: string,
+    options?: CellUpdateHistoryOptions
   ) => void;
-  onBatchUpdateRowDocs?: (updates: BatchPasteRowUpdate[]) => void;
+  onBatchUpdateRowDocs?: (
+    updates: BatchPasteRowUpdate[],
+    options?: CellUpdateHistoryOptions
+  ) => void;
+  onFinishCoalescedEdit?: (
+    mergeKey: string,
+    mode: CoalescedEditFinishMode
+  ) => void;
   onOpenSubResourceDrawer: (rowResPath: string, fieldName: string) => void;
   onSelectNonSubResource: () => void;
   onCloneRow: (row: LoadedTresRow) => void;
   onCopyFullTres: (row: LoadedTresRow) => void;
   onRevertRow: (row: LoadedTresRow) => void;
   onNotify: (msg: string, isError?: boolean) => void;
+  onEnsureExternalTresLoaded?: (resPaths: string[]) => void;
+  onRecordExtInlineBaseline?: (
+    rowResPath: string,
+    parentFieldName: string,
+    subResourceId: string,
+    extPath: string,
+    extDoc: TresDocument
+  ) => void;
+  onNavigateToExternalResource?: (
+    targetSheetId: string,
+    targetResPath: string
+  ) => void;
   /** Optional App-level structured cell clipboard ref (persists across sheets) */
   cellClipboardRef?: React.MutableRefObject<GridClipboardPayload | null>;
   /** Registers a synchronous commit function so global Ctrl+S commits any active cell edit before saving */
@@ -153,12 +200,23 @@ interface FieldItem {
 
 interface CellEditSession extends CellCoord, CellEditRequest {}
 
+function isImeProxyElement(el: Element | null): boolean {
+  return el instanceof HTMLElement && el.dataset.imeProxy === "true";
+}
+
 function isDirectTypeEditableField(field: GdFieldDef): boolean {
   return (
     field.kind === "int" ||
     field.kind === "float" ||
     field.kind === "String" ||
     field.kind === "StringName"
+  );
+}
+
+function isMultilineStringField(field: GdFieldDef): boolean {
+  return (
+    (field.kind === "String" || field.kind === "StringName") &&
+    Boolean(field.multiline)
   );
 }
 
@@ -295,6 +353,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
   fieldSearchGroupOnly,
   baseClass,
   rows,
+  sheets,
+  rowsBySheet,
+  externalTresCache,
+  extInlineBaselines,
+  locateTarget,
   index,
   columnWidths,
   collapsedGroups,
@@ -303,20 +366,33 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onColumnWidthChange,
   onReorderRows,
   onToggleGroup,
+  onExpandGroup,
   onSetFieldAlias,
   onSetGroupAlias,
   onUpdateRowDoc,
   onBatchUpdateRowDocs,
+  onFinishCoalescedEdit,
   onOpenSubResourceDrawer,
   onSelectNonSubResource,
   onCloneRow,
   onCopyFullTres,
   onRevertRow,
   onNotify,
+  onEnsureExternalTresLoaded,
+  onRecordExtInlineBaseline,
+  onNavigateToExternalResource,
   cellClipboardRef,
   onRegisterCommitActiveCell,
 }) => {
   const [flattenedFields, setFlattenedFields] = useState<Record<string, boolean>>({});
+  const [expandedMultilineFields, setExpandedMultilineFields] = useState<
+    Record<string, boolean>
+  >({});
+  const [holdExpandedTarget, setHoldExpandedTarget] = useState<{
+    rowResPath: string;
+    fieldKey: string;
+  } | null>(null);
+  const holdExpandedCleanupRef = useRef<(() => void) | null>(null);
   const [selectedCell, setSelectedCell] = useState<CellCoord | null>(null);
   const [selectionAnchor, setSelectionAnchor] = useState<CellCoord | null>(null);
   const [selectionCursor, setSelectionCursor] = useState<CellCoord | null>(null);
@@ -324,6 +400,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
     () => new Set()
   );
   const [editingCell, setEditingCell] = useState<CellEditSession | null>(null);
+  const [locatedFile, setLocatedFile] = useState<{
+    resPath: string;
+    token: number;
+  } | null>(null);
+  const lastHandledLocateTokenRef = useRef(0);
+  const locateCleanupRef = useRef<(() => void) | null>(null);
+  const cancelLocatedHighlight = useCallback(() => {
+    locateCleanupRef.current?.();
+    locateCleanupRef.current = null;
+    setLocatedFile((prev) => (prev ? null : prev));
+  }, []);
+  const fileHeaderRefs = useRef<Map<string, HTMLElement>>(new Map());
   const [copiedSource, setCopiedSource] = useState<{
     keys: Set<string>;
     flashToken: number;
@@ -336,6 +424,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const clickSuppressionRef = useRef(createGridClickSuppressionController());
   const cellRefs = useRef<Map<string, HTMLTableCellElement>>(new Map());
   const theadRef = useRef<HTMLTableSectionElement>(null);
+  const imeProxyRef = useRef<HTMLInputElement>(null);
+  const imeComposingRef = useRef(false);
+  const imeAbortOnNextEndRef = useRef(false);
+  const [imeProxyPos, setImeProxyPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
+  const [imePreview, setImePreview] = useState<{
+    rowResPath: string;
+    fieldKey: string;
+    text: string;
+  } | null>(null);
 
   // Row / file right-click context menu
   const [contextMenu, setContextMenu] = useState<{
@@ -912,6 +1012,25 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return groups;
   }, [fieldItems, collapsedGroups, sheetId, parsedFieldSearch.isActive]);
 
+  // Track which rows have unsaved changes inside each collapsed group (indexed by fieldGroups position
+  // to avoid collisions when a flattened SubResource splits a normal @export_group into two segments).
+  const collapsedGroupDirtyByIndex = useMemo<(Set<string> | null)[]>(() => {
+    return fieldGroups.map((g) => {
+      if (!g.collapsed || !g.label) return null;
+      const checkInput = {
+        parentSubFieldName: g.parentSubField?.name,
+        fieldNames: g.items.map((it) => it.field.name),
+      };
+      const dirtyRows = new Set<string>();
+      for (const row of rows) {
+        if (isGroupDirtyForRow(row.dirtyFields, checkInput)) {
+          dirtyRows.add(row.resPath);
+        }
+      }
+      return dirtyRows.size > 0 ? dirtyRows : null;
+    });
+  }, [fieldGroups, rows]);
+
   const startResize = useCallback(
     (colKey: string, initialWidth: number, e: React.MouseEvent) => {
       if (e.button !== 0) return;
@@ -989,6 +1108,62 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return map;
   }, [visibleFieldItems]);
 
+  const isMultilineFieldExpanded = useCallback(
+    (fieldKey: string) =>
+      Boolean(expandedMultilineFields[`${sheetId}::${fieldKey}`]),
+    [expandedMultilineFields, sheetId]
+  );
+
+  const toggleMultilineFieldExpanded = useCallback(
+    (fieldKey: string) => {
+      const storageKey = `${sheetId}::${fieldKey}`;
+      setExpandedMultilineFields((prev) => ({
+        ...prev,
+        [storageKey]: !prev[storageKey],
+      }));
+    },
+    [sheetId]
+  );
+
+  const clearHoldExpandedTarget = useCallback(() => {
+    holdExpandedCleanupRef.current?.();
+    holdExpandedCleanupRef.current = null;
+    setHoldExpandedTarget((prev) => (prev ? null : prev));
+  }, []);
+
+  const armHoldExpandedTarget = useCallback(
+    (target: { rowResPath: string; fieldKey: string }) => {
+      holdExpandedCleanupRef.current?.();
+      holdExpandedCleanupRef.current = null;
+      setHoldExpandedTarget(target);
+
+      let releaseTimer: number | null = null;
+      const release = () => {
+        window.removeEventListener("mouseup", release, true);
+        window.removeEventListener("blur", release);
+        // Release after browser click & React selection settle so row collapse never shifts the target row
+        releaseTimer = window.setTimeout(() => {
+          releaseTimer = null;
+          holdExpandedCleanupRef.current = null;
+          setHoldExpandedTarget(null);
+        }, 0);
+      };
+
+      holdExpandedCleanupRef.current = () => {
+        window.removeEventListener("mouseup", release, true);
+        window.removeEventListener("blur", release);
+        if (releaseTimer !== null) {
+          window.clearTimeout(releaseTimer);
+          releaseTimer = null;
+        }
+      };
+
+      window.addEventListener("mouseup", release, true);
+      window.addEventListener("blur", release);
+    },
+    []
+  );
+
   // Clear selection & copy highlight when switching sheets
   useEffect(() => {
     setSelectedCell(null);
@@ -997,13 +1172,139 @@ export const DataGrid: React.FC<DataGridProps> = ({
     setSelectedCellKeys(new Set());
     setEditingCell(null);
     setCopiedSource(null);
-  }, [sheetId]);
+    clearHoldExpandedTarget();
+    cancelLocatedHighlight();
+  }, [sheetId, cancelLocatedHighlight, clearHoldExpandedTarget]);
+
+  // Ensure any locate timers/listeners clean up on unmount
+  useEffect(() => {
+    return () => {
+      locateCleanupRef.current?.();
+      locateCleanupRef.current = null;
+    };
+  }, []);
+
+  // Auto-scroll to target file column/row after jumping from an external resource,
+  // then play a ~0.8s soft-blue flash & smooth fade-out before clearing highlight state.
+  useEffect(() => {
+    if (!locateTarget || locateTarget.sheetId !== sheetId) return;
+    if (locateTarget.token === lastHandledLocateTokenRef.current) return;
+    if (!rows.some((r) => r.resPath === locateTarget.resPath)) return;
+
+    lastHandledLocateTokenRef.current = locateTarget.token;
+    cancelLocatedHighlight();
+
+    let cancelled = false;
+    let scrollFallbackTimer: number | null = null;
+    let fadeClearTimer: number | null = null;
+    let scrollEndTarget: HTMLDivElement | null = null;
+    let scrollEndHandler: (() => void) | null = null;
+
+    const cleanupPending = () => {
+      cancelled = true;
+      if (scrollFallbackTimer !== null) {
+        window.clearTimeout(scrollFallbackTimer);
+        scrollFallbackTimer = null;
+      }
+      if (fadeClearTimer !== null) {
+        window.clearTimeout(fadeClearTimer);
+        fadeClearTimer = null;
+      }
+      if (scrollEndTarget && scrollEndHandler) {
+        scrollEndTarget.removeEventListener("scrollend", scrollEndHandler);
+        scrollEndTarget = null;
+        scrollEndHandler = null;
+      }
+    };
+
+    const startFlash = () => {
+      if (cancelled) return;
+      if (scrollFallbackTimer !== null) {
+        window.clearTimeout(scrollFallbackTimer);
+        scrollFallbackTimer = null;
+      }
+      if (scrollEndTarget && scrollEndHandler) {
+        scrollEndTarget.removeEventListener("scrollend", scrollEndHandler);
+        scrollEndTarget = null;
+        scrollEndHandler = null;
+      }
+      setLocatedFile({
+        resPath: locateTarget.resPath,
+        token: locateTarget.token,
+      });
+      fadeClearTimer = window.setTimeout(() => {
+        fadeClearTimer = null;
+        if (!cancelled) {
+          setLocatedFile(null);
+          locateCleanupRef.current = null;
+        }
+      }, 820);
+    };
+
+    const raf = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      const container = scrollContainerRef.current;
+      const targetEl = fileHeaderRefs.current.get(locateTarget.resPath);
+      if (!container || !targetEl) {
+        startFlash();
+        return;
+      }
+
+      const cRect = container.getBoundingClientRect();
+      const elRect = targetEl.getBoundingClientRect();
+      if (viewMode === "transposed") {
+        const visibleW = Math.max(80, cRect.width - propColWidth);
+        const centerX =
+          elRect.left - cRect.left + container.scrollLeft + elRect.width / 2;
+        const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+        const nextLeft = Math.max(
+          0,
+          Math.min(maxLeft, centerX - propColWidth - visibleW / 2)
+        );
+        if (Math.abs(container.scrollLeft - nextLeft) <= 2) {
+          startFlash();
+          return;
+        }
+        scrollEndTarget = container;
+        scrollEndHandler = () => startFlash();
+        container.addEventListener("scrollend", scrollEndHandler, { once: true });
+        scrollFallbackTimer = window.setTimeout(startFlash, 320);
+        container.scrollTo({ left: nextLeft, behavior: "smooth" });
+      } else {
+        const stickyTop = theadRef.current?.getBoundingClientRect().height ?? 56;
+        const visibleH = Math.max(80, cRect.height - stickyTop);
+        const centerY =
+          elRect.top - cRect.top + container.scrollTop + elRect.height / 2;
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const nextTop = Math.max(
+          0,
+          Math.min(maxTop, centerY - stickyTop - visibleH / 2)
+        );
+        if (Math.abs(container.scrollTop - nextTop) <= 2) {
+          startFlash();
+          return;
+        }
+        scrollEndTarget = container;
+        scrollEndHandler = () => startFlash();
+        container.addEventListener("scrollend", scrollEndHandler, { once: true });
+        scrollFallbackTimer = window.setTimeout(startFlash, 320);
+        container.scrollTo({ top: nextTop, behavior: "smooth" });
+      }
+    });
+
+    const fullCleanup = () => {
+      window.cancelAnimationFrame(raf);
+      cleanupPending();
+    };
+    locateCleanupRef.current = fullCleanup;
+  }, [locateTarget, sheetId, rows, viewMode, propColWidth, cancelLocatedHighlight]);
 
   // Exit active edit session & copy highlight when switching viewMode, but preserve selection
   useEffect(() => {
     setEditingCell(null);
     setCopiedSource(null);
-  }, [viewMode]);
+    clearHoldExpandedTarget();
+  }, [viewMode, clearHoldExpandedTarget]);
 
   // Prune selection & copy highlight if rows/fields disappear due to search, filter, or group collapse
   useEffect(() => {
@@ -1077,6 +1378,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       dragSelectCleanupRef.current = null;
       modifierReleaseCleanupRef.current?.();
       modifierReleaseCleanupRef.current = null;
+      holdExpandedCleanupRef.current?.();
+      holdExpandedCleanupRef.current = null;
       controller.dispose();
     };
   }, []);
@@ -1121,9 +1424,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
       const activeEl = document.activeElement as HTMLElement | null;
       if (
         activeEl &&
-        container &&
-        container.contains(activeEl) &&
-        (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
+        !isImeProxyElement(activeEl) &&
+        (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA") &&
+        ((container && container.contains(activeEl)) ||
+          activeEl.dataset.draftInput === "true")
       ) {
         activeEl.blur();
       }
@@ -1204,6 +1508,118 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [viewMode, propColWidth, columnWidths]
   );
 
+  const loadedRowDocByPath = useMemo(() => {
+    const map = new Map<string, TresDocument>();
+    if (rowsBySheet) {
+      for (const list of Object.values(rowsBySheet)) {
+        for (const r of list) {
+          map.set(r.resPath, r.doc);
+        }
+      }
+    }
+    for (const r of rows) {
+      map.set(r.resPath, r.doc);
+    }
+    return map;
+  }, [rowsBySheet, rows]);
+
+  const resolveExternalDoc = useCallback(
+    (resPath: string): TresDocument | null | undefined => {
+      if (loadedRowDocByPath.has(resPath)) {
+        return loadedRowDocByPath.get(resPath);
+      }
+      if (
+        externalTresCache &&
+        Object.prototype.hasOwnProperty.call(externalTresCache, resPath)
+      ) {
+        return externalTresCache[resPath];
+      }
+      return undefined;
+    },
+    [loadedRowDocByPath, externalTresCache]
+  );
+
+  // Preload external .tres documents referenced by any currently flattened SubResource (both current & baseline)
+  useEffect(() => {
+    if (!onEnsureExternalTresLoaded) return;
+    const flattenedNames = Object.keys(flattenedFields).filter(
+      (k) => flattenedFields[k]
+    );
+    if (flattenedNames.length === 0) return;
+
+    const needed = new Set<string>();
+    const collectFromDoc = (doc: TresDocument) => {
+      for (const fname of flattenedNames) {
+        const prop = doc.resource.properties.find((p) => p.key === fname);
+        if (prop?.value.kind === "ext_resource") {
+          const extId = prop.value.id;
+          const ext = doc.extResources.find((e) => e.id === extId);
+          if (ext?.path) needed.add(ext.path);
+        }
+      }
+    };
+    for (const row of rows) {
+      collectFromDoc(row.doc);
+      collectFromDoc(row.baselineDoc);
+    }
+    if (needed.size > 0) {
+      onEnsureExternalTresLoaded(Array.from(needed));
+    }
+  }, [flattenedFields, rows, onEnsureExternalTresLoaded]);
+
+  const getFlattenedExtInfo = useCallback(
+    (row: LoadedTresRow, parentSubField: GdFieldDef) => {
+      const parentProp = row.doc.resource.properties.find(
+        (p) => p.key === parentSubField.name
+      );
+      if (parentProp?.value.kind !== "ext_resource") return null;
+      const extId = parentProp.value.id;
+      const ext = row.doc.extResources.find((e) => e.id === extId);
+      if (!ext) return null;
+      const resPath = ext.path;
+      const fileName = resPath.split("/").pop() || resPath;
+      const extDoc = resolveExternalDoc(resPath);
+      const matchedSheet = findMatchingSheetForTres(
+        resPath,
+        sheets ?? [],
+        rowsBySheet ?? {},
+        index,
+        extDoc
+      );
+      return { extId, resPath, fileName, extDoc, matchedSheet };
+    },
+    [resolveExternalDoc, sheets, rowsBySheet, index]
+  );
+
+  const isLockedExtSubCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      if (!item.parentSubField) return false;
+      const parentProp = row.doc.resource.properties.find(
+        (p) => p.key === item.parentSubField!.name
+      );
+      return parentProp?.value.kind === "ext_resource";
+    },
+    []
+  );
+
+  const isCellReadOnly = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      return item.field.kind === "readonly" || isLockedExtSubCell(row, item);
+    },
+    [isLockedExtSubCell]
+  );
+
+  const getCellDoc = useCallback(
+    (row: LoadedTresRow, item: FieldItem): TresDocument => {
+      if (item.parentSubField) {
+        const extInfo = getFlattenedExtInfo(row, item.parentSubField);
+        if (extInfo?.extDoc) return extInfo.extDoc;
+      }
+      return row.doc;
+    },
+    [getFlattenedExtInfo]
+  );
+
   const getCellValue = useCallback(
     (row: LoadedTresRow, item: FieldItem): TresValue | undefined => {
       if (item.parentSubField) {
@@ -1215,12 +1631,95 @@ export const DataGrid: React.FC<DataGridProps> = ({
           const sub = row.doc.subResources.find((s) => s.id === subId);
           return sub?.properties.find((p) => p.key === item.field.name)?.value;
         }
+        if (parentProp?.value.kind === "ext_resource") {
+          const extInfo = getFlattenedExtInfo(row, item.parentSubField);
+          return extInfo?.extDoc?.resource.properties.find(
+            (p) => p.key === item.field.name
+          )?.value;
+        }
         return undefined;
       }
       return row.doc.resource.properties.find((p) => p.key === item.field.name)
         ?.value;
     },
-    []
+    [getFlattenedExtInfo]
+  );
+
+  const isFieldItemDirtyForRow = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      if (item.parentSubField) {
+        if (!row.dirtyFields.includes(item.parentSubField.name)) return false;
+        const currParentProp = row.doc.resource.properties.find(
+          (p) => p.key === item.parentSubField!.name
+        );
+        const currSubId =
+          currParentProp?.value.kind === "sub_resource"
+            ? currParentProp.value.id
+            : undefined;
+        const snap = currSubId
+          ? extInlineBaselines?.[
+              `${row.resPath}::${item.parentSubField.name}::${currSubId}`
+            ]
+          : undefined;
+        return isFlattenedSubFieldDirty(
+          row.baselineDoc,
+          row.doc,
+          item.parentSubField,
+          item.field,
+          index,
+          {
+            resolveExternalDoc,
+            convertedFromExtDoc: snap?.doc ?? null,
+          }
+        );
+      }
+      return row.dirtyFields.includes(item.field.name);
+    },
+    [index, extInlineBaselines, resolveExternalDoc]
+  );
+
+  const handleConvertExtToInline = useCallback(
+    (row: LoadedTresRow, parentSubField: GdFieldDef) => {
+      const extInfo = getFlattenedExtInfo(row, parentSubField);
+      if (!extInfo) return;
+      if (!extInfo.extDoc) {
+        onNotify(`无法读取外部资源 ${extInfo.fileName}，暂不能转为内联`, true);
+        return;
+      }
+      setCopiedSource(null);
+      setEditingCell(null);
+      const draft = cloneTresDocument(row.doc);
+      const created = inlineExternalTresAsSubResource(
+        draft,
+        extInfo.extDoc,
+        parentSubField.resourceType,
+        index
+      );
+      if (!created) {
+        onNotify(`转换 ${extInfo.fileName} 为内联失败`, true);
+        return;
+      }
+      onRecordExtInlineBaseline?.(
+        row.resPath,
+        parentSubField.name,
+        created.id,
+        extInfo.resPath,
+        extInfo.extDoc
+      );
+      setPropertyInList(draft.resource.properties, parentSubField.name, {
+        kind: "sub_resource",
+        id: created.id,
+      });
+      onUpdateRowDoc(row.resPath, draft, parentSubField.name);
+      onNotify(`已将 ${extInfo.fileName} 转为内联（Ctrl+Z 可撤销）`);
+    },
+    [
+      getFlattenedExtInfo,
+      index,
+      onNotify,
+      onRecordExtInlineBaseline,
+      onUpdateRowDoc,
+    ]
   );
 
   const isDrawerSubResourceCell = useCallback(
@@ -1248,9 +1747,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [getCellValue, index]
   );
 
-  const isSpaceTriggerPopoverCell = useCallback(
+  const isExtResourcePickerCell = useCallback(
     (row: LoadedTresRow, item: FieldItem): boolean => {
-      if (isSpaceTriggerPopoverField(item.field)) return true;
+      if (item.field.kind === "ext_resource" || item.field.kind === "file") {
+        return true;
+      }
       if (item.field.kind === "sub_resource") {
         return (
           resolveSingleSubResourceCellMode(
@@ -1266,6 +1767,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [getCellValue, index]
   );
 
+  const isSpaceTriggerPopoverCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem): boolean => {
+      if (isSpaceTriggerPopoverField(item.field)) return true;
+      return isExtResourcePickerCell(row, item);
+    },
+    [isExtResourcePickerCell]
+  );
+
   const clearSelection = useCallback(() => {
     setSelectedCell(null);
     setSelectionAnchor(null);
@@ -1276,6 +1785,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
   const selectCell = useCallback(
     (row: LoadedTresRow, item: FieldItem, opts?: { preserveDrawer?: boolean }) => {
+      cancelLocatedHighlight();
       const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
       const key = cellKeyOf(row.resPath, item.key);
       setSelectedCell((prev) =>
@@ -1297,7 +1807,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         onSelectNonSubResource();
       }
     },
-    [isDrawerSubResourceCell, onSelectNonSubResource]
+    [cancelLocatedHighlight, isDrawerSubResourceCell, onSelectNonSubResource]
   );
 
   const requestEditCell = useCallback(
@@ -1307,6 +1817,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       mode: "edit" | "replace" | "trigger" = "edit",
       initialDraft?: string
     ) => {
+      if (isLockedExtSubCell(row, item)) return;
+      clearHoldExpandedTarget();
       const coord: CellCoord = { rowResPath: row.resPath, fieldKey: item.key };
       const key = cellKeyOf(row.resPath, item.key);
       setSelectedCell(coord);
@@ -1323,8 +1835,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
         initialDraft,
         token: ++editTokenRef.current,
       });
+      if (
+        (mode === "edit" || mode === "replace") &&
+        isMultilineStringField(item.field)
+      ) {
+        window.requestAnimationFrame(() => {
+          scrollCellIntoView(coord, true);
+        });
+      }
     },
-    []
+    [clearHoldExpandedTarget, isLockedExtSubCell, scrollCellIntoView]
   );
 
   const moveSelection = useCallback(
@@ -1366,8 +1886,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
         nf < visibleFieldItems.length
       ) {
         const candidateItem = visibleFieldItems[nf];
-        if (!skipReadonly || candidateItem.field.kind !== "readonly") {
-          const nextRow = rows[nr];
+        const nextRow = rows[nr];
+        if (!skipReadonly || !isCellReadOnly(nextRow, candidateItem)) {
           const nextCoord: CellCoord = {
             rowResPath: nextRow.resPath,
             fieldKey: candidateItem.key,
@@ -1425,6 +1945,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       selectionCursor,
       selectedCell,
       blurGridControlFocus,
+      isCellReadOnly,
       isDrawerSubResourceCell,
       onSelectNonSubResource,
       scrollCellIntoView,
@@ -1459,7 +1980,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
   );
 
   const handleCellChange = useCallback(
-    (row: LoadedTresRow, item: FieldItem, updater: CellValueUpdater) => {
+    (
+      row: LoadedTresRow,
+      item: FieldItem,
+      updater: CellValueUpdater,
+      options?: CellUpdateHistoryOptions
+    ) => {
+      if (isLockedExtSubCell(row, item)) return;
       setCopiedSource(null);
       const draft = cloneTresDocument(row.doc);
       if (item.parentSubField) {
@@ -1489,15 +2016,15 @@ export const DataGrid: React.FC<DataGridProps> = ({
         const nextVal =
           typeof updater === "function" ? updater(draft) : updater;
         setPropertyInList(sub.properties, item.field.name, nextVal);
-        onUpdateRowDoc(row.resPath, draft, parentName);
+        onUpdateRowDoc(row.resPath, draft, parentName, options);
       } else {
         const nextVal =
           typeof updater === "function" ? updater(draft) : updater;
         setPropertyInList(draft.resource.properties, item.field.name, nextVal);
-        onUpdateRowDoc(row.resPath, draft, item.field.name);
+        onUpdateRowDoc(row.resPath, draft, item.field.name, options);
       }
     },
-    [index, onUpdateRowDoc]
+    [index, isLockedExtSubCell, onUpdateRowDoc]
   );
 
   const handleMutateRowDoc = useCallback(
@@ -1506,19 +2033,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
       item: FieldItem,
       mutator: (draft: TresDocument) => void
     ) => {
+      if (isLockedExtSubCell(row, item)) return;
       setCopiedSource(null);
       const draft = cloneTresDocument(row.doc);
       mutator(draft);
       const dirtyKey = item.parentSubField?.name ?? item.field.name;
       onUpdateRowDoc(row.resPath, draft, dirtyKey);
     },
-    [onUpdateRowDoc]
+    [isLockedExtSubCell, onUpdateRowDoc]
   );
 
   // Shared cell actions used by both keyboard shortcuts and data cell context menu
   const performEditCell = useCallback(
     (row: LoadedTresRow, item: FieldItem) => {
-      if (item.field.kind === "readonly") return;
+      if (isCellReadOnly(row, item)) return;
       if (item.field.kind === "bool") {
         const curVal = getCellValue(row, item) ?? item.field.defaultValue;
         const curBool = curVal?.kind === "bool" ? curVal.value : false;
@@ -1545,6 +2073,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [
       getCellValue,
       handleCellChange,
+      isCellReadOnly,
       isDrawerSubResourceCell,
       isSpaceTriggerPopoverCell,
       onOpenSubResourceDrawer,
@@ -1552,19 +2081,59 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
-  const performCopySelection = useCallback(
-    (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
+  const writeSelectionToClipboard = useCallback(
+    (
+      effectiveSelectedKeys: Set<string>,
+      effectiveFocus: CellCoord,
+      options?: {
+        actionLabel?: "复制" | "剪切";
+        highlightSource?: boolean;
+        silent?: boolean;
+      }
+    ): {
+      handled: boolean;
+      copied: boolean;
+      isSingle: boolean;
+      rowCount: number;
+      colCount: number;
+      validCopied: number;
+      totalSubResources: number;
+      focusRow?: LoadedTresRow;
+      focusItem?: FieldItem;
+    } => {
+      const actionLabel = options?.actionLabel ?? "复制";
+      const highlightSource = options?.highlightSource ?? true;
+      const silent = options?.silent ?? false;
+
       const analysis = analyzeRectangularSelection(
         effectiveSelectedKeys,
         rowResPaths,
         visibleFieldKeys,
         viewMode
       );
-      if (!analysis) return false;
+      if (!analysis) {
+        return {
+          handled: false,
+          copied: false,
+          isSingle: false,
+          rowCount: 0,
+          colCount: 0,
+          validCopied: 0,
+          totalSubResources: 0,
+        };
+      }
 
       if (!analysis.isRectangular) {
-        onNotify("请复制单个单元格或连续矩形区域", true);
-        return true;
+        onNotify(`请${actionLabel}单个单元格或连续矩形区域`, true);
+        return {
+          handled: true,
+          copied: false,
+          isSingle: false,
+          rowCount: analysis.rowCount,
+          colCount: analysis.colCount,
+          validCopied: 0,
+          totalSubResources: 0,
+        };
       }
 
       const matrix: (CellClipboardEntry | null)[][] = [];
@@ -1587,7 +2156,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           }
           const val = getCellValue(srcRow, srcItem);
           const entry = copyCellToClipboard(
-            srcRow.doc,
+            getCellDoc(srcRow, srcItem),
             srcItem.field,
             val,
             index,
@@ -1602,7 +2171,17 @@ export const DataGrid: React.FC<DataGridProps> = ({
         matrix.push(rowEntries);
       }
 
-      if (validCopied === 0) return false;
+      if (validCopied === 0) {
+        return {
+          handled: false,
+          copied: false,
+          isSingle: false,
+          rowCount: analysis.rowCount,
+          colCount: analysis.colCount,
+          validCopied: 0,
+          totalSubResources: 0,
+        };
+      }
 
       const isSingle = analysis.rowCount === 1 && analysis.colCount === 1;
       const singleEntry = isSingle ? matrix[0]?.[0] ?? undefined : undefined;
@@ -1613,33 +2192,49 @@ export const DataGrid: React.FC<DataGridProps> = ({
         singleEntry,
       };
 
-      setCopiedSource({
-        keys: new Set(effectiveSelectedKeys),
-        flashToken: ++editTokenRef.current,
-      });
+      if (highlightSource) {
+        setCopiedSource({
+          keys: new Set(effectiveSelectedKeys),
+          flashToken: ++editTokenRef.current,
+        });
+      }
 
       const focusRow = rows.find((r) => r.resPath === effectiveFocus.rowResPath);
       const focusItem = visibleFieldItems.find(
         (f) => f.key === effectiveFocus.fieldKey
       );
 
-      if (isSingle && singleEntry && focusRow && focusItem) {
-        if (totalSubResources > 0) {
-          onNotify(
-            `已深拷贝 ${focusRow.fileName}.${focusItem.field.name}（含 ${totalSubResources} 个内联 SubResource）`
-          );
+      if (!silent) {
+        if (isSingle && singleEntry && focusRow && focusItem) {
+          if (totalSubResources > 0) {
+            onNotify(
+              `已深拷贝 ${focusRow.fileName}.${focusItem.field.name}（含 ${totalSubResources} 个内联 SubResource）`
+            );
+          } else {
+            onNotify(`已复制单元格 ${focusItem.field.name}`);
+          }
         } else {
-          onNotify(`已复制单元格 ${focusItem.field.name}`);
+          onNotify(
+            `已复制 ${analysis.rowCount}×${analysis.colCount} 区域（${validCopied} 格）`
+          );
         }
-      } else {
-        onNotify(
-          `已复制 ${analysis.rowCount}×${analysis.colCount} 区域（${validCopied} 格）`
-        );
       }
-      return true;
+
+      return {
+        handled: true,
+        copied: true,
+        isSingle,
+        rowCount: analysis.rowCount,
+        colCount: analysis.colCount,
+        validCopied,
+        totalSubResources,
+        focusRow,
+        focusItem,
+      };
     },
     [
       activeClipboardRef,
+      getCellDoc,
       getCellValue,
       index,
       onNotify,
@@ -1651,18 +2246,34 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
+  const performCopySelection = useCallback(
+    (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
+      return writeSelectionToClipboard(effectiveSelectedKeys, effectiveFocus, {
+        actionLabel: "复制",
+        highlightSource: true,
+        silent: false,
+      }).handled;
+    },
+    [writeSelectionToClipboard]
+  );
+
   const performPasteSelection = useCallback(
     (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
       const clip = activeClipboardRef.current;
       if (!clip) return false;
 
       const docsByResPath = new Map<string, TresDocument>();
-      for (const r of rows) docsByResPath.set(r.resPath, r.doc);
+      const rowByResPath = new Map<string, LoadedTresRow>();
+      for (const r of rows) {
+        docsByResPath.set(r.resPath, r.doc);
+        rowByResPath.set(r.resPath, r);
+      }
       const fieldByKey = new Map<string, FieldItem>();
       for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
 
       const targets: BatchPasteTargetCell[] = [];
       const pastedKeys = new Set<string>();
+      let lockedSkippedCount = 0;
       const isSingleBroadcast =
         clip.rowCount === 1 && clip.colCount === 1 && !!clip.singleEntry;
 
@@ -1673,8 +2284,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
         for (const key of effectiveSelectedKeys) {
           const parsed = parseCellKey(key);
           if (!parsed) continue;
+          const targetRow = rowByResPath.get(parsed.rowResPath);
           const targetItem = fieldByKey.get(parsed.fieldKey);
-          if (!targetItem || !docsByResPath.has(parsed.rowResPath)) continue;
+          if (!targetItem || !targetRow) continue;
+          if (isLockedExtSubCell(targetRow, targetItem)) {
+            lockedSkippedCount++;
+            continue;
+          }
           targets.push({
             rowResPath: parsed.rowResPath,
             field: targetItem.field,
@@ -1721,6 +2337,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
           const targetRow = rows[rowIdx];
           const targetItem = visibleFieldItems[fieldIdx];
           if (!targetRow || !targetItem) continue;
+          if (isLockedExtSubCell(targetRow, targetItem)) {
+            lockedSkippedCount++;
+            continue;
+          }
           const coord: CellCoord = {
             rowResPath: targetRow.resPath,
             fieldKey: targetItem.key,
@@ -1737,9 +2357,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
         }
       }
 
-      if (targets.length === 0) return false;
+      if (targets.length === 0) {
+        if (lockedSkippedCount > 0) {
+          onNotify("该子字段属于只读外部资源，请先转为内联后再编辑", true);
+          return true;
+        }
+        return false;
+      }
 
       const result = executeBatchPaste(docsByResPath, targets, index);
+      const totalSkipped = result.skippedCount + lockedSkippedCount;
 
       if (result.updates.length > 0) {
         if (onBatchUpdateRowDocs) {
@@ -1776,7 +2403,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         (f) => f.key === effectiveFocus.fieldKey
       );
 
-      if (targets.length === 1 && focusRow && focusItem) {
+      if (targets.length === 1 && lockedSkippedCount === 0 && focusRow && focusItem) {
         if (result.pastedCount === 1) {
           if (result.clonedSubResourceCount > 0) {
             onNotify(
@@ -1792,15 +2419,17 @@ export const DataGrid: React.FC<DataGridProps> = ({
           );
         }
       } else {
-        if (result.pastedCount > 0 && result.skippedCount > 0) {
+        if (result.pastedCount > 0 && totalSkipped > 0) {
           onNotify(
-            `已粘贴 ${result.pastedCount} 格，跳过 ${result.skippedCount} 格（类型不匹配）`
+            lockedSkippedCount > 0 && result.skippedCount === 0
+              ? `已粘贴 ${result.pastedCount} 格，跳过 ${lockedSkippedCount} 格（只读外部资源）`
+              : `已粘贴 ${result.pastedCount} 格，跳过 ${totalSkipped} 格`
           );
         } else if (result.pastedCount > 0) {
           onNotify(`已粘贴 ${result.pastedCount} 格`);
-        } else if (result.skippedCount > 0) {
+        } else if (totalSkipped > 0) {
           onNotify(
-            `已粘贴 0 格，跳过 ${result.skippedCount} 格（类型不匹配）`,
+            `已粘贴 0 格，跳过 ${totalSkipped} 格（类型不匹配或只读）`,
             true
           );
         }
@@ -1811,6 +2440,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       activeClipboardRef,
       copiedSource,
       index,
+      isLockedExtSubCell,
       onBatchUpdateRowDocs,
       onNotify,
       onUpdateRowDoc,
@@ -1822,19 +2452,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
-  const performResetSelection = useCallback(
-    (effectiveSelectedKeys: Set<string>) => {
+  const performClearSelection = useCallback(
+    (effectiveSelectedKeys: Set<string>, opts?: { silent?: boolean }) => {
       const docsByResPath = new Map<string, TresDocument>();
-      for (const r of rows) docsByResPath.set(r.resPath, r.doc);
+      const rowByResPath = new Map<string, LoadedTresRow>();
+      for (const r of rows) {
+        docsByResPath.set(r.resPath, r.doc);
+        rowByResPath.set(r.resPath, r);
+      }
       const fieldByKey = new Map<string, FieldItem>();
       for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
 
       const targets: BatchResetTargetCell[] = [];
+      let lockedSkippedCount = 0;
       for (const key of effectiveSelectedKeys) {
         const parsed = parseCellKey(key);
         if (!parsed) continue;
+        const targetRow = rowByResPath.get(parsed.rowResPath);
         const targetItem = fieldByKey.get(parsed.fieldKey);
-        if (!targetItem || !docsByResPath.has(parsed.rowResPath)) continue;
+        if (!targetItem || !targetRow) continue;
+        if (isLockedExtSubCell(targetRow, targetItem)) {
+          lockedSkippedCount++;
+          continue;
+        }
         targets.push({
           rowResPath: parsed.rowResPath,
           field: targetItem.field,
@@ -1842,7 +2482,163 @@ export const DataGrid: React.FC<DataGridProps> = ({
         });
       }
 
-      if (targets.length === 0) return;
+      if (targets.length === 0) {
+        if (lockedSkippedCount > 0 && !opts?.silent) {
+          onNotify("只读外部资源子字段不可清空，请先转为内联", true);
+        }
+        return null;
+      }
+
+      const result = executeBatchClear(docsByResPath, targets, index);
+      if (result.updates.length > 0) {
+        if (onBatchUpdateRowDocs) {
+          onBatchUpdateRowDocs(result.updates);
+        } else {
+          for (const upd of result.updates) {
+            onUpdateRowDoc(
+              upd.rowResPath,
+              upd.nextDoc,
+              upd.dirtyFieldNames[0] ?? ""
+            );
+          }
+        }
+        if (copiedSource) {
+          for (const k of effectiveSelectedKeys) {
+            if (copiedSource.keys.has(k)) {
+              setCopiedSource(null);
+              break;
+            }
+          }
+        }
+      }
+
+      if (!opts?.silent) {
+        if (result.clearedCount > 0) {
+          onNotify(
+            result.clearedCount === 1
+              ? "已清空单元格"
+              : `已清空 ${result.clearedCount} 个单元格`
+          );
+        } else if (result.alreadyClearedCount > 0 && result.skippedCount === 0) {
+          onNotify("所选单元格已是空值或默认值");
+        } else if (result.skippedCount > 0 && result.alreadyClearedCount === 0) {
+          onNotify("所选单元格不支持清空", true);
+        } else if (result.alreadyClearedCount > 0 && result.skippedCount > 0) {
+          onNotify("所选单元格已是空值/默认值或不支持清空");
+        }
+      }
+
+      return result;
+    },
+    [
+      copiedSource,
+      index,
+      isLockedExtSubCell,
+      onBatchUpdateRowDocs,
+      onNotify,
+      onUpdateRowDoc,
+      rows,
+      visibleFieldItems,
+    ]
+  );
+
+  const performCutSelection = useCallback(
+    (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
+      const rowByResPath = new Map(rows.map((r) => [r.resPath, r]));
+      const fieldByKey = new Map(visibleFieldItems.map((f) => [f.key, f]));
+      let totalCells = 0;
+      let lockedCells = 0;
+      for (const key of effectiveSelectedKeys) {
+        const parsed = parseCellKey(key);
+        if (!parsed) continue;
+        const r = rowByResPath.get(parsed.rowResPath);
+        const it = fieldByKey.get(parsed.fieldKey);
+        if (!r || !it) continue;
+        totalCells++;
+        if (isLockedExtSubCell(r, it)) lockedCells++;
+      }
+      if (totalCells > 0 && lockedCells === totalCells) {
+        onNotify("只读外部资源子字段不可剪切，请先转为内联", true);
+        return true;
+      }
+
+      const copyRes = writeSelectionToClipboard(
+        effectiveSelectedKeys,
+        effectiveFocus,
+        {
+          actionLabel: "剪切",
+          highlightSource: false,
+          silent: true,
+        }
+      );
+      if (!copyRes.copied) {
+        return copyRes.handled;
+      }
+
+      setCopiedSource(null);
+      performClearSelection(effectiveSelectedKeys, { silent: true });
+
+      if (copyRes.isSingle && copyRes.focusRow && copyRes.focusItem) {
+        if (copyRes.totalSubResources > 0) {
+          onNotify(
+            `已剪切 ${copyRes.focusRow.fileName}.${copyRes.focusItem.field.name}（含 ${copyRes.totalSubResources} 个内联 SubResource）`
+          );
+        } else {
+          onNotify(`已剪切单元格 ${copyRes.focusItem.field.name}`);
+        }
+      } else {
+        onNotify(
+          `已剪切 ${copyRes.rowCount}×${copyRes.colCount} 区域（${copyRes.validCopied} 格）`
+        );
+      }
+      return true;
+    },
+    [
+      isLockedExtSubCell,
+      onNotify,
+      performClearSelection,
+      rows,
+      visibleFieldItems,
+      writeSelectionToClipboard,
+    ]
+  );
+
+  const performResetSelection = useCallback(
+    (effectiveSelectedKeys: Set<string>) => {
+      const docsByResPath = new Map<string, TresDocument>();
+      const rowByResPath = new Map<string, LoadedTresRow>();
+      for (const r of rows) {
+        docsByResPath.set(r.resPath, r.doc);
+        rowByResPath.set(r.resPath, r);
+      }
+      const fieldByKey = new Map<string, FieldItem>();
+      for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
+
+      const targets: BatchResetTargetCell[] = [];
+      let lockedSkippedCount = 0;
+      for (const key of effectiveSelectedKeys) {
+        const parsed = parseCellKey(key);
+        if (!parsed) continue;
+        const targetRow = rowByResPath.get(parsed.rowResPath);
+        const targetItem = fieldByKey.get(parsed.fieldKey);
+        if (!targetItem || !targetRow) continue;
+        if (isLockedExtSubCell(targetRow, targetItem)) {
+          lockedSkippedCount++;
+          continue;
+        }
+        targets.push({
+          rowResPath: parsed.rowResPath,
+          field: targetItem.field,
+          parentSubField: targetItem.parentSubField,
+        });
+      }
+
+      if (targets.length === 0) {
+        if (lockedSkippedCount > 0) {
+          onNotify("只读外部资源子字段不可重置，请先转为内联", true);
+        }
+        return;
+      }
 
       const result = executeBatchReset(docsByResPath, targets, index);
       if (result.updates.length > 0) {
@@ -1884,6 +2680,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [
       copiedSource,
       index,
+      isLockedExtSubCell,
       onBatchUpdateRowDocs,
       onNotify,
       onUpdateRowDoc,
@@ -1891,6 +2688,111 @@ export const DataGrid: React.FC<DataGridProps> = ({
       visibleFieldItems,
     ]
   );
+
+  const syncImeProxyPosition = useCallback((coord: CellCoord) => {
+    const cellEl = cellRefs.current.get(
+      cellKeyOf(coord.rowResPath, coord.fieldKey)
+    );
+    if (!cellEl) return;
+    const rect = cellEl.getBoundingClientRect();
+    const left = Math.max(0, Math.round(rect.left + 6));
+    const top = Math.max(0, Math.round(rect.top + 4));
+    setImeProxyPos((prev) =>
+      prev.left === left && prev.top === top ? prev : { left, top }
+    );
+  }, []);
+
+  const imeArmedTarget = useMemo<{
+    row: LoadedTresRow;
+    item: FieldItem;
+  } | null>(() => {
+    if (
+      disableKeyboardScroll ||
+      !selectedCell ||
+      selectedCellKeys.size > 1 ||
+      editingCell ||
+      contextMenu ||
+      fieldContextMenu ||
+      groupContextMenu ||
+      cellContextMenu ||
+      editingAlias ||
+      editingGroupName
+    ) {
+      return null;
+    }
+    const row = rows.find((r) => r.resPath === selectedCell.rowResPath);
+    const item = visibleFieldItems.find((f) => f.key === selectedCell.fieldKey);
+    if (
+      !row ||
+      !item ||
+      !isDirectTypeEditableField(item.field) ||
+      isLockedExtSubCell(row, item)
+    ) {
+      return null;
+    }
+    return { row, item };
+  }, [
+    disableKeyboardScroll,
+    selectedCell,
+    selectedCellKeys.size,
+    editingCell,
+    contextMenu,
+    fieldContextMenu,
+    groupContextMenu,
+    cellContextMenu,
+    editingAlias,
+    editingGroupName,
+    rows,
+    visibleFieldItems,
+    isLockedExtSubCell,
+  ]);
+
+  // Keep a hidden IME proxy <input> focused at the selected direct-editable cell so Windows WebView2
+  // activates Chinese IME cleanly on the very first keystroke without dropping or leaking Latin letters.
+  useLayoutEffect(() => {
+    const proxy = imeProxyRef.current;
+    if (!proxy) return;
+
+    if (!imeArmedTarget) {
+      if (imeComposingRef.current) {
+        imeComposingRef.current = false;
+        imeAbortOnNextEndRef.current = false;
+        setImePreview(null);
+      }
+      if (proxy.value) proxy.value = "";
+      if (document.activeElement === proxy) {
+        proxy.blur();
+      }
+      return;
+    }
+
+    const hasOpenPopover = Boolean(
+      document.querySelector(
+        '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [data-popover-open="true"]'
+      )
+    );
+    if (hasOpenPopover) return;
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isExternalFocusable =
+      activeEl !== null &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      activeEl !== proxy &&
+      !scrollContainerRef.current?.contains(activeEl);
+    if (isExternalFocusable) return;
+
+    syncImeProxyPosition({
+      rowResPath: imeArmedTarget.row.resPath,
+      fieldKey: imeArmedTarget.item.key,
+    });
+    if (!imeComposingRef.current && proxy.value) {
+      proxy.value = "";
+    }
+    if (document.activeElement !== proxy) {
+      proxy.focus({ preventScroll: true });
+    }
+  }, [imeArmedTarget, viewMode, syncImeProxyPosition]);
 
   // Unified Selected-state keyboard workflow:
   // - Escape chain (context menus / alias editing -> Editing -> Copied source highlight -> Selection -> falls through to App)
@@ -1903,6 +2805,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (disableKeyboardScroll) return;
+      if (
+        imeComposingRef.current ||
+        e.isComposing ||
+        e.key === "Process" ||
+        e.keyCode === 229
+      ) {
+        return;
+      }
 
       // 1. Escape handling (before App-level Escape)
       if (e.key === "Escape") {
@@ -1976,20 +2886,23 @@ export const DataGrid: React.FC<DataGridProps> = ({
       if (hasOpenPopover) return;
 
       // Never hijack keyboard when a text input / textarea / select is focused (Editing mode, search bar, or drawer)
+      // Exclude our hidden IME proxy input so Selected-state navigation & shortcuts keep working seamlessly.
       const activeEl = document.activeElement as HTMLElement | null;
+      const activeIsImeProxy = isImeProxyElement(activeEl);
       const activeTag = (activeEl?.tagName ?? "").toUpperCase();
       const activeInputType =
         activeTag === "INPUT"
           ? ((activeEl as HTMLInputElement).type || "").toLowerCase()
           : "";
       const isTextInputFocused =
-        activeTag === "TEXTAREA" ||
-        activeTag === "SELECT" ||
-        Boolean(activeEl?.isContentEditable) ||
-        (activeTag === "INPUT" &&
-          activeInputType !== "checkbox" &&
-          activeInputType !== "button" &&
-          activeInputType !== "color");
+        !activeIsImeProxy &&
+        (activeTag === "TEXTAREA" ||
+          activeTag === "SELECT" ||
+          Boolean(activeEl?.isContentEditable) ||
+          (activeTag === "INPUT" &&
+            activeInputType !== "checkbox" &&
+            activeInputType !== "button" &&
+            activeInputType !== "color"));
 
       if (isTextInputFocused) return;
       if (
@@ -2019,11 +2932,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       const isMod = e.ctrlKey || e.metaKey;
 
-      // 2. Single-cell & Rectangular-block Ctrl+C / Batch Ctrl+V
+      // 2. Single-cell & Rectangular-block Ctrl+C / Ctrl+X / Batch Ctrl+V
       if (isMod && !e.altKey) {
         const lowerKey = e.key.toLowerCase();
         if (lowerKey === "c") {
           if (performCopySelection(effectiveSelectedKeys, effectiveFocus)) {
+            e.preventDefault();
+          }
+          return;
+        }
+
+        if (lowerKey === "x") {
+          if (performCutSelection(effectiveSelectedKeys, effectiveFocus)) {
             e.preventDefault();
           }
           return;
@@ -2074,22 +2994,50 @@ export const DataGrid: React.FC<DataGridProps> = ({
         return;
       }
 
-      // 5. Enter / Shift+Enter: on Boolean focus cell, Enter toggles checkbox directly; otherwise move down / up
+      // 5. Enter / Shift+Enter: on Boolean toggles checkbox; on @export_multiline enters in-cell textarea editing; on ExtResource/File opens picker; otherwise move down / up
       if (e.key === "Enter") {
         e.preventDefault();
-        if (!e.shiftKey && item.field.kind === "bool") {
+        const isLocked = isLockedExtSubCell(row, item);
+        if (!e.shiftKey && !isLocked && item.field.kind === "bool") {
           const curVal = getCellValue(row, item) ?? item.field.defaultValue;
           const curBool = curVal?.kind === "bool" ? curVal.value : false;
           handleCellChange(row, item, { kind: "bool", value: !curBool });
+          return;
+        }
+        if (
+          !e.shiftKey &&
+          !isLocked &&
+          effectiveSelectedKeys.size <= 1 &&
+          (item.field.kind === "String" || item.field.kind === "StringName") &&
+          item.field.multiline
+        ) {
+          requestEditCell(row, item, "edit");
+          return;
+        }
+        if (
+          !e.shiftKey &&
+          !isLocked &&
+          effectiveSelectedKeys.size <= 1 &&
+          isExtResourcePickerCell(row, item)
+        ) {
+          requestEditCell(row, item, "trigger");
           return;
         }
         moveSelection(effectiveFocus, e.shiftKey ? "up" : "down", false);
         return;
       }
 
+      // 5b. Delete: type-safe clear / reset across selected cells (single or multi-selection, atomic Undo/Redo)
+      if (e.key === "Delete") {
+        e.preventDefault();
+        performClearSelection(effectiveSelectedKeys);
+        return;
+      }
+
       // 6. F2: enter Editing mode keeping original value with caret at end
       if (e.key === "F2") {
         e.preventDefault();
+        if (isLockedExtSubCell(row, item)) return;
         if (
           isDirectTypeEditableField(item.field) ||
           isCompositeFocusableField(item.field)
@@ -2106,6 +3054,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       // 7. Space: toggle bool / open enum or resource picker / open drawer
       if (e.key === " ") {
+        if (isLockedExtSubCell(row, item)) {
+          e.preventDefault();
+          return;
+        }
         if (item.field.kind === "bool") {
           e.preventDefault();
           const curVal = getCellValue(row, item) ?? item.field.defaultValue;
@@ -2124,16 +3076,23 @@ export const DataGrid: React.FC<DataGridProps> = ({
           onOpenSubResourceDrawer(row.resPath, dirtyKey);
           return;
         }
+        if (activeIsImeProxy) {
+          e.preventDefault();
+        }
         return;
       }
 
       // 8. Direct printable character overwrite on int / float / String / StringName
       if (
         !e.isComposing &&
+        e.key !== "Process" &&
+        e.keyCode !== 229 &&
         e.key.length === 1 &&
-        isDirectTypeEditableField(item.field)
+        isDirectTypeEditableField(item.field) &&
+        !isLockedExtSubCell(row, item)
       ) {
         e.preventDefault();
+        if (imeProxyRef.current) imeProxyRef.current.value = "";
         requestEditCell(row, item, "replace", e.key);
       }
     };
@@ -2159,21 +3118,65 @@ export const DataGrid: React.FC<DataGridProps> = ({
     getCellValue,
     handleCellChange,
     isDrawerSubResourceCell,
+    isExtResourcePickerCell,
+    isLockedExtSubCell,
     isSpaceTriggerPopoverCell,
     moveSelection,
     requestEditCell,
     onOpenSubResourceDrawer,
+    performClearSelection,
     performCopySelection,
+    performCutSelection,
     performPasteSelection,
   ]);
 
-  const handleGridMouseDownCapture = useCallback((e: React.MouseEvent) => {
-    if (e.button !== 0) return;
-    if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-    if (!modifierReleaseCleanupRef.current && !dragSelectCleanupRef.current) {
-      clickSuppressionRef.current.onPlainMouseDown(e.detail);
-    }
-  }, []);
+  const handleGridMouseDownCapture = useCallback(
+    (e: React.MouseEvent) => {
+      if (imeComposingRef.current) {
+        imeAbortOnNextEndRef.current = true;
+        imeComposingRef.current = false;
+        setImePreview(null);
+        if (imeProxyRef.current) imeProxyRef.current.value = "";
+      }
+      if (e.button !== 0) return;
+
+      // Prevent layout-shift misclick: when exiting a temporarily-expanded @export_multiline
+      // editor via mouse click anywhere outside its textarea, hold the row height steady until
+      // after mouseup/click finishes selecting the target cell below.
+      if (
+        editingCell &&
+        (editingCell.mode === "edit" || editingCell.mode === "replace")
+      ) {
+        const editingItem = visibleFieldItems.find(
+          (f) => f.key === editingCell.fieldKey
+        );
+        if (
+          editingItem &&
+          isMultilineStringField(editingItem.field) &&
+          !isMultilineFieldExpanded(editingItem.key)
+        ) {
+          const targetEl = e.target as HTMLElement | null;
+          if (!targetEl?.closest('textarea[data-multiline-inline="true"]')) {
+            armHoldExpandedTarget({
+              rowResPath: editingCell.rowResPath,
+              fieldKey: editingCell.fieldKey,
+            });
+          }
+        }
+      }
+
+      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+      if (!modifierReleaseCleanupRef.current && !dragSelectCleanupRef.current) {
+        clickSuppressionRef.current.onPlainMouseDown(e.detail);
+      }
+    },
+    [
+      armHoldExpandedTarget,
+      editingCell,
+      isMultilineFieldExpanded,
+      visibleFieldItems,
+    ]
+  );
 
   const handleGridClickCapture = useCallback((e: React.MouseEvent) => {
     const targetEl = e.target as HTMLElement | null;
@@ -2199,6 +3202,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       item: FieldItem
     ) => {
       if (e.button !== 0) return;
+      cancelLocatedHighlight();
       if (
         contextMenu ||
         fieldContextMenu ||
@@ -2220,6 +3224,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       // Inside an active text editor for this cell, let native cursor/text-selection work
       if (isCurrentlyEditingThisCell && targetEl?.closest("input, textarea")) {
+        return;
+      }
+
+      // Let native scrollbar dragging work inside expanded @export_multiline cells without starting box-select
+      const multilineScrollEl = targetEl?.closest(
+        '[data-multiline-scroll="true"]'
+      ) as HTMLElement | null;
+      if (
+        multilineScrollEl &&
+        multilineScrollEl.scrollHeight > multilineScrollEl.clientHeight &&
+        e.clientX >=
+          multilineScrollEl.getBoundingClientRect().left +
+            multilineScrollEl.clientWidth
+      ) {
         return;
       }
 
@@ -2387,6 +3405,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       applySelectionState,
       armModifierClickSuppression,
       blurGridControlFocus,
+      cancelLocatedHighlight,
+      isCellReadOnly,
       isDrawerSubResourceCell,
       onSelectNonSubResource,
     ]
@@ -2399,6 +3419,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
   ) => {
     e.stopPropagation();
     if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      activeEl !== imeProxyRef.current &&
+      !scrollContainerRef.current?.contains(activeEl)
+    ) {
+      activeEl.blur();
+    }
     selectCell(row, item);
   };
 
@@ -2409,16 +3437,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
   ) => {
     e.stopPropagation();
     if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if (isLockedExtSubCell(row, item)) return;
     if (
       isDirectTypeEditableField(item.field) ||
       isCompositeFocusableField(item.field)
     ) {
       requestEditCell(row, item, "edit");
+    } else if (isExtResourcePickerCell(row, item)) {
+      requestEditCell(row, item, "trigger");
     }
   };
 
   const handleBlankAreaClick = () => {
     clearSelection();
+    cancelLocatedHighlight();
     setEditingAlias(null);
     setEditingGroupName(null);
     if (document.activeElement instanceof HTMLElement) {
@@ -2610,8 +3642,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   // Render the single-line field header content (Alias + optional rawName on left, inline right-aligned Type on right!)
   const renderFieldLabelSingleLine = (
     item: FieldItem,
-    canFlatten: boolean,
-    isFirstFlattenedChild: boolean
+    canFlatten: boolean
   ) => {
     const alias = getAlias(item.field);
     const isEditing = editingAlias?.fieldKey === item.key;
@@ -2669,7 +3700,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           )}
         </div>
 
-        {/* Right: Single-line Right-Aligned Type Tag + optional Flatten Icon */}
+        {/* Right: Single-line Right-Aligned Type Tag + optional Flatten / Multiline Expand Icon */}
         <div className="flex items-center gap-1 shrink-0 max-w-[44%]">
           {displaySettings.showFieldType && (
             <span className="text-[0.83em] font-mono text-[#6b6b76] truncate text-right">
@@ -2683,6 +3714,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
               data-tooltip="将该 SubResource 属性打平展开"
               onClick={(e) => {
                 e.stopPropagation();
+                onExpandGroup?.(
+                  buildFlattenedSubResourceGroupKey(sheetId, item.field)
+                );
                 setFlattenedFields((p) => ({
                   ...p,
                   [item.field.name]: true,
@@ -2694,22 +3728,31 @@ export const DataGrid: React.FC<DataGridProps> = ({
             </button>
           )}
 
-          {isFirstFlattenedChild && item.parentSubField && (
-            <button
-              type="button"
-              data-tooltip="收起打平的子属性"
-              onClick={(e) => {
-                e.stopPropagation();
-                setFlattenedFields((p) => ({
-                  ...p,
-                  [item.parentSubField!.name]: false,
-                }));
-              }}
-              className="p-0.5 rounded text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
-            >
-              <Columns3 className="w-3 h-3" />
-            </button>
-          )}
+          {isMultilineStringField(item.field) && (() => {
+            const isExpanded = isMultilineFieldExpanded(item.key);
+            return (
+              <button
+                type="button"
+                data-no-cell-select="true"
+                data-tooltip={isExpanded ? "收起多行文本" : "展开多行文本"}
+                aria-label={isExpanded ? "收起多行文本" : "展开多行文本"}
+                aria-pressed={isExpanded}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleMultilineFieldExpanded(item.key);
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className={`p-0.5 rounded shrink-0 transition-colors cursor-pointer ${
+                  isExpanded
+                    ? "text-[#7ea1e8] bg-[#5c85d6]/15 hover:text-[#a5c0f5] hover:bg-[#5c85d6]/25"
+                    : "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2c2c34]"
+                }`}
+              >
+                <AlignLeft className="w-3 h-3" />
+              </button>
+            );
+          })()}
         </div>
       </div>
     );
@@ -2903,7 +3946,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
           isSingle &&
           !!targetRow &&
           !!targetItem &&
-          targetItem.field.kind !== "readonly";
+          !isCellReadOnly(targetRow, targetItem);
+        const allSelectedLocked = Array.from(effectiveSelectedKeys).every((k) => {
+          const parsed = parseCellKey(k);
+          if (!parsed) return false;
+          const r = rows.find((rr) => rr.resPath === parsed.rowResPath);
+          const it = visibleFieldItems.find((fi) => fi.key === parsed.fieldKey);
+          return Boolean(r && it && isLockedExtSubCell(r, it));
+        });
         const hasClipboard = Boolean(activeClipboardRef.current);
 
         return (
@@ -2932,11 +3982,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
               复制
             </ContextMenuItem>
             <ContextMenuItem
+              icon={<Scissors className="w-3 h-3" />}
+              shortcut="Ctrl+X"
+              disabled={allSelectedLocked}
+              onClick={() => {
+                if (!allSelectedLocked) {
+                  performCutSelection(effectiveSelectedKeys, effectiveFocus);
+                }
+                setCellContextMenu(null);
+              }}
+            >
+              剪切
+            </ContextMenuItem>
+            <ContextMenuItem
               icon={<ClipboardPaste className="w-3 h-3" />}
               shortcut="Ctrl+V"
-              disabled={!hasClipboard}
+              disabled={!hasClipboard || allSelectedLocked}
               onClick={() => {
-                if (hasClipboard) {
+                if (hasClipboard && !allSelectedLocked) {
                   performPasteSelection(effectiveSelectedKeys, effectiveFocus);
                 }
                 setCellContextMenu(null);
@@ -2946,9 +4009,25 @@ export const DataGrid: React.FC<DataGridProps> = ({
             </ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuItem
-              icon={<RotateCcw className="w-3 h-3" />}
+              icon={<Eraser className="w-3 h-3" />}
+              shortcut="Delete"
+              disabled={allSelectedLocked}
               onClick={() => {
-                performResetSelection(effectiveSelectedKeys);
+                if (!allSelectedLocked) {
+                  performClearSelection(effectiveSelectedKeys);
+                }
+                setCellContextMenu(null);
+              }}
+            >
+              清空
+            </ContextMenuItem>
+            <ContextMenuItem
+              icon={<RotateCcw className="w-3 h-3" />}
+              disabled={allSelectedLocked}
+              onClick={() => {
+                if (!allSelectedLocked) {
+                  performResetSelection(effectiveSelectedKeys);
+                }
                 setCellContextMenu(null);
               }}
             >
@@ -2996,6 +4075,205 @@ export const DataGrid: React.FC<DataGridProps> = ({
       }`}
     />
   );
+
+  const imeProxyInput = (
+    <input
+      ref={imeProxyRef}
+      type="text"
+      aria-hidden="true"
+      tabIndex={-1}
+      data-ime-proxy="true"
+      autoComplete="off"
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      style={{
+        position: "fixed",
+        left: imeProxyPos.left,
+        top: imeProxyPos.top,
+        width: 1,
+        height: 20,
+        opacity: 0,
+        pointerEvents: "none",
+        zIndex: -1,
+        padding: 0,
+        margin: 0,
+        border: 0,
+      }}
+      onCompositionStart={() => {
+        if (!imeArmedTarget) return;
+        imeAbortOnNextEndRef.current = false;
+        imeComposingRef.current = true;
+        syncImeProxyPosition({
+          rowResPath: imeArmedTarget.row.resPath,
+          fieldKey: imeArmedTarget.item.key,
+        });
+        setImePreview({
+          rowResPath: imeArmedTarget.row.resPath,
+          fieldKey: imeArmedTarget.item.key,
+          text: "",
+        });
+      }}
+      onCompositionUpdate={(e) => {
+        if (!imeArmedTarget || !imeComposingRef.current) return;
+        const text = e.currentTarget.value || e.data || "";
+        setImePreview({
+          rowResPath: imeArmedTarget.row.resPath,
+          fieldKey: imeArmedTarget.item.key,
+          text,
+        });
+      }}
+      onCompositionEnd={(e) => {
+        const aborted = imeAbortOnNextEndRef.current;
+        imeAbortOnNextEndRef.current = false;
+        imeComposingRef.current = false;
+        const committed = e.currentTarget.value || e.data || "";
+        e.currentTarget.value = "";
+        setImePreview(null);
+        if (!aborted && committed.length > 0 && imeArmedTarget) {
+          requestEditCell(
+            imeArmedTarget.row,
+            imeArmedTarget.item,
+            "replace",
+            committed
+          );
+        }
+      }}
+      onInput={(e) => {
+        if (!imeArmedTarget) {
+          e.currentTarget.value = "";
+          return;
+        }
+        if (imeComposingRef.current) {
+          setImePreview({
+            rowResPath: imeArmedTarget.row.resPath,
+            fieldKey: imeArmedTarget.item.key,
+            text: e.currentTarget.value,
+          });
+          return;
+        }
+        const typed = e.currentTarget.value;
+        if (!typed) return;
+        e.currentTarget.value = "";
+        setImePreview(null);
+        requestEditCell(
+          imeArmedTarget.row,
+          imeArmedTarget.item,
+          "replace",
+          typed
+        );
+      }}
+      onPaste={(e) => e.preventDefault()}
+      onCut={(e) => e.preventDefault()}
+      onBlur={(e) => {
+        if (imeComposingRef.current) {
+          imeComposingRef.current = false;
+          imeAbortOnNextEndRef.current = false;
+          setImePreview(null);
+        }
+        if (e.currentTarget.value) {
+          e.currentTarget.value = "";
+        }
+      }}
+    />
+  );
+
+  const renderFlattenedExtStatusContent = (
+    row: LoadedTresRow,
+    parentSubField: GdFieldDef
+  ) => {
+    const extInfo = getFlattenedExtInfo(row, parentSubField);
+    if (extInfo) {
+      const { resPath, fileName, matchedSheet } = extInfo;
+      return (
+        <div className="flex items-center justify-between gap-1 min-w-0 w-full">
+          <div
+            data-tooltip={resPath}
+            className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[#6ba587] shrink-0" />
+            <span className="truncate font-normal text-[0.92em] text-[#b4b4c0]">
+              {fileName}
+            </span>
+          </div>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              data-no-cell-select="true"
+              data-tooltip="转为内联（独立化编辑）"
+              aria-label="转为内联（独立化编辑）"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleConvertExtToInline(row, parentSubField);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className="p-0.5 rounded text-[#8a8a96] hover:text-[#f4f4f5] hover:bg-[#32323c] transition-colors cursor-pointer"
+            >
+              <Unlink className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              data-no-cell-select="true"
+              aria-disabled={!matchedSheet}
+              data-tooltip={
+                matchedSheet
+                  ? `跳转到「${matchedSheet.name}」定位该资源`
+                  : "该资源未关联到任何已配置的表"
+              }
+              aria-label={
+                matchedSheet
+                  ? `跳转到「${matchedSheet.name}」定位该资源`
+                  : "该资源未关联到任何已配置的表"
+              }
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (matchedSheet) {
+                  onNavigateToExternalResource?.(matchedSheet.id, resPath);
+                }
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className={`p-0.5 rounded transition-colors ${
+                matchedSheet
+                  ? "text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#32323c] cursor-pointer"
+                  : "text-[#52525b] opacity-45 cursor-not-allowed"
+              }`}
+            >
+              <ArrowUpRight className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const parentProp = row.doc.resource.properties.find(
+      (p) => p.key === parentSubField.name
+    );
+    if (parentProp?.value.kind === "sub_resource") {
+      const subId = parentProp.value.id;
+      const sub = row.doc.subResources.find((s) => s.id === subId);
+      const subCls = sub ? resolveSubResourceClass(row.doc, sub, index) : undefined;
+      const typeName =
+        subCls?.className ??
+        sub?.type ??
+        parentSubField.resourceType ??
+        `SubResource(${subId})`;
+      return (
+        <div
+          data-tooltip={typeName}
+          className="flex items-center gap-1.5 min-w-0 w-full overflow-hidden"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-[#9a86c8] shrink-0" />
+          <span className="truncate font-normal text-[0.92em] text-[#b4b4c0]">
+            {typeName}
+          </span>
+        </div>
+      );
+    }
+
+    return null;
+  };
 
   // =========================================================================
   // VIEW 1 (DEFAULT): TRANSPOSED — Fields as Rows, .tres Files as Columns
@@ -3091,11 +4369,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     fileReorder.draggingIdx !== null &&
                     fileReorder.overIdx === rowIdx &&
                     fileReorder.draggingIdx < rowIdx;
+                  const isLocatedCol = locatedFile?.resPath === row.resPath;
 
                   return (
                     <th
                       key={row.resPath}
-                      ref={fileReorder.setItemRef(rowIdx)}
+                      ref={(el) => {
+                        fileReorder.setItemRef(rowIdx)(el);
+                        if (el) {
+                          fileHeaderRefs.current.set(row.resPath, el);
+                        } else {
+                          fileHeaderRefs.current.delete(row.resPath);
+                        }
+                      }}
                       style={{ width: colW, minWidth: colW, maxWidth: colW }}
                       data-tooltip={
                         rows.length > 1
@@ -3115,6 +4401,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         isDraggingCol
                           ? "opacity-55 bg-[#2c3142]"
                           : "bg-[#242428] hover:bg-[#2a2a30]"
+                      } ${
+                        !isDraggingCol && isLocatedCol
+                          ? "ts-locate-header-col"
+                          : ""
                       } ${frozenBottomEdgeCls}`}
                     >
                       {isDropBefore && (
@@ -3213,11 +4503,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 </td>
               </tr>
             ) : (
-              fieldGroups.map((group) => {
+              fieldGroups.map((group, groupIdx) => {
                 const customGroupName = getGroupCustomName(group.label);
                 const isEditingGroup =
                   group.label !== "" &&
                   editingGroupName?.rawGroupName === group.label;
+                const isCollapsedGroupDirty =
+                  group.collapsed &&
+                  collapsedGroupDirtyByIndex[groupIdx] !== null;
 
                 return (
                 <React.Fragment key={group.groupKey}>
@@ -3236,109 +4529,295 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                     className="bg-[#222226] select-none"
                   >
-                    <td
-                      colSpan={rows.length + 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (!isEditingGroup) {
-                          onToggleGroup(group.groupKey);
-                        }
-                      }}
-                      className="p-0 bg-[#222226] border-b border-b-[#303036] border-r border-r-[#303036] cursor-pointer hover:bg-[#28282e] transition-colors"
-                    >
-                      <div
-                        className={`sticky left-0 inline-flex items-center gap-1.5 max-w-full overflow-hidden px-3 ${densityPad.groupPy} ${fontCls} font-semibold leading-snug text-[#c8c8d2]`}
-                      >
-                        <span
+                    {group.parentSubField ? (
+                      <>
+                        {/* Left sticky property-name area for flattened SubResource group:
+                            keeps 2px yellow left bar ONLY when collapsed AND dirty */}
+                        <td
+                          style={{
+                            width: propColWidth,
+                            minWidth: propColWidth,
+                            maxWidth: propColWidth,
+                          }}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onToggleGroup(group.groupKey);
+                            if (!isEditingGroup) {
+                              onToggleGroup(group.groupKey);
+                            }
                           }}
-                          className="inline-flex items-center justify-center shrink-0"
+                          className={`sticky left-0 z-10 p-0 border-b border-b-[#303036] cursor-pointer transition-colors ${
+                            isCollapsedGroupDirty
+                              ? "bg-[#292621] hover:bg-[#2f2b25] shadow-[inset_2px_0_0_#d99b43]"
+                              : "bg-[#222226] hover:bg-[#28282e]"
+                          } ${frozenRightEdgeCls}`}
                         >
-                          {group.collapsed ? (
-                            <ChevronRight className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
-                          ) : (
-                            <ChevronDown className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
-                          )}
-                        </span>
-
-                        {isEditingGroup && editingGroupName ? (
-                          <input
-                            autoFocus
-                            value={editingGroupName.draft}
-                            placeholder={
-                              group.parentSubField
-                                ? group.parentSubField.name
-                                : group.label
-                            }
-                            onClick={(e) => e.stopPropagation()}
-                            onDoubleClick={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              setEditingGroupName({
-                                ...editingGroupName,
-                                draft: e.target.value,
-                              })
-                            }
-                            onBlur={commitGroupName}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                commitGroupName();
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setEditingGroupName(null);
-                              }
-                            }}
-                            className={`w-48 h-[1.7em] min-h-[22px] px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] ${fontCls} font-normal text-left text-[#f4f4f5] placeholder-[#71717a]`}
-                          />
-                        ) : (
-                          <span
-                            data-tooltip={
-                              customGroupName ||
-                              (group.parentSubField &&
-                                getAlias(group.parentSubField))
-                                ? group.label
-                                : undefined
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (groupClickTimerRef.current) {
-                                window.clearTimeout(groupClickTimerRef.current);
-                              }
-                              groupClickTimerRef.current = window.setTimeout(
-                                () => {
-                                  groupClickTimerRef.current = null;
-                                  onToggleGroup(group.groupKey);
-                                },
-                                210
-                              );
-                            }}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation();
-                              if (groupClickTimerRef.current) {
-                                window.clearTimeout(groupClickTimerRef.current);
-                                groupClickTimerRef.current = null;
-                              }
-                              beginEditGroupName(group.label);
-                            }}
-                            className="inline-flex items-center gap-1.5 min-w-0 truncate"
+                          <div
+                            className={`flex justify-between pl-3 pr-[13px] items-center gap-1.5 max-w-full overflow-hidden ${densityPad.groupPy} ${fontCls} font-semibold leading-snug text-[#c8c8d2]`}
                           >
-                            {renderGroupTitleText(
-                              group.label,
-                              customGroupName,
-                              true,
-                              group.parentSubField
-                            )}
-                          </span>
-                        )}
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleGroup(group.groupKey);
+                                }}
+                                className="inline-flex items-center justify-center shrink-0"
+                              >
+                                {group.collapsed ? (
+                                  <ChevronRight className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                                ) : (
+                                  <ChevronDown className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                                )}
+                              </span>
 
-                        <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
-                          ({group.items.length})
-                        </span>
-                      </div>
-                    </td>
+                              {isEditingGroup && editingGroupName ? (
+                                <input
+                                  autoFocus
+                                  value={editingGroupName.draft}
+                                  placeholder={group.parentSubField.name}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  onChange={(e) =>
+                                    setEditingGroupName({
+                                      ...editingGroupName,
+                                      draft: e.target.value,
+                                    })
+                                  }
+                                  onBlur={commitGroupName}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      commitGroupName();
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setEditingGroupName(null);
+                                    }
+                                  }}
+                                  className={`min-w-0 flex-1 max-w-48 h-[1.7em] min-h-[22px] px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] ${fontCls} font-normal text-left text-[#f4f4f5] placeholder-[#71717a]`}
+                                />
+                              ) : (
+                                <span
+                                  data-tooltip={
+                                    customGroupName ||
+                                    getAlias(group.parentSubField)
+                                      ? group.label
+                                      : undefined
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (groupClickTimerRef.current) {
+                                      window.clearTimeout(
+                                        groupClickTimerRef.current
+                                      );
+                                    }
+                                    groupClickTimerRef.current =
+                                      window.setTimeout(() => {
+                                        groupClickTimerRef.current = null;
+                                        onToggleGroup(group.groupKey);
+                                      }, 210);
+                                  }}
+                                  onDoubleClick={(e) => {
+                                    e.stopPropagation();
+                                    if (groupClickTimerRef.current) {
+                                      window.clearTimeout(
+                                        groupClickTimerRef.current
+                                      );
+                                      groupClickTimerRef.current = null;
+                                    }
+                                    beginEditGroupName(group.label);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 min-w-0 truncate"
+                                >
+                                  {renderGroupTitleText(
+                                    group.label,
+                                    customGroupName,
+                                    true,
+                                    group.parentSubField
+                                  )}
+                                </span>
+                              )}
+
+                              <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
+                                ({group.items.length})
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              data-tooltip="收起打平的子属性"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFlattenedFields((p) => ({
+                                  ...p,
+                                  [group.parentSubField!.name]: false,
+                                }));
+                              }}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              className="p-0.5 rounded text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
+                            >
+                              <Columns3 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </td>
+
+                        {/* Per-file header cells for flattened SubResource:
+                            - Shows overall dirty highlight (structural OR any sub-field change, expanded OR collapsed)
+                            - Shows ExtResource filename + Convert-to-Inline + Jump-to-Sheet buttons */}
+                        {rows.map((row, rowIdx) => {
+                          const colKey = `__file__:${row.resPath}`;
+                          const colW = columnWidths[colKey] ?? defaultFileColW;
+                          const isHeaderDirty = isFlattenedSubResourceHeaderDirty(
+                            row.dirtyFields,
+                            group.parentSubField!.name
+                          );
+                          const isLocatedCol =
+                            locatedFile?.resPath === row.resPath;
+                          const isDraggingCol =
+                            fileReorder.draggingIdx === rowIdx;
+
+                          return (
+                            <td
+                              key={`subhdr_${group.groupKey}_${row.resPath}`}
+                              style={{
+                                width: colW,
+                                minWidth: colW,
+                                maxWidth: colW,
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!isEditingGroup) {
+                                  onToggleGroup(group.groupKey);
+                                }
+                              }}
+                              className={`relative border-r border-r-[#303036] border-b border-b-[#303036] px-2 ${densityPad.groupPy} align-middle cursor-pointer transition-colors ${
+                                isDraggingCol
+                                  ? "opacity-50 bg-[#1f222c]"
+                                  : isHeaderDirty
+                                  ? "bg-[#292621] hover:bg-[#2f2b25] shadow-[inset_2px_0_0_#d99b43]"
+                                  : "bg-[#222226] hover:bg-[#28282e]"
+                              } ${
+                                !isDraggingCol && isLocatedCol
+                                  ? "ts-locate-col-cell"
+                                  : ""
+                              }`}
+                            >
+                              {renderFlattenedExtStatusContent(
+                                row,
+                                group.parentSubField!
+                              )}
+                            </td>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <td
+                        colSpan={rows.length + 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!isEditingGroup) {
+                            onToggleGroup(group.groupKey);
+                          }
+                        }}
+                        className="p-0 bg-[#222226] border-b border-b-[#303036] border-r border-r-[#303036] cursor-pointer hover:bg-[#28282e] transition-colors"
+                      >
+                        <div
+                          style={{
+                            minWidth: propColWidth,
+                          }}
+                          className={`sticky left-0 inline-flex px-3 items-center gap-1.5 max-w-full overflow-hidden ${densityPad.groupPy} ${fontCls} font-semibold leading-snug text-[#c8c8d2] ${
+                            isCollapsedGroupDirty
+                              ? "bg-[#d99b43]/[0.06] shadow-[inset_2px_0_0_#d99b43]"
+                              : ""
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                            <span
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleGroup(group.groupKey);
+                              }}
+                              className="inline-flex items-center justify-center shrink-0"
+                            >
+                              {group.collapsed ? (
+                                <ChevronRight className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                              ) : (
+                                <ChevronDown className="w-[1.1em] h-[1.1em] text-[#8a8a96] shrink-0" />
+                              )}
+                            </span>
+
+                            {isEditingGroup && editingGroupName ? (
+                              <input
+                                autoFocus
+                                value={editingGroupName.draft}
+                                placeholder={group.label}
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  setEditingGroupName({
+                                    ...editingGroupName,
+                                    draft: e.target.value,
+                                  })
+                                }
+                                onBlur={commitGroupName}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    commitGroupName();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setEditingGroupName(null);
+                                  }
+                                }}
+                                className={`w-48 h-[1.7em] min-h-[22px] px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6] ${fontCls} font-normal text-left text-[#f4f4f5] placeholder-[#71717a]`}
+                              />
+                            ) : (
+                              <span
+                                data-tooltip={
+                                  customGroupName ? group.label : undefined
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (groupClickTimerRef.current) {
+                                    window.clearTimeout(
+                                      groupClickTimerRef.current
+                                    );
+                                  }
+                                  groupClickTimerRef.current = window.setTimeout(
+                                    () => {
+                                      groupClickTimerRef.current = null;
+                                      onToggleGroup(group.groupKey);
+                                    },
+                                    210
+                                  );
+                                }}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  if (groupClickTimerRef.current) {
+                                    window.clearTimeout(
+                                      groupClickTimerRef.current
+                                    );
+                                    groupClickTimerRef.current = null;
+                                  }
+                                  beginEditGroupName(group.label);
+                                }}
+                                className="inline-flex items-center gap-1.5 min-w-0 truncate"
+                              >
+                                {renderGroupTitleText(
+                                  group.label,
+                                  customGroupName,
+                                  true
+                                )}
+                              </span>
+                            )}
+
+                            <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
+                              ({group.items.length})
+                            </span>
+                          </div>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                   )}
 
@@ -3352,15 +4831,22 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         getTwoFieldSubResourceSpec(item.field, index) === null &&
                         (index.classes[item.field.resourceType]?.allFields
                           .length ?? 0) > 0;
-                      const isFirstFlattenedChild =
-                        !!item.parentSubField &&
-                        item.key.endsWith(
-                          `.${
-                            index.classes[item.parentSubField.resourceType!]
-                              ?.allFields[0]?.name
-                          }`
-                        );
                       const alias = getAlias(item.field);
+                      const isMultilineRow = isMultilineStringField(item.field);
+                      const isPersistentMultilineExpanded =
+                        isMultilineRow && isMultilineFieldExpanded(item.key);
+                      const isRowEditingMultiline =
+                        isMultilineRow &&
+                        editingCell?.fieldKey === item.key &&
+                        (editingCell.mode === "edit" ||
+                          editingCell.mode === "replace");
+                      const isRowHoldExpanded =
+                        isMultilineRow &&
+                        holdExpandedTarget?.fieldKey === item.key;
+                      const isRowExpanded =
+                        isPersistentMultilineExpanded ||
+                        isRowEditingMultiline ||
+                        isRowHoldExpanded;
 
                       return (
                         <tr
@@ -3389,13 +4875,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 currentAlias: alias,
                               });
                             }}
-                            className={`sticky left-0 z-10 bg-[#1c1c20] group-hover:bg-[#212126] border-b border-b-[#27272d] px-3 ${densityPad.labelPy} text-left align-middle select-none cursor-default ${frozenRightEdgeCls}`}
+                            className={`sticky left-0 z-10 bg-[#1c1c20] group-hover:bg-[#212126] border-b border-b-[#27272d] px-3 ${
+                              isRowExpanded
+                                ? "pt-[9px] pb-1.5 align-top"
+                                : `${densityPad.labelPy} align-middle`
+                            } text-left select-none cursor-default ${frozenRightEdgeCls}`}
                           >
-                            {renderFieldLabelSingleLine(
-                              item,
-                              canFlatten,
-                              isFirstFlattenedChild
-                            )}
+                            {renderFieldLabelSingleLine(item, canFlatten)}
                           </td>
 
                           {/* Value Cells */}
@@ -3404,12 +4890,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             const colW = columnWidths[colKey] ?? defaultFileColW;
                             const dirtyKey =
                               item.parentSubField?.name ?? item.field.name;
-                            const isCellDirty =
-                              row.dirtyFields.includes(dirtyKey);
+                            const isCellDirty = isFieldItemDirtyForRow(
+                              row,
+                              item
+                            );
                             const isDrawerActive =
+                              !item.parentSubField &&
                               selectedDrawerCell?.rowResPath === row.resPath &&
-                              selectedDrawerCell?.fieldName === dirtyKey;
+                              selectedDrawerCell?.fieldName === item.field.name;
+                            const isLocked = isLockedExtSubCell(row, item);
                             const cellVal = getCellValue(row, item);
+                            const cellDoc = getCellDoc(row, item);
+                            const isLocatedCol =
+                              locatedFile?.resPath === row.resPath;
                             const isDraggingCol =
                               fileReorder.draggingIdx === rowIdx;
                             const isDropBefore =
@@ -3435,6 +4928,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               editingCell?.fieldKey === item.key &&
                               (editingCell.mode === "edit" ||
                                 editingCell.mode === "replace");
+                            const isCellImeComposing =
+                              imePreview?.rowResPath === row.resPath &&
+                              imePreview?.fieldKey === item.key;
                             const cellEditReq =
                               editingCell?.rowResPath === row.resPath &&
                               editingCell?.fieldKey === item.key
@@ -3442,6 +4938,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 : null;
                             const isCellInCopiedSource =
                               copiedSource?.keys.has(cellKey) ?? false;
+                            const multilineMergeKey =
+                              isMultilineRow && isCellEditing && cellEditReq
+                                ? `multiline:${sheetId}:${cellEditReq.token}`
+                                : undefined;
 
                             return (
                               <td
@@ -3466,21 +4966,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 onContextMenu={(e) =>
                                   handleCellContextMenu(e, row, item)
                                 }
-                                className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-2 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                                className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-2 ${
+                                  isRowExpanded
+                                    ? "py-[4px] align-top"
+                                    : `${densityPad.cellPy} align-middle`
+                                } text-left transition-colors ${
                                   isDraggingCol
                                     ? "opacity-50 bg-[#1f222c]"
-                                    : isCellEditing
+                                    : isCellEditing || isCellImeComposing
                                     ? "z-[3] bg-[#222530] outline outline-2 -outline-offset-2 outline-[#7ea1e8]"
                                     : isSingleSelected
                                     ? `z-[2] outline outline-[1.5px] -outline-offset-[1.5px] outline-[#5c85d6] ${
                                         isCellDirty
                                           ? "bg-[#292623]"
+                                          : isLocked
+                                          ? "bg-[#1e212b]"
                                           : "bg-[#212531]"
                                       }`
                                     : isDrawerActive
                                     ? "bg-[#252833]"
                                     : isCellDirty
                                     ? "bg-[#26231e]"
+                                    : isLocked
+                                    ? "bg-[#1b1b20]"
                                     : "focus-within:bg-[#232329]"
                                 } ${
                                   isDropBefore
@@ -3492,55 +5000,105 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     : !isDraggingCol && isCellDirty
                                     ? "shadow-[inset_2px_0_0_#d99b43]"
                                     : ""
+                                } ${
+                                  !isDraggingCol && isLocatedCol
+                                    ? "ts-locate-col-cell"
+                                    : ""
                                 }`}
                               >
-                                <CellEditor
-                                  projectRoot={projectRoot}
-                                  field={item.field}
-                                  value={cellVal}
-                                  doc={row.doc}
-                                  index={index}
-                                  columnSamplePaths={
-                                    columnSamplePathsByField[item.field.name]
-                                  }
-                                  compact
-                                  rowDensity={displaySettings.rowDensity}
-                                  gridManaged
-                                  isSelected={isSingleSelected}
-                                  isEditing={isCellEditing}
-                                  editRequest={cellEditReq}
-                                  onSelectCell={() => selectCell(row, item)}
-                                  onRequestEdit={(mode, initialDraft) =>
-                                    requestEditCell(
-                                      row,
-                                      item,
-                                      mode ?? "edit",
-                                      initialDraft
-                                    )
-                                  }
-                                  onEditComplete={(action) =>
-                                    handleCellEditComplete(row, item, action)
-                                  }
-                                  onChange={(updater) =>
-                                    handleCellChange(row, item, updater)
-                                  }
-                                  onMutateDoc={(mutator) =>
-                                    handleMutateRowDoc(row, item, mutator)
-                                  }
-                                  onOpenSubResourceDrawer={() =>
-                                    onOpenSubResourceDrawer(
-                                      row.resPath,
-                                      dirtyKey
-                                    )
-                                  }
-                                />
+                                <div className={isLocked ? "opacity-70" : undefined}>
+                                  <CellEditor
+                                    projectRoot={projectRoot}
+                                    field={item.field}
+                                    value={cellVal}
+                                    doc={cellDoc}
+                                    index={index}
+                                    columnSamplePaths={
+                                      columnSamplePathsByField[item.field.name]
+                                    }
+                                    compact
+                                    rowDensity={displaySettings.rowDensity}
+                                    gridManaged
+                                    readOnly={isLocked}
+                                    isSelected={isSingleSelected}
+                                    isEditing={isCellEditing}
+                                    editRequest={cellEditReq}
+                                    multilineExpanded={isRowExpanded}
+                                    onSelectCell={() => selectCell(row, item)}
+                                    onRequestEdit={(mode, initialDraft) =>
+                                      requestEditCell(
+                                        row,
+                                        item,
+                                        mode ?? "edit",
+                                        initialDraft
+                                      )
+                                    }
+                                    onEditComplete={(action) =>
+                                      handleCellEditComplete(row, item, action)
+                                    }
+                                    onChange={(updater) =>
+                                      handleCellChange(
+                                        row,
+                                        item,
+                                        updater,
+                                        multilineMergeKey
+                                          ? { historyMergeKey: multilineMergeKey }
+                                          : undefined
+                                      )
+                                    }
+                                    onRevertEdit={
+                                      multilineMergeKey
+                                        ? () =>
+                                            onFinishCoalescedEdit?.(
+                                              multilineMergeKey,
+                                              "revert"
+                                            )
+                                        : undefined
+                                    }
+                                    onCommitEditSession={
+                                      multilineMergeKey
+                                        ? (unchanged) => {
+                                            if (unchanged) {
+                                              onFinishCoalescedEdit?.(
+                                                multilineMergeKey,
+                                                "discard_noop"
+                                              );
+                                            }
+                                          }
+                                        : undefined
+                                    }
+                                    onMutateDoc={(mutator) =>
+                                      handleMutateRowDoc(row, item, mutator)
+                                    }
+                                    onOpenSubResourceDrawer={() =>
+                                      onOpenSubResourceDrawer(
+                                        row.resPath,
+                                        dirtyKey
+                                      )
+                                    }
+                                  />
+                                </div>
+                                {isCellImeComposing && imePreview && (
+                                  <div
+                                    aria-hidden="true"
+                                    className={`pointer-events-none absolute inset-[2px] z-[5] flex ${
+                                      isRowExpanded
+                                        ? "items-start py-1.5"
+                                        : "items-center"
+                                    } px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6]/80 ${fontCls} text-left text-[#e4e4e7] truncate`}
+                                  >
+                                    <span className="underline decoration-[#7ea1e8] underline-offset-2 truncate">
+                                      {imePreview.text}
+                                    </span>
+                                  </div>
+                                )}
                                 {renderCellOverlays(
                                   fieldIdx,
                                   rowIdx,
                                   isCellInSelection,
                                   isSingleSelected,
                                   isFocusCell,
-                                  isCellEditing,
+                                  isCellEditing || isCellImeComposing,
                                   isCellInCopiedSource
                                 )}
                               </td>
@@ -3559,6 +5117,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         {contextMenuPortals}
         </div>
         {stickyHeaderBottomShadow}
+        {imeProxyInput}
       </div>
     );
   }
@@ -3569,17 +5128,41 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const frozenWidth = columnWidths["__frozen__"] ?? 210;
   const visibleColumns: (
     | { kind: "col"; item: FieldItem }
-    | { kind: "collapsed"; groupKey: string; label: string; count: number }
+    | {
+        kind: "sub_meta";
+        groupIdx: number;
+        groupKey: string;
+        parentSubField: GdFieldDef;
+      }
+    | {
+        kind: "collapsed";
+        groupIdx: number;
+        groupKey: string;
+        label: string;
+        count: number;
+        parentSubField?: GdFieldDef;
+      }
   )[] = [];
-  for (const g of fieldGroups) {
+  for (let gIdx = 0; gIdx < fieldGroups.length; gIdx++) {
+    const g = fieldGroups[gIdx];
     if (g.collapsed) {
       visibleColumns.push({
         kind: "collapsed",
+        groupIdx: gIdx,
         groupKey: g.groupKey,
         label: g.label,
         count: g.items.length,
+        parentSubField: g.parentSubField,
       });
     } else {
+      if (g.parentSubField) {
+        visibleColumns.push({
+          kind: "sub_meta",
+          groupIdx: gIdx,
+          groupKey: g.groupKey,
+          parentSubField: g.parentSubField,
+        });
+      }
       for (const it of g.items) {
         visibleColumns.push({ kind: "col", item: it });
       }
@@ -3589,6 +5172,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const classicColWidths = visibleColumns.map((entry) =>
     entry.kind === "collapsed"
       ? 64
+      : entry.kind === "sub_meta"
+      ? columnWidths[`__sub_meta__:${entry.parentSubField.name}`] ?? 156
       : columnWidths[entry.item.key] ?? entry.item.defaultWidth
   );
   const classicTotalWidth =
@@ -3625,6 +5210,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 key={
                   entry.kind === "collapsed"
                     ? `colgroup_collapsed_${entry.groupKey}`
+                    : entry.kind === "sub_meta"
+                    ? `colgroup_submeta_${entry.groupKey}`
                     : `colgroup_${entry.item.key}`
                 }
                 style={{ width: classicColWidths[idx] }}
@@ -3669,7 +5256,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   : "暂无属性"}
               </th>
             ) : (
-              fieldGroups.map((g) => {
+              fieldGroups.map((g, groupIdx) => {
               if (!g.label) {
                 return (
                   <th
@@ -3680,10 +5267,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 );
               }
               const customGroupName = getGroupCustomName(g.label);
+              const isCollapsedGroupDirty =
+                g.collapsed && collapsedGroupDirtyByIndex[groupIdx] !== null;
               return (
               <th
                 key={g.groupKey}
-                colSpan={g.collapsed ? 1 : g.items.length}
+                colSpan={
+                  g.collapsed
+                    ? 1
+                    : g.items.length + (g.parentSubField ? 1 : 0)
+                }
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -3694,43 +5287,66 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     currentCustomName: customGroupName,
                   });
                 }}
-                className="border-r border-r-[#303036] border-b border-b-[#303036] px-2 py-1 text-left bg-[#222226] hover:bg-[#28282e] transition-colors"
+                className={`border-r border-r-[#303036] border-b border-b-[#303036] px-2 py-1 text-left transition-colors ${
+                  isCollapsedGroupDirty
+                    ? "bg-[#292621] hover:bg-[#2f2b25] shadow-[inset_2px_0_0_#d99b43]"
+                    : "bg-[#222226] hover:bg-[#28282e]"
+                }`}
               >
-                <button
-                  type="button"
-                  data-tooltip={
-                    customGroupName ||
-                    (g.parentSubField && getAlias(g.parentSubField))
-                      ? g.label
-                      : undefined
-                  }
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleGroup(g.groupKey);
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    beginEditGroupName(g.label);
-                  }}
-                  className={`flex items-center gap-1.5 ${fontCls} font-semibold leading-snug text-[#c8c8d2] w-full text-left truncate`}
-                >
-                  {g.collapsed ? (
-                    <ChevronRight className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
-                  ) : (
-                    <ChevronDown className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
-                  )}
-                  <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                    {renderGroupTitleText(
-                      g.label,
-                      customGroupName,
-                      false,
-                      g.parentSubField
+                <div className="flex items-center justify-between gap-1 w-full min-w-0">
+                  <button
+                    type="button"
+                    data-tooltip={
+                      customGroupName ||
+                      (g.parentSubField && getAlias(g.parentSubField))
+                        ? g.label
+                        : undefined
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleGroup(g.groupKey);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      beginEditGroupName(g.label);
+                    }}
+                    className={`flex items-center gap-1.5 ${fontCls} font-semibold leading-snug text-[#c8c8d2] min-w-0 flex-1 text-left truncate`}
+                  >
+                    {g.collapsed ? (
+                      <ChevronRight className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
+                    ) : (
+                      <ChevronDown className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
                     )}
-                  </span>
-                  <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
-                    ({g.items.length})
-                  </span>
-                </button>
+                    <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                      {renderGroupTitleText(
+                        g.label,
+                        customGroupName,
+                        false,
+                        g.parentSubField
+                      )}
+                    </span>
+                    <span className="text-[0.85em] font-mono font-normal tabular-nums text-[#787886] ml-0.5 shrink-0">
+                      ({g.items.length})
+                    </span>
+                  </button>
+                  {g.parentSubField && (
+                    <button
+                      type="button"
+                      data-tooltip="收起打平的子属性"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setFlattenedFields((p) => ({
+                          ...p,
+                          [g.parentSubField!.name]: false,
+                        }));
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="p-0.5 rounded text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
+                    >
+                      <Columns3 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               </th>
               );
             }))}
@@ -3739,11 +5355,17 @@ export const DataGrid: React.FC<DataGridProps> = ({
           <tr className="bg-[#242428]">
             {visibleColumns.map((entry) => {
               if (entry.kind === "collapsed") {
+                const isCollapsedGroupDirty =
+                  collapsedGroupDirtyByIndex[entry.groupIdx] !== null;
                 return (
                   <th
                     key={`col_collapsed_${entry.groupKey}`}
                     style={{ width: 64, minWidth: 64, maxWidth: 64 }}
-                    className={`relative border-r border-r-[#303036] px-2 py-1 text-left text-[0.85em] text-[#71717a] bg-[#202024] ${frozenBottomEdgeCls}`}
+                    className={`relative border-r border-r-[#303036] px-2 py-1 text-left text-[0.85em] text-[#71717a] ${
+                      isCollapsedGroupDirty
+                        ? "bg-[#26231e] shadow-[inset_2px_0_0_#d99b43]"
+                        : "bg-[#202024]"
+                    } ${frozenBottomEdgeCls}`}
                   >
                     <button
                       type="button"
@@ -3758,6 +5380,27 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   </th>
                 );
               }
+              if (entry.kind === "sub_meta") {
+                const metaColKey = `__sub_meta__:${entry.parentSubField.name}`;
+                const metaW = columnWidths[metaColKey] ?? 156;
+                return (
+                  <th
+                    key={`col_submeta_${entry.groupKey}`}
+                    style={{ width: metaW, minWidth: metaW, maxWidth: metaW }}
+                    className={`relative bg-[#222226] border-r border-r-[#303036] px-2.5 py-1.5 text-left font-medium text-[#9a9aa6] align-middle ${frozenBottomEdgeCls}`}
+                  >
+                    <span className="truncate block text-[0.9em]">
+                      引用 / 来源
+                    </span>
+                    <div
+                      data-no-drag
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => startResize(metaColKey, metaW, e)}
+                      className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[#5c85d6]/60 transition-colors"
+                    />
+                  </th>
+                );
+              }
               const item = entry.item;
               const width = columnWidths[item.key] ?? item.defaultWidth;
               const canFlatten =
@@ -3767,14 +5410,6 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 getTwoFieldSubResourceSpec(item.field, index) === null &&
                 (index.classes[item.field.resourceType]?.allFields.length ?? 0) >
                   0;
-              const isFlattenedFirst =
-                !!item.parentSubField &&
-                item.key.endsWith(
-                  `.${
-                    index.classes[item.parentSubField.resourceType!]
-                      ?.allFields[0]?.name
-                  }`
-                );
               const alias = getAlias(item.field);
 
               return (
@@ -3798,7 +5433,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   }}
                   className={`relative bg-[#242428] border-r border-r-[#303036] px-2.5 py-1.5 text-left font-medium text-[#d4d4d8] align-middle ${frozenBottomEdgeCls}`}
                 >
-                  {renderFieldLabelSingleLine(item, canFlatten, isFlattenedFirst)}
+                  {renderFieldLabelSingleLine(item, canFlatten)}
                   <div
                     data-no-drag
                     onPointerDown={(e) => e.stopPropagation()}
@@ -3879,11 +5514,39 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 : isDropAfter
                 ? "shadow-[inset_0_-2px_0_#5c85d6]"
                 : "";
+              const isLocatedRow = locatedFile?.resPath === row.resPath;
+              const hasExpandedMultilineInRow = visibleColumns.some((entry) => {
+                if (entry.kind !== "col") return false;
+                const it = entry.item;
+                if (!isMultilineStringField(it.field)) return false;
+                if (isMultilineFieldExpanded(it.key)) return true;
+                if (
+                  editingCell?.rowResPath === row.resPath &&
+                  editingCell?.fieldKey === it.key &&
+                  (editingCell.mode === "edit" || editingCell.mode === "replace")
+                ) {
+                  return true;
+                }
+                if (
+                  holdExpandedTarget?.rowResPath === row.resPath &&
+                  holdExpandedTarget?.fieldKey === it.key
+                ) {
+                  return true;
+                }
+                return false;
+              });
 
               return (
                 <tr
                   key={row.resPath}
-                  ref={fileReorder.setItemRef(rowIdx)}
+                  ref={(el) => {
+                    fileReorder.setItemRef(rowIdx)(el);
+                    if (el) {
+                      fileHeaderRefs.current.set(row.resPath, el);
+                    } else {
+                      fileHeaderRefs.current.delete(row.resPath);
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setContextMenu({ x: e.clientX, y: e.clientY, row });
@@ -3904,7 +5567,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         : row.resPath
                     }
                     onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
-                    className={`sticky left-0 z-10 border-b border-b-[#27272d] px-3 ${densityPad.labelPy} select-none touch-none ${
+                    className={`sticky left-0 z-10 border-b border-b-[#27272d] px-3 ${
+                      hasExpandedMultilineInRow
+                        ? "pt-[9px] pb-1.5 align-top"
+                        : `${densityPad.labelPy} align-middle`
+                    } select-none touch-none ${
                       rows.length > 1
                         ? "cursor-grab active:cursor-grabbing"
                         : ""
@@ -3912,6 +5579,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       isDraggingRow
                         ? "bg-[#2c3142]"
                         : "bg-[#1c1c20] group-hover:bg-[#212126]"
+                    } ${
+                      !isDraggingRow && isLocatedRow
+                        ? "ts-locate-header-row"
+                        : ""
                     } ${frozenRightEdgeCls}`}
                   >
                     {isDropBefore && (
@@ -3954,24 +5625,80 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
                   {visibleColumns.map((entry) => {
                     if (entry.kind === "collapsed") {
+                      const isRowCollapsedGroupDirty =
+                        collapsedGroupDirtyByIndex[entry.groupIdx]?.has(
+                          row.resPath
+                        ) ?? false;
+                      const collapsedExtInfo = entry.parentSubField
+                        ? getFlattenedExtInfo(row, entry.parentSubField)
+                        : null;
                       return (
                         <td
                           key={`cell_col_${row.resPath}_${entry.groupKey}`}
                           style={{ width: 64, minWidth: 64, maxWidth: 64 }}
-                          className={`border-r border-r-[#27272d] border-b border-b-[#27272d] bg-[#1a1a1e] text-left px-2 text-[#52525b] select-none ${rowDropIndicatorCls}`}
+                          data-tooltip={collapsedExtInfo?.resPath || undefined}
+                          className={`relative border-r border-r-[#27272d] border-b border-b-[#27272d] text-left px-2 text-[#52525b] select-none ${
+                            isRowCollapsedGroupDirty
+                              ? "bg-[#26231e]"
+                              : "bg-[#1a1a1e]"
+                          } ${
+                            rowDropIndicatorCls ||
+                            (isRowCollapsedGroupDirty
+                              ? "shadow-[inset_2px_0_0_#d99b43]"
+                              : "")
+                          } ${
+                            !isDraggingRow && isLocatedRow
+                              ? "ts-locate-row-cell"
+                              : ""
+                          }`}
                         >
                           ···
+                        </td>
+                      );
+                    }
+                    if (entry.kind === "sub_meta") {
+                      const metaColKey = `__sub_meta__:${entry.parentSubField.name}`;
+                      const metaW = columnWidths[metaColKey] ?? 156;
+                      const isHeaderDirty = isFlattenedSubResourceHeaderDirty(
+                        row.dirtyFields,
+                        entry.parentSubField.name
+                      );
+                      return (
+                        <td
+                          key={`cell_submeta_${row.resPath}_${entry.groupKey}`}
+                          style={{
+                            width: metaW,
+                            minWidth: metaW,
+                            maxWidth: metaW,
+                          }}
+                          className={`relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-2 ${densityPad.cellPy} text-left align-middle transition-colors ${
+                            isHeaderDirty
+                              ? "bg-[#292621] shadow-[inset_2px_0_0_#d99b43]"
+                              : "bg-[#1e1e22]"
+                          } ${rowDropIndicatorCls} ${
+                            !isDraggingRow && isLocatedRow
+                              ? "ts-locate-row-cell"
+                              : ""
+                          }`}
+                        >
+                          {renderFlattenedExtStatusContent(
+                            row,
+                            entry.parentSubField
+                          )}
                         </td>
                       );
                     }
                     const item = entry.item;
                     const width = columnWidths[item.key] ?? item.defaultWidth;
                     const dirtyKey = item.parentSubField?.name ?? item.field.name;
-                    const isCellDirty = row.dirtyFields.includes(dirtyKey);
+                    const isCellDirty = isFieldItemDirtyForRow(row, item);
                     const isDrawerActive =
+                      !item.parentSubField &&
                       selectedDrawerCell?.rowResPath === row.resPath &&
-                      selectedDrawerCell?.fieldName === dirtyKey;
+                      selectedDrawerCell?.fieldName === item.field.name;
+                    const isLocked = isLockedExtSubCell(row, item);
                     const cellVal = getCellValue(row, item);
+                    const cellDoc = getCellDoc(row, item);
                     const cellKey = cellKeyOf(row.resPath, item.key);
                     const fieldIdx = visibleFieldIndexMap.get(item.key) ?? 0;
                     const isFocusCell =
@@ -3986,6 +5713,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       editingCell?.fieldKey === item.key &&
                       (editingCell.mode === "edit" ||
                         editingCell.mode === "replace");
+                    const isCellImeComposing =
+                      imePreview?.rowResPath === row.resPath &&
+                      imePreview?.fieldKey === item.key;
                     const cellEditReq =
                       editingCell?.rowResPath === row.resPath &&
                       editingCell?.fieldKey === item.key
@@ -3993,6 +5723,17 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         : null;
                     const isCellInCopiedSource =
                       copiedSource?.keys.has(cellKey) ?? false;
+                    const isMultilineCol = isMultilineStringField(item.field);
+                    const isCellExpanded =
+                      isMultilineCol &&
+                      (isMultilineFieldExpanded(item.key) ||
+                        isCellEditing ||
+                        (holdExpandedTarget?.rowResPath === row.resPath &&
+                          holdExpandedTarget?.fieldKey === item.key));
+                    const multilineMergeKey =
+                      isMultilineCol && isCellEditing && cellEditReq
+                        ? `multiline:${sheetId}:${cellEditReq.token}`
+                        : undefined;
 
                     return (
                       <td
@@ -4013,17 +5754,27 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         onContextMenu={(e) =>
                           handleCellContextMenu(e, row, item)
                         }
-                        className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-1.5 ${densityPad.cellPy} text-left align-middle transition-colors ${
-                          isCellEditing
+                        className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] px-1.5 ${
+                          isCellExpanded
+                            ? "py-[4px] align-top"
+                            : `${densityPad.cellPy} align-middle`
+                        } text-left transition-colors ${
+                          isCellEditing || isCellImeComposing
                             ? "z-[3] bg-[#222530] outline outline-2 -outline-offset-2 outline-[#7ea1e8]"
                             : isSingleSelected
                             ? `z-[2] outline outline-[1.5px] -outline-offset-[1.5px] outline-[#5c85d6] ${
-                                isCellDirty ? "bg-[#292623]" : "bg-[#212531]"
+                                isCellDirty
+                                  ? "bg-[#292623]"
+                                  : isLocked
+                                  ? "bg-[#1e212b]"
+                                  : "bg-[#212531]"
                               }`
                             : isDrawerActive
                             ? "bg-[#252833]"
                             : isCellDirty
                             ? "bg-[#26231e]"
+                            : isLocked
+                            ? "bg-[#1b1b20]"
                             : "focus-within:bg-[#232329]"
                         } ${
                           rowDropIndicatorCls ||
@@ -4032,52 +5783,102 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             : isCellDirty
                             ? "shadow-[inset_2px_0_0_#d99b43]"
                             : "")
+                        } ${
+                          !isDraggingRow && isLocatedRow
+                            ? "ts-locate-row-cell"
+                            : ""
                         }`}
                       >
-                        <CellEditor
-                          projectRoot={projectRoot}
-                          field={item.field}
-                          value={cellVal}
-                          doc={row.doc}
-                          index={index}
-                          columnSamplePaths={
-                            columnSamplePathsByField[item.field.name]
-                          }
-                          compact
-                          rowDensity={displaySettings.rowDensity}
-                          gridManaged
-                          isSelected={isSingleSelected}
-                          isEditing={isCellEditing}
-                          editRequest={cellEditReq}
-                          onSelectCell={() => selectCell(row, item)}
-                          onRequestEdit={(mode, initialDraft) =>
-                            requestEditCell(
-                              row,
-                              item,
-                              mode ?? "edit",
-                              initialDraft
-                            )
-                          }
-                          onEditComplete={(action) =>
-                            handleCellEditComplete(row, item, action)
-                          }
-                          onChange={(updater) =>
-                            handleCellChange(row, item, updater)
-                          }
-                          onMutateDoc={(mutator) =>
-                            handleMutateRowDoc(row, item, mutator)
-                          }
-                          onOpenSubResourceDrawer={() =>
-                            onOpenSubResourceDrawer(row.resPath, dirtyKey)
-                          }
-                        />
+                        <div className={isLocked ? "opacity-70" : undefined}>
+                          <CellEditor
+                            projectRoot={projectRoot}
+                            field={item.field}
+                            value={cellVal}
+                            doc={cellDoc}
+                            index={index}
+                            columnSamplePaths={
+                              columnSamplePathsByField[item.field.name]
+                            }
+                            compact
+                            rowDensity={displaySettings.rowDensity}
+                            gridManaged
+                            readOnly={isLocked}
+                            isSelected={isSingleSelected}
+                            isEditing={isCellEditing}
+                            editRequest={cellEditReq}
+                            multilineExpanded={isCellExpanded}
+                            onSelectCell={() => selectCell(row, item)}
+                            onRequestEdit={(mode, initialDraft) =>
+                              requestEditCell(
+                                row,
+                                item,
+                                mode ?? "edit",
+                                initialDraft
+                              )
+                            }
+                            onEditComplete={(action) =>
+                              handleCellEditComplete(row, item, action)
+                            }
+                            onChange={(updater) =>
+                              handleCellChange(
+                                row,
+                                item,
+                                updater,
+                                multilineMergeKey
+                                  ? { historyMergeKey: multilineMergeKey }
+                                  : undefined
+                              )
+                            }
+                            onRevertEdit={
+                              multilineMergeKey
+                                ? () =>
+                                    onFinishCoalescedEdit?.(
+                                      multilineMergeKey,
+                                      "revert"
+                                    )
+                                : undefined
+                            }
+                            onCommitEditSession={
+                              multilineMergeKey
+                                ? (unchanged) => {
+                                    if (unchanged) {
+                                      onFinishCoalescedEdit?.(
+                                        multilineMergeKey,
+                                        "discard_noop"
+                                      );
+                                    }
+                                  }
+                                : undefined
+                            }
+                            onMutateDoc={(mutator) =>
+                              handleMutateRowDoc(row, item, mutator)
+                            }
+                            onOpenSubResourceDrawer={() =>
+                              onOpenSubResourceDrawer(row.resPath, dirtyKey)
+                            }
+                          />
+                        </div>
+                        {isCellImeComposing && imePreview && (
+                          <div
+                            aria-hidden="true"
+                            className={`pointer-events-none absolute inset-[2px] z-[5] flex ${
+                              isCellExpanded
+                                ? "items-start py-1.5"
+                                : "items-center"
+                            } px-1.5 rounded bg-[#2a2a2f] border border-[#5c85d6]/80 ${fontCls} text-left text-[#e4e4e7] truncate`}
+                          >
+                            <span className="underline decoration-[#7ea1e8] underline-offset-2 truncate">
+                              {imePreview.text}
+                            </span>
+                          </div>
+                        )}
                         {renderCellOverlays(
                           rowIdx,
                           fieldIdx,
                           isCellInSelection,
                           isSingleSelected,
                           isFocusCell,
-                          isCellEditing,
+                          isCellEditing || isCellImeComposing,
                           isCellInCopiedSource
                         )}
                       </td>
@@ -4093,6 +5894,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       {contextMenuPortals}
       </div>
       {stickyHeaderBottomShadow}
+      {imeProxyInput}
     </div>
   );
 };
