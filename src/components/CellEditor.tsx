@@ -2755,9 +2755,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       const locSingleLinePreview = field.multiline
         ? formatMultilineCellPreview(locValue)
         : locValue;
-      const untranslatedLabel = hasActiveLocaleCol
-        ? `(未翻译) ${strVal}`
-        : `(无 ${activeLocale} 列) ${strVal}`;
+      const untranslatedLabel = strVal;
 
       const openPopoverFromEl = (el: HTMLElement) => {
         const anchor = el.closest("td") ?? el.parentElement ?? el;
@@ -2784,7 +2782,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           onDoubleClick={(e) => e.stopPropagation()}
           className={`shrink-0 h-[16px] w-[16px] rounded flex items-center justify-center transition-colors cursor-pointer ${
             isUntranslated
-              ? "text-[#7a7a88] hover:text-[#a5c4ff] hover:bg-[#2a3347]"
+              ? "text-[#d4a054] hover:text-[#e6b76c] hover:bg-[#332b1f]"
               : "text-[#6f91d6]/75 hover:text-[#a5c4ff] hover:bg-[#2a3347]"
           }`}
         >
@@ -2803,7 +2801,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                 onSelectCell?.();
               }}
               className={`relative w-full h-[100px] pl-1.5 pr-6 py-1.5 rounded border border-transparent ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${
-                isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+                isUntranslated ? "text-[#7c7c88] italic" : "text-[#e4e4e7]"
               }`}
             >
               {isUntranslated ? untranslatedLabel : locValue}
@@ -2819,7 +2817,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               onSelectCell?.();
             }}
             className={`${baseInputCls} !hover:bg-transparent flex items-center gap-1 min-w-0 select-none cursor-default ${
-              isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+              isUntranslated ? "text-[#7c7c88] italic" : "text-[#e4e4e7]"
             }`}
           >
             <span className="truncate flex-1 min-w-0">
@@ -2843,7 +2841,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               />
               <div
                 {...locTooltip}
-                className={`${baseInputCls} flex items-center gap-1 min-w-0 select-none cursor-default text-[#71717a] italic`}
+                className={`${baseInputCls} flex items-center gap-1 min-w-0 select-none cursor-default text-[#7c7c88] italic`}
               >
                 <span className="truncate flex-1 min-w-0">
                   {untranslatedLabel}
@@ -2969,7 +2967,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                 onRequestEdit?.("edit");
               }}
               className={`relative w-full h-[100px] pl-1.5 pr-6 py-1.5 rounded border border-transparent hover:bg-[#26262c] transition-colors ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${
-                isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+                isUntranslated ? "text-[#7c7c88] italic" : "text-[#e4e4e7]"
               }`}
             >
               {isUntranslated ? untranslatedLabel : locValue}
@@ -3004,7 +3002,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               onRequestEdit?.("edit");
             }}
             className={`${baseInputCls} flex items-center gap-1 min-w-0 select-none cursor-default ${
-              isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+              isUntranslated ? "text-[#7c7c88] italic" : "text-[#e4e4e7]"
             }`}
           >
             <span className="truncate flex-1 min-w-0">
@@ -3039,7 +3037,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                     nextStr
                   )
                 }
-                className={`${baseInputCls} flex-1 min-w-0 truncate text-[#e4e4e7] placeholder-[#71717a] placeholder:italic`}
+                className={`${baseInputCls} flex-1 min-w-0 truncate text-[#e4e4e7] placeholder-[#7c7c88] placeholder:italic`}
               />
             ) : (
               <div
@@ -3051,7 +3049,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                   e.stopPropagation();
                   openPopoverFromEl(e.currentTarget);
                 }}
-                className={`${baseInputCls} flex-1 min-w-0 flex items-center truncate text-[#71717a] italic select-none cursor-default`}
+                className={`${baseInputCls} flex-1 min-w-0 flex items-center truncate text-[#7c7c88] italic select-none cursor-default`}
               >
                 <span className="truncate">{untranslatedLabel}</span>
               </div>

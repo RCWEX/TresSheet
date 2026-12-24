@@ -170,7 +170,11 @@ describe("localizationCsv — RFC 4180 lossless parsing & serialization", () => 
 describe("localizationCsv — strict detection & priority indexing", () => {
   it("validates Godot locale codes accurately and rejects non-locale data columns", () => {
     expect(isValidGodotLocaleCode("en")).toBe(true);
+    expect(isValidGodotLocaleCode("zh")).toBe(true);
     expect(isValidGodotLocaleCode("zh_CN")).toBe(true);
+    expect(isValidGodotLocaleCode("zh_Hans")).toBe(true);
+    expect(isValidGodotLocaleCode("zh_Hant")).toBe(true);
+    expect(isValidGodotLocaleCode("zh_Hans_CN")).toBe(true);
     expect(isValidGodotLocaleCode("zh_Hant_TW")).toBe(true);
     expect(isValidGodotLocaleCode("pt_BR")).toBe(true);
     expect(isValidGodotLocaleCode("es_419")).toBe(true);
@@ -183,6 +187,31 @@ describe("localizationCsv — strict detection & priority indexing", () => {
     expect(isValidGodotLocaleCode("_context")).toBe(false);
     expect(isValidGodotLocaleCode("?context")).toBe(false);
     expect(isValidGodotLocaleCode("_comments")).toBe(false);
+
+    const scriptTagCsv = detectAndParseLocalizationCsv(
+      {
+        resPath: "res://i18n/scripts.csv",
+        absPath: "C:/proj/i18n/scripts.csv",
+        content: "keys,zh,zh_Hans,zh_Hant,en\nTITLE,标题,简体标题,繁體標題,Title\n",
+        mtimeMs: 1,
+      },
+      new Map()
+    );
+    expect(scriptTagCsv).not.toBeNull();
+    expect(scriptTagCsv!.localeColumns.map((c) => c.locale)).toEqual([
+      "zh",
+      "zh_Hans",
+      "zh_Hant",
+      "en",
+    ]);
+    const idx = buildProjectLocalizationIndex([scriptTagCsv!]);
+    expect(idx.availableLocales).toEqual(["zh", "zh_Hans", "zh_Hant", "en"]);
+    expect(idx.entriesByKey["TITLE"].locales).toEqual({
+      zh: "标题",
+      zh_Hans: "简体标题",
+      zh_Hant: "繁體標題",
+      en: "Title",
+    });
   });
 
   it("rejects ordinary game data CSVs while accepting genuine Godot localization CSVs", () => {

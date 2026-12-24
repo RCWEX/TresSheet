@@ -41,7 +41,12 @@ export function locTooltipAttrs(
 ): LocTooltipAttributes {
   const relCsvPath = entry.csvResPath.replace(/^res:\/\//, "");
   const orderedLocales =
-    entry.csvLocales.length > 0 ? entry.csvLocales : Object.keys(entry.locales);
+    entry.csvLocales.length > 0
+      ? [...entry.csvLocales]
+      : Object.keys(entry.locales);
+  if (activeLocale && !orderedLocales.includes(activeLocale)) {
+    orderedLocales.unshift(activeLocale);
+  }
 
   const rows: [string, string][] = orderedLocales
     .slice(0, maxLocales)

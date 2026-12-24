@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowDownAZ,
   ArrowLeftRight,
+  Check,
+  ChevronDown,
   Eye,
   Filter,
   Languages,
@@ -96,9 +98,70 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   const displayBtnRef = useRef<HTMLButtonElement>(null);
   const displayPopRef = useRef<HTMLDivElement>(null);
+  const [localeMenuOpen, setLocaleMenuOpen] = useState(false);
+  const localeBtnRef = useRef<HTMLButtonElement>(null);
+  const localePopRef = useRef<HTMLDivElement>(null);
+  const [localePopPos, setLocalePopPos] = useState({
+    top: 44,
+    left: 0,
+    minWidth: 92,
+  });
   const fileSearchInputRef = useRef<HTMLInputElement>(null);
   const fieldSearchInputRef = useRef<HTMLInputElement>(null);
   const [popPos, setPopPos] = useState({ top: 44, left: 0 });
+
+  useLayoutEffect(() => {
+    if (!localeMenuOpen || !localeBtnRef.current) return;
+    const updateLocalePos = () => {
+      if (!localeBtnRef.current) return;
+      const r = localeBtnRef.current.getBoundingClientRect();
+      const viewportW =
+        document.documentElement.clientWidth || window.innerWidth;
+      const left = Math.max(8, Math.min(r.left, viewportW - Math.max(r.width, 120) - 8));
+      setLocalePopPos({
+        top: r.bottom + 4,
+        left,
+        minWidth: Math.round(r.width),
+      });
+    };
+    updateLocalePos();
+    window.addEventListener("resize", updateLocalePos);
+    return () => window.removeEventListener("resize", updateLocalePos);
+  }, [localeMenuOpen]);
+
+  useEffect(() => {
+    if (!localeMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        localePopRef.current &&
+        !localePopRef.current.contains(e.target as Node) &&
+        localeBtnRef.current &&
+        !localeBtnRef.current.contains(e.target as Node)
+      ) {
+        setLocaleMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setLocaleMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [localeMenuOpen]);
+
+  useEffect(() => {
+    if (availableLocales.length === 0 && localeMenuOpen) {
+      setLocaleMenuOpen(false);
+    }
+  }, [availableLocales.length, localeMenuOpen]);
 
   useEffect(() => {
     if (!displayMenuOpen) return;
@@ -294,16 +357,27 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       {/* Optional Localization Language Switcher (zero-presence when project has no localization CSV) */}
       {availableLocales.length > 0 && onActiveLocaleChange && (
-        <div
+        <button
+          ref={localeBtnRef}
+          type="button"
+          aria-label="本地化语言切换"
+          aria-haspopup="listbox"
+          aria-expanded={localeMenuOpen}
+          onClick={() => {
+            setDisplayMenuOpen(false);
+            setLocaleMenuOpen((v) => !v);
+          }}
           data-tooltip={
             activeLocale
               ? `当前译文模式：${activeLocale}（编辑命中格将写回 .csv）`
               : "切换本地化译文预览与原地编辑"
           }
-          className={`flex items-center gap-1 rounded px-1.5 h-7 shrink-0 border transition-colors ${
+          className={`w-[92px] h-7 px-1.5 rounded border text-xs flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
             activeLocale
-              ? "bg-[#252c3b] border-[#5c85d6]/65 text-[#dce5f7]"
-              : "bg-[#26262b] border-[#32323a] text-[#d4d4d8]"
+              ? "bg-[#252c3b] border-[#5c85d6]/65 text-[#dce5f7] hover:bg-[#2a3244]"
+              : localeMenuOpen
+              ? "bg-[#2a2a31] border-[#5c85d6]/60 text-[#e4e4e7]"
+              : "bg-[#26262b] border-[#32323a] text-[#d4d4d8] hover:bg-[#2b2b32] hover:border-[#3e3e48]"
           }`}
         >
           <Languages
@@ -311,28 +385,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               activeLocale ? "text-[#7ea1e8]" : "text-[#71717a]"
             }`}
           />
-          <select
-            aria-label="本地化语言切换"
-            value={activeLocale ?? ""}
-            onChange={(e) =>
-              onActiveLocaleChange(e.target.value ? e.target.value : null)
-            }
-            className="bg-transparent text-xs cursor-pointer outline-none max-w-[96px]"
-          >
-            <option value="" className="bg-[#242428] text-[#e4e4e7]">
-              原始 Key
-            </option>
-            {availableLocales.map((loc) => (
-              <option
-                key={loc}
-                value={loc}
-                className="bg-[#242428] text-[#e4e4e7]"
-              >
-                {loc}
-              </option>
-            ))}
-          </select>
-        </div>
+          <span className="flex-1 min-w-0 truncate text-left font-mono text-[11.5px]">
+            {activeLocale ?? "Key"}
+          </span>
+          <ChevronDown
+            className={`w-3 h-3 shrink-0 transition-transform ${
+              activeLocale ? "text-[#8ca8df]" : "text-[#71717a]"
+            } ${localeMenuOpen ? "rotate-180" : ""}`}
+          />
+        </button>
       )}
 
       {/* Right Control Cluster — strictly shrink-0 so never clipped at 125%~160% zoom */}
@@ -425,6 +486,73 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </span>
         </button>
       </div>
+
+      {/* Localization Language Dropdown Popover */}
+      {localeMenuOpen &&
+        availableLocales.length > 0 &&
+        onActiveLocaleChange &&
+        createPortal(
+          <div
+            ref={localePopRef}
+            role="listbox"
+            aria-label="选择本地化语言"
+            data-popover-open="true"
+            style={{
+              top: localePopPos.top,
+              left: localePopPos.left,
+              minWidth: localePopPos.minWidth,
+            }}
+            className="fixed z-50 w-max max-w-[240px] max-h-[280px] overflow-y-auto rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/65 py-1 select-none ts-thin-scrollbar"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="option"
+              aria-selected={activeLocale === null}
+              onClick={() => {
+                onActiveLocaleChange(null);
+                setLocaleMenuOpen(false);
+              }}
+              className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-3 whitespace-nowrap transition-colors cursor-pointer ${
+                activeLocale === null
+                  ? "bg-[#2b2f3a] text-[#f4f4f5] font-medium"
+                  : "text-[#d4d4d8] hover:bg-[#2a2a31]"
+              }`}
+            >
+              <span className="font-mono">Key</span>
+              {activeLocale === null && (
+                <Check className="w-3 h-3 text-[#7ea1e8] shrink-0" />
+              )}
+            </button>
+            <div className="my-1 border-t border-[#2d2d34]" />
+            {availableLocales.map((loc) => {
+              const selected = activeLocale === loc;
+              return (
+                <button
+                  key={loc}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => {
+                    onActiveLocaleChange(loc);
+                    setLocaleMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-3 whitespace-nowrap transition-colors cursor-pointer ${
+                    selected
+                      ? "bg-[#2b2f3a] text-[#f4f4f5] font-medium"
+                      : "text-[#d4d4d8] hover:bg-[#2a2a31]"
+                  }`}
+                >
+                  <span className="font-mono">{loc}</span>
+                  {selected && (
+                    <Check className="w-3 h-3 text-[#7ea1e8] shrink-0" />
+                  )}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
 
       {/* Display Settings Popover */}
       {displayMenuOpen &&
