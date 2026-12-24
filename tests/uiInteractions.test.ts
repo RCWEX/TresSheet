@@ -30,6 +30,15 @@ import {
   popCoalescedHistoryEntry,
   pushOrMergeHistoryEntry,
 } from "../src/utils/editHistory";
+import { resolveGlobalUndoTargetAction } from "../src/utils/editableTarget";
+import {
+  filterValidFlattenedFields,
+  isFieldFlattenable,
+  removeSheetFlattenedFields,
+  sanitizeFlattenedFieldsBySheet,
+  setSheetFlattenedField,
+} from "../src/utils/flattenedFields";
+import { updateFlattenedDictEntryKey } from "../src/godot/typedDictOps";
 import { TresDocument } from "../src/godot/types";
 
 describe("ExtResourcePicker fixed panel layout (no collapse during search)", () => {
@@ -567,5 +576,288 @@ describe("Sidebar width clamping, sheet rename fallback, and Group-first header 
     expect(popped!.nextStack).toHaveLength(1);
     expect(popped!.nextStack[0].changes[0].beforeDoc).toBe(doc0);
     expect(popped!.nextStack[0].changes[0].afterDoc).toBe(doc2);
+  });
+});
+
+describe("Global Undo/Redo target resolution for clean vs modified draft inputs", () => {
+  const makeEl = (
+    tagName: string,
+    opts?: {
+      type?: string;
+      dataset?: Record<string, string | undefined>;
+      isContentEditable?: boolean;
+    }
+  ): Element =>
+    ({
+      tagName,
+      type: opts?.type,
+      dataset: opts?.dataset ?? {},
+      isContentEditable: opts?.isContentEditable ?? false,
+    }) as unknown as Element;
+
+  it("allows global Undo/Redo on non-text elements, checkboxes, buttons, and IME proxy", () => {
+    expect(resolveGlobalUndoTargetAction(null)).toBe("allow");
+    expect(resolveGlobalUndoTargetAction(makeEl("BODY"))).toBe("allow");
+    expect(resolveGlobalUndoTargetAction(makeEl("BUTTON"))).toBe("allow");
+    expect(
+      resolveGlobalUndoTargetAction(makeEl("INPUT", { type: "checkbox" }))
+    ).toBe("allow");
+    expect(
+      resolveGlobalUndoTargetAction(makeEl("INPUT", { type: "button" }))
+    ).toBe("allow");
+    expect(
+      resolveGlobalUndoTargetAction(makeEl("INPUT", { type: "color" }))
+    ).toBe("allow");
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("INPUT", { type: "text", dataset: { imeProxy: "true" } })
+      )
+    ).toBe("allow");
+  });
+
+  it("returns blur_and_allow for unmodified managed draft inputs and textareas", () => {
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("INPUT", {
+          type: "text",
+          dataset: { dictKeyInput: "true", draftClean: "true" },
+        })
+      )
+    ).toBe("blur_and_allow");
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("INPUT", {
+          type: "text",
+          dataset: { draftInput: "true", draftClean: "true" },
+        })
+      )
+    ).toBe("blur_and_allow");
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("TEXTAREA", {
+          dataset: { draftInput: "true", draftClean: "true" },
+        })
+      )
+    ).toBe("blur_and_allow");
+  });
+
+  it("blocks global Undo/Redo once user has typed in draft input or focused regular search/modal inputs", () => {
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("INPUT", {
+          type: "text",
+          dataset: { dictKeyInput: "true" },
+        })
+      )
+    ).toBe("block");
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("INPUT", {
+          type: "text",
+          dataset: { draftInput: "true", draftClean: "false" },
+        })
+      )
+    ).toBe("block");
+    expect(
+      resolveGlobalUndoTargetAction(makeEl("INPUT", { type: "search" }))
+    ).toBe("block");
+    expect(resolveGlobalUndoTargetAction(makeEl("TEXTAREA"))).toBe("block");
+    expect(
+      resolveGlobalUndoTargetAction(
+        makeEl("DIV", { isContentEditable: true })
+      )
+    ).toBe("block");
+  });
+
+  it("short-circuits updateFlattenedDictEntryKey when key value is unchanged so blur never pushes no-op Undo", () => {
+    const idx = buildGdProjectIndex([
+      {
+        resPath: "res://scripts/dict_holder.gd",
+        uid: "uid://dh",
+        content: `
+class_name DictHolder
+extends Resource
+
+@export var counts: Dictionary[int, int] = {}
+`,
+      },
+    ]);
+    const field = idx.classes["DictHolder"].allFields.find(
+      (f) => f.name === "counts"
+    )!;
+    const doc: TresDocument = {
+      header: {
+        type: "Resource",
+        scriptClass: "DictHolder",
+        format: 3,
+        rawHeaderLine:
+          '[gd_resource type="Resource" script_class="DictHolder" format=3]',
+      },
+      extResources: [],
+      subResources: [],
+      resource: {
+        properties: [
+          {
+            key: "counts",
+            value: {
+              kind: "typed_dict",
+              keyType: "int",
+              valueType: "int",
+              entries: [
+                {
+                  key: { kind: "int", value: 0 },
+                  value: { kind: "int", value: 5 },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    expect(
+      updateFlattenedDictEntryKey(doc, field, 0, { kind: "int", value: 0 }, idx)
+    ).toBe(false);
+    expect(
+      updateFlattenedDictEntryKey(doc, field, 0, { kind: "int", value: 2 }, idx)
+    ).toBe(true);
+  });
+});
+
+describe("Flattened field persistence & robust schema-change filtering", () => {
+  const index = buildGdProjectIndex([
+    {
+      resPath: "res://scripts/stats_block.gd",
+      uid: "uid://stats",
+      content: `
+class_name StatsBlock
+extends Resource
+
+@export var hp: int = 100
+@export var atk: int = 10
+@export var def: int = 5
+`,
+    },
+    {
+      resPath: "res://scripts/pair_struct.gd",
+      uid: "uid://pair",
+      content: `
+class_name PairStruct
+extends Resource
+
+@export var a: int = 1
+@export var b: int = 2
+`,
+    },
+    {
+      resPath: "res://scripts/empty_res.gd",
+      uid: "uid://empty",
+      content: `
+class_name EmptyRes
+extends Resource
+`,
+    },
+    {
+      resPath: "res://scripts/hero_data.gd",
+      uid: "uid://hero",
+      content: `
+class_name HeroData
+extends Resource
+
+@export var title: String = ""
+@export var stats: StatsBlock
+@export var pair: PairStruct
+@export var empty_sub: EmptyRes
+@export var tags: Array[String] = []
+@export var nested_subs: Array[StatsBlock] = []
+@export var bonuses: Dictionary[String, int] = {}
+@export var raw_dict: Dictionary = {}
+`,
+    },
+  ]);
+
+  const heroFields = index.classes["HeroData"].allFields;
+  const fieldByName = (name: string) =>
+    heroFields.find((f) => f.name === name)!;
+
+  it("identifies flattenable SubResource, Array[T], and Dictionary[K, V] fields while excluding ineligible types", () => {
+    expect(isFieldFlattenable(fieldByName("stats"), index)).toBe(true);
+    expect(isFieldFlattenable(fieldByName("tags"), index)).toBe(true);
+    expect(isFieldFlattenable(fieldByName("bonuses"), index)).toBe(true);
+
+    // Non-flattenable fields: scalar, 2-field inline struct, empty SubResource, Array[SubResource], untyped Dictionary
+    expect(isFieldFlattenable(fieldByName("title"), index)).toBe(false);
+    expect(isFieldFlattenable(fieldByName("pair"), index)).toBe(false);
+    expect(isFieldFlattenable(fieldByName("empty_sub"), index)).toBe(false);
+    expect(isFieldFlattenable(fieldByName("nested_subs"), index)).toBe(false);
+    expect(isFieldFlattenable(fieldByName("raw_dict"), index)).toBe(false);
+  });
+
+  it("filters persisted flattened fields cleanly when .gd fields are deleted or change to non-flattenable types", () => {
+    const saved = {
+      stats: true,
+      tags: true,
+      bonuses: true,
+      deleted_field: true,
+      title: true, // e.g. previously a SubResource, now changed to String
+      pair: true, // e.g. shrunk to 2-field inline struct
+      raw_dict: true, // e.g. changed to untyped Dictionary
+      stats_disabled: false,
+    };
+
+    expect(filterValidFlattenedFields(saved, heroFields, index)).toEqual({
+      stats: true,
+      tags: true,
+      bonuses: true,
+    });
+    expect(filterValidFlattenedFields(undefined, heroFields, index)).toEqual({});
+  });
+
+  it("sanitizes persisted JSON payloads and toggles/cleans per-sheet flattened states without leaving empty shells", () => {
+    const dirtyJson = {
+      sheet_a: { stats: true, tags: false, bad: "yes", "": true },
+      sheet_empty: { a: false },
+      sheet_invalid: ["stats"],
+      "": { stats: true },
+    };
+    const sanitized = sanitizeFlattenedFieldsBySheet(dirtyJson);
+    expect(sanitized).toEqual({
+      sheet_a: { stats: true },
+    });
+
+    const added = setSheetFlattenedField(sanitized, "sheet_a", "bonuses", true);
+    expect(added).toEqual({
+      sheet_a: { stats: true, bonuses: true },
+    });
+    // No-op when already enabled returns same reference
+    expect(setSheetFlattenedField(added, "sheet_a", "bonuses", true)).toBe(added);
+
+    const collapsedOne = setSheetFlattenedField(
+      added,
+      "sheet_a",
+      "stats",
+      false
+    );
+    expect(collapsedOne).toEqual({
+      sheet_a: { bonuses: true },
+    });
+
+    const collapsedAll = setSheetFlattenedField(
+      collapsedOne,
+      "sheet_a",
+      "bonuses",
+      false
+    );
+    expect(collapsedAll).toEqual({});
+
+    const withTwoSheets = setSheetFlattenedField(
+      added,
+      "sheet_b",
+      "tags",
+      true
+    );
+    expect(removeSheetFlattenedFields(withTwoSheets, "sheet_a")).toEqual({
+      sheet_b: { tags: true },
+    });
   });
 });

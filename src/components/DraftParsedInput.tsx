@@ -88,12 +88,23 @@ export function DraftParsedInput<T>({
   const skipNextBlurRef = useRef(false);
   const composingRef = useRef(false);
   const preserveInitialDraftOnFocusRef = useRef(Boolean(autoFocus));
-  const didEditRef = useRef(
-    Boolean(autoFocus && initialDraft !== undefined && initialDraft.length > 0)
+  const initialHasLocalEdit = Boolean(
+    autoFocus && initialDraft !== undefined && initialDraft.length > 0
   );
+  const [hasLocalEdit, setHasLocalEdit] = useState(initialHasLocalEdit);
+  const hasLocalEditRef = useRef(initialHasLocalEdit);
+  hasLocalEditRef.current = hasLocalEdit;
+  const didEditRef = useRef(initialHasLocalEdit);
+  const [focusInitialDraft, setFocusInitialDraft] = useState(() =>
+    autoFocus && initialDraft !== undefined ? initialDraft : format(value)
+  );
+  const focusInitialDraftRef = useRef(focusInitialDraft);
+  focusInitialDraftRef.current = focusInitialDraft;
 
   const eq = isEqual ?? ((a: T, b: T) => Object.is(a, b));
   const displayValue = editing ? draft : format(value);
+  const isDraftClean =
+    !hasLocalEdit && (!editing || draft === focusInitialDraft);
 
   useEffect(() => {
     if (!autoFocus) return;
@@ -115,6 +126,16 @@ export function DraftParsedInput<T>({
   const commitDraft = (explicitConfirm = false) => {
     const parsed = parse(draftRef.current);
     setEditing(false);
+    const shouldSkipUntouchedBlur =
+      !explicitConfirm &&
+      !hasLocalEditRef.current &&
+      draftRef.current === focusInitialDraftRef.current;
+    hasLocalEditRef.current = false;
+    setHasLocalEdit(false);
+    if (shouldSkipUntouchedBlur) {
+      didEditRef.current = false;
+      return;
+    }
     if (parsed !== null) {
       if (
         !eq(parsed, value) ||
@@ -124,14 +145,20 @@ export function DraftParsedInput<T>({
         onCommit(parsed);
       }
     }
+    didEditRef.current = false;
   };
 
   const cancelDraft = () => {
     skipNextBlurRef.current = true;
     setEditing(false);
+    hasLocalEditRef.current = false;
+    setHasLocalEdit(false);
+    didEditRef.current = false;
     const original = format(value);
     draftRef.current = original;
     setDraft(original);
+    focusInitialDraftRef.current = original;
+    setFocusInitialDraft(original);
     inputRef.current?.blur();
   };
 
@@ -140,6 +167,7 @@ export function DraftParsedInput<T>({
       ref={inputRef}
       type="text"
       data-draft-input="true"
+      data-draft-clean={isDraftClean ? "true" : undefined}
       inputMode={inputMode}
       spellCheck={false}
       autoComplete="off"
@@ -170,17 +198,26 @@ export function DraftParsedInput<T>({
         skipNextBlurRef.current = false;
         if (preserveInitialDraftOnFocusRef.current) {
           preserveInitialDraftOnFocusRef.current = false;
+          focusInitialDraftRef.current = draftRef.current;
+          setFocusInitialDraft(draftRef.current);
           setEditing(true);
         } else {
           const formatted = format(value);
           draftRef.current = formatted;
           setDraft(formatted);
+          focusInitialDraftRef.current = formatted;
+          setFocusInitialDraft(formatted);
+          hasLocalEditRef.current = false;
+          setHasLocalEdit(false);
+          didEditRef.current = false;
           setEditing(true);
         }
         onFocusEdit?.();
       }}
       onChange={(e) => {
         didEditRef.current = true;
+        hasLocalEditRef.current = true;
+        setHasLocalEdit(true);
         draftRef.current = e.target.value;
         setDraft(e.target.value);
       }}
@@ -225,6 +262,10 @@ export function DraftParsedInput<T>({
         }
         if (editing) {
           commitDraft();
+        } else {
+          hasLocalEditRef.current = false;
+          setHasLocalEdit(false);
+          didEditRef.current = false;
         }
         onEditComplete?.("blur");
       }}

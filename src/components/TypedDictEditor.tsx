@@ -19,6 +19,7 @@ import {
 } from "../godot/subResourceOps";
 import { isFlattenableSimpleArrayField } from "../godot/flattenedArrayOps";
 import {
+  areDictKeysEqual,
   computeDictEntryColumnTracks,
   createDictValueFieldDef,
   generateNextUniqueDictKey,
@@ -226,13 +227,22 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     formatTextKey(currentKey)
   );
   const [isTextFocused, setIsTextFocused] = useState(false);
+  const [hasLocalEdit, setHasLocalEdit] = useState(false);
+  const hasLocalEditRef = useRef(false);
+  hasLocalEditRef.current = hasLocalEdit;
+  const [isComposing, setIsComposing] = useState(false);
   const skipNextBlurRef = useRef(false);
+  const formattedCurrentKey = formatTextKey(currentKey);
+  const isTextDraftClean =
+    !hasLocalEdit && !isComposing && !dupError && textDraft === formattedCurrentKey;
 
   // Sync external key updates when not actively editing text
   useEffect(() => {
     if (!isTextFocused) {
       setTextDraft(formatTextKey(currentKey));
       setDupError(null);
+      hasLocalEditRef.current = false;
+      setHasLocalEdit(false);
     }
   }, [currentKey, isTextFocused]);
 
@@ -366,6 +376,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         : { kind: "string", value: s };
 
     const handleChange = (nextStr: string) => {
+      hasLocalEditRef.current = true;
+      setHasLocalEdit(true);
       setTextDraft(nextStr);
       const candidate = makeKey(nextStr);
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
@@ -377,6 +389,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     };
 
     const revertDraft = () => {
+      hasLocalEditRef.current = false;
+      setHasLocalEdit(false);
       setTextDraft(formatTextKey(currentKey));
       setDupError(null);
     };
@@ -386,6 +400,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         <input
           type="text"
           data-dict-key-input="true"
+          data-draft-clean={isTextDraftClean ? "true" : undefined}
           value={textDraft}
           placeholder={keyKind === "StringName" ? '&"key"' : "键名…"}
           data-tooltip={dupError || undefined}
@@ -400,8 +415,12 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           onFocus={() => {
             skipNextBlurRef.current = false;
             setIsTextFocused(true);
+            hasLocalEditRef.current = false;
+            setHasLocalEdit(false);
             onFocusEdit?.();
           }}
+          onCompositionStart={() => setIsComposing(true)}
+          onCompositionEnd={() => setIsComposing(false)}
           onChange={(e) => handleChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
@@ -420,6 +439,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               e.nativeEvent.stopImmediatePropagation();
               skipNextBlurRef.current = true;
               if (dupError) revertDraft();
+              hasLocalEditRef.current = false;
+              setHasLocalEdit(false);
               setIsTextFocused(false);
               e.currentTarget.blur();
               onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
@@ -429,6 +450,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               e.nativeEvent.stopImmediatePropagation();
               skipNextBlurRef.current = true;
               if (dupError) revertDraft();
+              hasLocalEditRef.current = false;
+              setHasLocalEdit(false);
               setIsTextFocused(false);
               if (!e.shiftKey && onTabNext) {
                 onTabNext();
@@ -440,6 +463,9 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           }}
           onBlur={() => {
             setIsTextFocused(false);
+            setIsComposing(false);
+            hasLocalEditRef.current = false;
+            setHasLocalEdit(false);
             if (skipNextBlurRef.current) {
               skipNextBlurRef.current = false;
               return;
@@ -494,7 +520,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         return;
       }
       setDupError(null);
-      if (commitNow) {
+      if (commitNow && !areDictKeysEqual(currentKey, doc, candidate, doc)) {
         onCommitKey(candidate);
       }
     };
@@ -504,6 +530,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         <input
           type="text"
           data-dict-key-input="true"
+          data-draft-clean={isTextDraftClean ? "true" : undefined}
           inputMode={isFloat ? "decimal" : "numeric"}
           value={textDraft}
           data-tooltip={dupError || undefined}
@@ -518,10 +545,16 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           onFocus={() => {
             skipNextBlurRef.current = false;
             setIsTextFocused(true);
+            hasLocalEditRef.current = false;
+            setHasLocalEdit(false);
             onFocusEdit?.();
           }}
+          onCompositionStart={() => setIsComposing(true)}
+          onCompositionEnd={() => setIsComposing(false)}
           onChange={(e) => {
             const v = e.target.value;
+            hasLocalEditRef.current = true;
+            setHasLocalEdit(true);
             setTextDraft(v);
             const parsed = parseNum(v);
             if (parsed !== null) {
@@ -545,6 +578,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               e.nativeEvent.stopImmediatePropagation();
               skipNextBlurRef.current = true;
               validateAndMaybeCommit(textDraft, true);
+              hasLocalEditRef.current = false;
+              setHasLocalEdit(false);
               setIsTextFocused(false);
               e.currentTarget.blur();
               if (compact) {
@@ -556,6 +591,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               e.nativeEvent.stopImmediatePropagation();
               skipNextBlurRef.current = true;
               validateAndMaybeCommit(textDraft, true);
+              hasLocalEditRef.current = false;
+              setHasLocalEdit(false);
               setIsTextFocused(false);
               if (!e.shiftKey && onTabNext) {
                 onTabNext();
@@ -570,6 +607,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               skipNextBlurRef.current = true;
               setTextDraft(formatTextKey(currentKey));
               setDupError(null);
+              hasLocalEditRef.current = false;
+              setHasLocalEdit(false);
               setIsTextFocused(false);
               e.currentTarget.blur();
               onEditComplete?.("escape");
@@ -577,11 +616,17 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           }}
           onBlur={() => {
             setIsTextFocused(false);
+            setIsComposing(false);
+            const hadLocalEdit = hasLocalEditRef.current;
+            hasLocalEditRef.current = false;
+            setHasLocalEdit(false);
             if (skipNextBlurRef.current) {
               skipNextBlurRef.current = false;
               return;
             }
-            validateAndMaybeCommit(textDraft, true);
+            if (hadLocalEdit || dupError) {
+              validateAndMaybeCommit(textDraft, true);
+            }
             if (compact) {
               onEditComplete?.("blur");
             }
@@ -1678,7 +1723,7 @@ function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
   if (!container) return [];
   return Array.from(
     container.querySelectorAll<HTMLElement>(
-      'input:not([type="hidden"]):not([disabled]), button:not([disabled]), select:not([disabled])'
+      'input:not([type="hidden"]):not([type="color"]):not([disabled]), button:not([disabled]), select:not([disabled])'
     )
   );
 }
@@ -1820,36 +1865,48 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   const valContainerRef = useRef<HTMLDivElement>(null);
   const lastHandledEditTokenRef = useRef(0);
   const lastHandledPendingFocusTokenRef = useRef(0);
+  const onPendingKeyFocusConsumedRef = useRef(onPendingKeyFocusConsumed);
+  onPendingKeyFocusConsumedRef.current = onPendingKeyFocusConsumed;
 
   const entry = slotIndex < entries.length ? entries[slotIndex] : undefined;
+  const hasEntry = Boolean(entry);
   const compositeDefer = !isSelected;
 
-  // Relay focus precisely to the newly created entry's Key control after append render settles
+  // Relay focus precisely to the newly created entry's Key control after append render settles.
+  // Keep deps minimal (`[hasEntry, pendingKeyFocusToken]`) so parent selection updates do not cancel the rAF.
   useEffect(() => {
     if (
-      !entry ||
+      !hasEntry ||
       pendingKeyFocusToken <= 0 ||
       pendingKeyFocusToken === lastHandledPendingFocusTokenRef.current
     ) {
       return;
     }
-    lastHandledPendingFocusTokenRef.current = pendingKeyFocusToken;
     const raf = window.requestAnimationFrame(() => {
       const focusables = getFocusableElements(keyContainerRef.current);
-      focusElementCleanly(focusables[0], true);
-      onPendingKeyFocusConsumed?.();
+      if (focusables.length > 0) {
+        lastHandledPendingFocusTokenRef.current = pendingKeyFocusToken;
+        focusElementCleanly(focusables[0], true);
+        onPendingKeyFocusConsumedRef.current?.();
+      }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [entry, pendingKeyFocusToken, onPendingKeyFocusConsumed]);
+  }, [hasEntry, pendingKeyFocusToken]);
 
   // Focus Key control when F2 / edit mode is explicitly requested on a populated slot
   useEffect(() => {
-    if (!entry || !editRequest || editRequest.mode !== "edit") return;
+    if (!hasEntry || !editRequest || editRequest.mode !== "edit") return;
     if (editRequest.token === lastHandledEditTokenRef.current) return;
     lastHandledEditTokenRef.current = editRequest.token;
+    if (
+      document.activeElement instanceof Node &&
+      keyContainerRef.current?.contains(document.activeElement)
+    ) {
+      return;
+    }
     const focusables = getFocusableElements(keyContainerRef.current);
     focusElementCleanly(focusables[0], false);
-  }, [entry, editRequest]);
+  }, [hasEntry, editRequest]);
 
   // 1. Any blank slot (`slotIndex >= entries.length`): lightweight `+` on hover or single-selected.
   //    For finite key spaces (Enum / bool), hide `+` completely once all keys are exhausted.

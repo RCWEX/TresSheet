@@ -150,6 +150,10 @@ import {
   resolveFlattenedSubResourceHeaderDisplay,
   resolveGroupHeaderDisplay,
 } from "../utils/groupLabel";
+import {
+  filterValidFlattenedFields,
+  isFieldFlattenable,
+} from "../utils/flattenedFields";
 import { fieldTooltipAttrs } from "../utils/tooltipAttrs";
 
 interface DataGridProps {
@@ -172,9 +176,15 @@ interface DataGridProps {
   index: GdProjectIndex;
   columnWidths: Record<string, number>;
   collapsedGroups: Record<string, boolean>;
+  flattenedFields: Record<string, boolean>;
   selectedDrawerCell: SubResourceDrawerTarget | null;
   disableKeyboardScroll?: boolean;
   onColumnWidthChange: (colKey: string, width: number) => void;
+  onSetFieldFlattened: (
+    sheetId: string,
+    fieldName: string,
+    flattened: boolean
+  ) => void;
   onReorderRows: (fromResPath: string, toResPath: string) => void;
   onToggleGroup: (groupKey: string) => void;
   onExpandGroup?: (groupKey: string) => void;
@@ -423,9 +433,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
   index,
   columnWidths,
   collapsedGroups,
+  flattenedFields,
   selectedDrawerCell,
   disableKeyboardScroll = false,
   onColumnWidthChange,
+  onSetFieldFlattened,
   onReorderRows,
   onToggleGroup,
   onExpandGroup,
@@ -446,7 +458,6 @@ export const DataGrid: React.FC<DataGridProps> = ({
   cellClipboardRef,
   onRegisterCommitActiveCell,
 }) => {
-  const [flattenedFields, setFlattenedFields] = useState<Record<string, boolean>>({});
   const [virtualArrayDisplayLengths, setVirtualArrayDisplayLengths] = useState<
     Record<string, number>
   >({});
@@ -1055,9 +1066,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [sheetId]
   );
 
+  const effectiveFlattenedFields = useMemo(
+    () => filterValidFlattenedFields(flattenedFields, allSheetFields, index),
+    [flattenedFields, allSheetFields, index]
+  );
+
   const collapseFlattenedField = useCallback(
     (fieldName: string) => {
-      setFlattenedFields((p) => ({ ...p, [fieldName]: false }));
+      onSetFieldFlattened(sheetId, fieldName, false);
       const storageKey = `${sheetId}::${fieldName}`;
       setVirtualArrayDisplayLengths((prev) => {
         if (!(storageKey in prev)) return prev;
@@ -1066,7 +1082,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         return next;
       });
     },
-    [sheetId]
+    [onSetFieldFlattened, sheetId]
   );
 
   // Build field groups directly so 0-length flattened Arrays retain their group header & `+ 新增一项` row,
@@ -1081,7 +1097,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (
         f.kind === "sub_resource" &&
-        flattenedFields[f.name] &&
+        effectiveFlattenedFields[f.name] &&
         f.resourceType &&
         index.classes[f.resourceType] &&
         index.classes[f.resourceType].allFields.length > 0
@@ -1142,7 +1158,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         continue;
       }
 
-      if (isFlattenableSimpleArrayField(f) && flattenedFields[f.name]) {
+      if (isFlattenableSimpleArrayField(f) && effectiveFlattenedFields[f.name]) {
         const flattenedGroupName = baseGroupName
           ? `${baseGroupName} › ${f.name}`
           : f.name;
@@ -1206,7 +1222,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         continue;
       }
 
-      if (isFlattenableDictField(f) && flattenedFields[f.name]) {
+      if (isFlattenableDictField(f) && effectiveFlattenedFields[f.name]) {
         const flattenedGroupName = baseGroupName
           ? `${baseGroupName} › ${f.name}`
           : f.name;
@@ -1323,7 +1339,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     return groups;
   }, [
     allSheetFields,
-    flattenedFields,
+    effectiveFlattenedFields,
     virtualArrayDisplayLengths,
     rows,
     index,
@@ -1885,8 +1901,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
   // Preload external .tres documents referenced by any currently flattened SubResource (both current & baseline)
   useEffect(() => {
     if (!onEnsureExternalTresLoaded) return;
-    const flattenedNames = Object.keys(flattenedFields).filter(
-      (k) => flattenedFields[k]
+    const flattenedNames = Object.keys(effectiveFlattenedFields).filter(
+      (k) => effectiveFlattenedFields[k]
     );
     if (flattenedNames.length === 0) return;
 
@@ -1908,7 +1924,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     if (needed.size > 0) {
       onEnsureExternalTresLoaded(Array.from(needed));
     }
-  }, [flattenedFields, rows, onEnsureExternalTresLoaded]);
+  }, [effectiveFlattenedFields, rows, onEnsureExternalTresLoaded]);
 
   const getFlattenedExtInfo = useCallback(
     (row: LoadedTresRow, parentSubField: GdFieldDef) => {
@@ -4883,10 +4899,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 onExpandGroup?.(
                   buildFlattenedSubResourceGroupKey(sheetId, item.field)
                 );
-                setFlattenedFields((p) => ({
-                  ...p,
-                  [item.field.name]: true,
-                }));
+                onSetFieldFlattened(sheetId, item.field.name, true);
               }}
               className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2c2c34] shrink-0"
             >
@@ -6317,14 +6330,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         !item.parentSubField &&
                         !item.parentArrayField &&
                         !item.parentDictField &&
-                        ((item.field.kind === "sub_resource" &&
-                          !!item.field.resourceType &&
-                          getTwoFieldSubResourceSpec(item.field, index) ===
-                            null &&
-                          (index.classes[item.field.resourceType]?.allFields
-                            .length ?? 0) > 0) ||
-                          isFlattenableSimpleArrayField(item.field) ||
-                          isFlattenableDictField(item.field));
+                        isFieldFlattenable(item.field, index);
                       const isArrayElemRow = Boolean(item.parentArrayField);
                       const isDictElemRow = Boolean(item.parentDictField);
                       const isDictEntryRow = Boolean(
@@ -7304,13 +7310,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 !item.parentSubField &&
                 !item.parentArrayField &&
                 !item.parentDictField &&
-                ((item.field.kind === "sub_resource" &&
-                  !!item.field.resourceType &&
-                  getTwoFieldSubResourceSpec(item.field, index) === null &&
-                  (index.classes[item.field.resourceType]?.allFields.length ??
-                    0) > 0) ||
-                  isFlattenableSimpleArrayField(item.field) ||
-                  isFlattenableDictField(item.field));
+                isFieldFlattenable(item.field, index);
               const isArrayElemCol = Boolean(item.parentArrayField);
               const isDictElemCol = Boolean(item.parentDictField);
               const isDictEntryCol = Boolean(

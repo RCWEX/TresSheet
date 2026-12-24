@@ -46,7 +46,15 @@ import {
   WorkspaceConfig,
 } from "./types/workspace";
 import { computeReorderedFilePaths, sortTresRows } from "./utils/fileOrder";
-import { isEditableContextMenuTarget } from "./utils/editableTarget";
+import {
+  isEditableContextMenuTarget,
+  resolveGlobalUndoTargetAction,
+} from "./utils/editableTarget";
+import {
+  removeSheetFlattenedFields,
+  sanitizeFlattenedFieldsBySheet,
+  setSheetFlattenedField,
+} from "./utils/flattenedFields";
 import {
   CellUpdateHistoryOptions,
   CoalescedEditFinishMode,
@@ -97,6 +105,7 @@ export const App: React.FC = () => {
     collapsedGroups: {},
     customFileOrders: {},
     sortModeBySheet: {},
+    flattenedFieldsBySheet: {},
     projectSnapshots: {},
   });
   const [configLoaded, setConfigLoaded] = useState(false);
@@ -321,6 +330,18 @@ export const App: React.FC = () => {
             saved,
             saved.projectRoot ?? null
           );
+          const sanitizedSnapshots: WorkspaceConfig["projectSnapshots"] = {};
+          for (const [projKey, snap] of Object.entries(
+            saved.projectSnapshots ?? {}
+          )) {
+            if (!snap || typeof snap !== "object") continue;
+            sanitizedSnapshots[projKey] = {
+              ...snap,
+              flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
+                snap.flattenedFieldsBySheet
+              ),
+            };
+          }
           setConfig({
             projectRoot: saved.projectRoot ?? null,
             sheets: saved.sheets ?? [],
@@ -344,7 +365,10 @@ export const App: React.FC = () => {
             collapsedGroups: saved.collapsedGroups ?? {},
             customFileOrders: saved.customFileOrders ?? {},
             sortModeBySheet: saved.sortModeBySheet ?? {},
-            projectSnapshots: saved.projectSnapshots ?? {},
+            flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
+              saved.flattenedFieldsBySheet
+            ),
+            projectSnapshots: sanitizedSnapshots,
           });
           setConfigLoaded(true);
           if (saved.projectRoot) {
@@ -376,6 +400,9 @@ export const App: React.FC = () => {
         activeSheetId: config.activeSheetId,
         customFileOrders: config.customFileOrders ?? {},
         sortModeBySheet: config.sortModeBySheet ?? {},
+        flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
+          config.flattenedFieldsBySheet
+        ),
       };
     }
     const restored = !isSame
@@ -394,6 +421,9 @@ export const App: React.FC = () => {
     const nextSortModeBySheet = isSame
       ? config.sortModeBySheet ?? {}
       : restored?.sortModeBySheet ?? {};
+    const nextFlattenedFieldsBySheet = isSame
+      ? config.flattenedFieldsBySheet ?? {}
+      : sanitizeFlattenedFieldsBySheet(restored?.flattenedFieldsBySheet);
 
     setConfig((prev) => {
       const migratedAliases = resolveProjectAliasesWithMigration(prev, dir);
@@ -409,6 +439,7 @@ export const App: React.FC = () => {
         activeSheetId: nextActiveSheetId,
         customFileOrders: nextCustomFileOrders,
         sortModeBySheet: nextSortModeBySheet,
+        flattenedFieldsBySheet: nextFlattenedFieldsBySheet,
         projectSnapshots: nextSnapshots,
         fieldAliasesByProject: migratedAliases.fieldAliasesByProject,
         groupAliasesByProject: migratedAliases.groupAliasesByProject,
@@ -445,6 +476,9 @@ export const App: React.FC = () => {
           activeSheetId: prev.activeSheetId,
           customFileOrders: prev.customFileOrders ?? {},
           sortModeBySheet: prev.sortModeBySheet ?? {},
+          flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
+            prev.flattenedFieldsBySheet
+          ),
         };
       }
       return {
@@ -454,6 +488,7 @@ export const App: React.FC = () => {
         activeSheetId: null,
         customFileOrders: {},
         sortModeBySheet: {},
+        flattenedFieldsBySheet: {},
         projectSnapshots: nextSnapshots,
       };
     });
@@ -1011,33 +1046,26 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (!isMod) return;
+      if (!isMod || e.altKey) return;
       if (e.isComposing || e.key === "Process") return;
+
+      const lowerKey = e.key.toLowerCase();
+      const isUndo = lowerKey === "z" && !e.shiftKey;
+      const isRedo = lowerKey === "y" || (lowerKey === "z" && e.shiftKey);
+      if (!isUndo && !isRedo) return;
+
       const activeEl = document.activeElement as HTMLElement | null;
-      const isImeProxy = activeEl?.dataset?.imeProxy === "true";
-      const tag = (activeEl?.tagName ?? "").toLowerCase();
-      const inputType =
-        tag === "input"
-          ? ((activeEl as HTMLInputElement).type || "").toLowerCase()
-          : "";
-      if (
-        !isImeProxy &&
-        ((tag === "input" &&
-          inputType !== "checkbox" &&
-          inputType !== "button") ||
-          tag === "textarea")
-      ) {
-        return;
+      const undoAction = resolveGlobalUndoTargetAction(activeEl);
+      if (undoAction === "block") return;
+
+      e.preventDefault();
+      if (undoAction === "blur_and_allow" && activeEl instanceof HTMLElement) {
+        activeEl.blur();
       }
 
-      if (e.key.toLowerCase() === "z" && !e.shiftKey) {
-        e.preventDefault();
+      if (isUndo) {
         handleUndo();
-      } else if (
-        e.key.toLowerCase() === "y" ||
-        (e.key.toLowerCase() === "z" && e.shiftKey)
-      ) {
-        e.preventDefault();
+      } else {
         handleRedo();
       }
     };
@@ -1142,6 +1170,10 @@ export const App: React.FC = () => {
       delete nextOrders[sheetId];
       const nextSorts = { ...(prev.sortModeBySheet ?? {}) };
       delete nextSorts[sheetId];
+      const nextFlattened = removeSheetFlattenedFields(
+        prev.flattenedFieldsBySheet,
+        sheetId
+      );
       return {
         ...prev,
         sheets: nextSheets,
@@ -1151,6 +1183,7 @@ export const App: React.FC = () => {
             : prev.activeSheetId,
         customFileOrders: nextOrders,
         sortModeBySheet: nextSorts,
+        flattenedFieldsBySheet: nextFlattened,
       };
     });
     setRowsBySheet((prev) => {
@@ -1670,6 +1703,31 @@ export const App: React.FC = () => {
     [config.sheets, config.projectRoot, handleSelectSheet, loadSheetRows]
   );
 
+  const handleSetFieldFlattened = useCallback(
+    (sheetId: string, fieldName: string, flattened: boolean) => {
+      setConfig((prev) => {
+        const nextFlattened = setSheetFlattenedField(
+          prev.flattenedFieldsBySheet,
+          sheetId,
+          fieldName,
+          flattened
+        );
+        if (nextFlattened === prev.flattenedFieldsBySheet) return prev;
+        return {
+          ...prev,
+          flattenedFieldsBySheet: nextFlattened,
+        };
+      });
+    },
+    []
+  );
+
+  const activeSheetFlattenedFields = useMemo(
+    () =>
+      activeSheet ? config.flattenedFieldsBySheet?.[activeSheet.id] ?? {} : {},
+    [activeSheet, config.flattenedFieldsBySheet]
+  );
+
   const activeSheetExtInlineBaselines = useMemo(() => {
     if (!activeSheet) return {};
     const prefix = `${activeSheet.id}::`;
@@ -1807,6 +1865,7 @@ export const App: React.FC = () => {
                 index={index}
                 columnWidths={config.columnWidths ?? {}}
                 collapsedGroups={config.collapsedGroups ?? {}}
+                flattenedFields={activeSheetFlattenedFields}
                 selectedDrawerCell={drawerTarget}
                 disableKeyboardScroll={
                   diffModalOpen ||
@@ -1823,6 +1882,7 @@ export const App: React.FC = () => {
                     },
                   }))
                 }
+                onSetFieldFlattened={handleSetFieldFlattened}
                 onReorderRows={handleReorderRows}
                 onToggleGroup={(groupKey) =>
                   setConfig((prev) => ({

@@ -2048,12 +2048,17 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
+  const [hasLocalEdit, setHasLocalEdit] = useState(() =>
+    Boolean(initialDraft !== undefined && initialDraft.length > 0)
+  );
   const lastSyncedRef = useRef(value);
   const hasSyncedRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
   const skipNextBlurRef = useRef(false);
   const doneRef = useRef(false);
+  const isDraftClean =
+    !hasLocalEdit && !hasSyncedRef.current && draft === initialValueRef.current;
 
   const syncLiveValue = (raw: string): string => {
     const normalized = raw.replace(/\r\n/g, "\n");
@@ -2110,6 +2115,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
     <textarea
       ref={textareaRef}
       data-draft-input="true"
+      data-draft-clean={isDraftClean ? "true" : undefined}
       data-multiline-inline="true"
       spellCheck={false}
       value={draft}
@@ -2117,6 +2123,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
       onDoubleClick={(e) => e.stopPropagation()}
       onChange={(e) => {
         const next = e.target.value;
+        setHasLocalEdit(true);
         draftRef.current = next;
         setDraft(next);
         if (!composingRef.current) {
@@ -2129,6 +2136,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
       onCompositionEnd={(e) => {
         composingRef.current = false;
         const next = e.currentTarget.value;
+        setHasLocalEdit(true);
         draftRef.current = next;
         setDraft(next);
         syncLiveValue(next);
@@ -2147,6 +2155,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
               draftRef.current.slice(0, start) +
               "\n" +
               draftRef.current.slice(end);
+            setHasLocalEdit(true);
             draftRef.current = nextVal;
             setDraft(nextVal);
             syncLiveValue(nextVal);

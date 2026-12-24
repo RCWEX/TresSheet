@@ -62,6 +62,7 @@ export interface ProjectWorkspaceSnapshot {
   activeSheetId: string | null;
   customFileOrders?: Record<string, string[]>;
   sortModeBySheet?: Record<string, SortMode>;
+  flattenedFieldsBySheet?: Record<string, Record<string, boolean>>;
 }
 
 export interface WorkspaceConfig {
@@ -89,6 +90,8 @@ export interface WorkspaceConfig {
   customFileOrders?: Record<string, string[]>;
   /** Per-sheet persisted sort mode (sheetId -> SortMode) */
   sortModeBySheet?: Record<string, SortMode>;
+  /** Per-sheet persisted flattened field states (sheetId -> fieldName -> true) */
+  flattenedFieldsBySheet?: Record<string, Record<string, boolean>>;
   /** Per-project saved sheet mappings & orders (normalized projectRoot -> snapshot) */
   projectSnapshots?: Record<string, ProjectWorkspaceSnapshot>;
 }

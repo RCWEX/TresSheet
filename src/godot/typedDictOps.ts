@@ -643,6 +643,7 @@ export function updateFlattenedDictEntryKey(
   if (hasDuplicateDictKey(curEntries, entryIndex, nextKey, draft)) return false;
 
   const prevKey = curEntries[entryIndex].key;
+  if (areDictKeysEqual(prevKey, draft, nextKey, draft)) return false;
   curEntries[entryIndex].key = nextKey;
   const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
   setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
