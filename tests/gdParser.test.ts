@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { buildGdProjectIndex, isSubclassOrSame } from "../src/godot/gdParser";
+import { parseTres } from "../src/godot/tresParser";
 import { parseUidFileContent } from "../src/godot/uidHelper";
 import { GdScriptFileInput } from "../src/godot/types";
 
@@ -239,5 +240,182 @@ var stacked_desc: String = "a\\nb"
     const plain = cls.allFields.find((f) => f.name === "plain_title")!;
     expect(plain.kind).toBe("String");
     expect(plain.multiline).toBe(false);
+  });
+
+  it("supports Chinese paths, Unicode class_name/enum/var/types, and Chinese .tres property keys", () => {
+    const idx = buildGdProjectIndex([
+      {
+        resPath: "res://数据包/实体/技能/技能基类.gd",
+        uid: "uid://skillbase1",
+        content: `
+class_name 技能基类
+extends Resource
+
+enum 伤害类型 { 物理, 法术 = 2 }
+
+@export var 技能名称: String = "默认技能"
+@export var 伤害: 伤害类型 = 伤害类型.法术
+`,
+      },
+      {
+        resPath: "res://数据包/实体/技能/梅技能数据_回合制.gd",
+        uid: "uid://meiskill1",
+        content: `
+class_name 梅技能数据_回合制 extends 技能基类
+
+@export var 追击技能: 梅技能数据_回合制 = null
+@export var 派生列表: Array[梅技能数据_回合制] = []
+@export var 消耗: int = 10
+`,
+      },
+    ]);
+
+    const base = idx.classes["技能基类"];
+    const child = idx.classes["梅技能数据_回合制"];
+    expect(base?.isResource).toBe(true);
+    expect(child?.isResource).toBe(true);
+    expect(child.extendsName).toBe("技能基类");
+    expect(base.subclasses).toEqual(["梅技能数据_回合制"]);
+    expect(isSubclassOrSame(idx, "梅技能数据_回合制", "技能基类")).toBe(true);
+
+    expect(child.allFields.map((f) => f.name)).toEqual([
+      "技能名称",
+      "伤害",
+      "追击技能",
+      "派生列表",
+      "消耗",
+    ]);
+
+    const dmgField = child.allFields.find((f) => f.name === "伤害")!;
+    expect(dmgField.kind).toBe("enum");
+    expect(dmgField.enumRef).toBe("技能基类.伤害类型");
+    expect(dmgField.defaultValue).toEqual({ kind: "int", value: 2 });
+
+    const subField = child.allFields.find((f) => f.name === "追击技能")!;
+    expect(subField.kind).toBe("sub_resource");
+    expect(subField.resourceType).toBe("梅技能数据_回合制");
+
+    const arrField = child.allFields.find((f) => f.name === "派生列表")!;
+    expect(arrField.kind).toBe("array");
+    expect(arrField.elementKind).toBe("sub_resource");
+    expect(arrField.resourceType).toBe("梅技能数据_回合制");
+
+    // Verify .tres with UTF-8 BOM, Chinese script_class, Chinese path & Chinese property keys
+    const tresDoc = parseTres(
+      `\uFEFF[gd_resource type="Resource" script_class="梅技能数据_回合制" load_steps=2 format=3]\n\n` +
+        `[ext_resource type="Script" path="res://数据包/实体/技能/梅技能数据_回合制.gd" id="1_abc"]\n\n` +
+        `[resource]\nscript = ExtResource("1_abc")\n技能名称 = "落梅斩"\n消耗 = 25\n`
+    );
+    expect(tresDoc.header.scriptClass).toBe("梅技能数据_回合制");
+    expect(tresDoc.extResources[0].path).toBe("res://数据包/实体/技能/梅技能数据_回合制.gd");
+    expect(tresDoc.resource.properties.find((p) => p.key === "技能名称")?.value).toEqual({
+      kind: "string",
+      value: "落梅斩",
+    });
+    expect(tresDoc.resource.properties.find((p) => p.key === "消耗")?.value).toEqual({
+      kind: "int",
+      value: 25,
+    });
+  });
+
+  it("handles UTF-8 BOM, swapped/same-line class_name & extends, and script header annotations", () => {
+    const idx = buildGdProjectIndex([
+      {
+        resPath: "res://bom_class_first.gd",
+        content: `\uFEFFclass_name BomClassFirst\nextends Resource\n@export var a: int = 1\n`,
+      },
+      {
+        resPath: "res://bom_extends_first.gd",
+        content: `\uFEFFextends Resource\nclass_name BomExtendsFirst\n@export var b: int = 2\n`,
+      },
+      {
+        resPath: "res://same_line_semi.gd",
+        content: `extends Resource; class_name SemiSwapped\n@export var c: int = 3\n`,
+      },
+      {
+        resPath: "res://annotated_header.gd",
+        content: `@tool @abstract @icon("res://数据包/图标 (1).svg") class_name AnnotatedBase extends Resource\n@export var d: int = 4\n`,
+      },
+      {
+        resPath: "res://annotated_child.gd",
+        content: `class_name AnnotatedChild; extends AnnotatedBase\n@export var e: int = 5\n`,
+      },
+    ]);
+
+    expect(idx.classes["BomClassFirst"]?.isResource).toBe(true);
+    expect(idx.classes["BomExtendsFirst"]?.isResource).toBe(true);
+    expect(idx.classes["SemiSwapped"]?.isResource).toBe(true);
+    expect(idx.classes["AnnotatedBase"]?.isResource).toBe(true);
+    expect(idx.classes["AnnotatedChild"]?.isResource).toBe(true);
+    expect(idx.classes["AnnotatedBase"].subclasses).toEqual(["AnnotatedChild"]);
+    expect(idx.classes["AnnotatedChild"].allFields.map((f) => f.name)).toEqual(["d", "e"]);
+  });
+
+  it("resolves path-based extends (with spaces/Chinese/relative/uid) and anonymous intermediate bases", () => {
+    const idx = buildGdProjectIndex(
+      [
+        {
+          resPath: "res://数据包/基础 目录/named_root.gd",
+          uid: "uid://namedroot1",
+          content: `class_name NamedRoot\nextends Resource\n@export var root_id: String = ""\n`,
+        },
+        {
+          resPath: "res://数据包/基础 目录/anon_mid.gd",
+          content: `extends "./named_root.gd"\n@export var mid_power: int = 5\n`,
+        },
+        {
+          resPath: "res://数据包/实体/leaf_path.gd",
+          content: `class_name LeafByPath extends "res://数据包/基础 目录/anon_mid.gd"\n@export var leaf_tag: String = "ok"\n`,
+        },
+        {
+          resPath: "res://数据包/实体/leaf_uid.gd",
+          content: `class_name LeafByUid extends "uid://namedroot1"\n@export var uid_val: int = 1\n`,
+        },
+      ],
+      { "res://数据包/基础 目录/named_root.gd": "uid://namedroot1" }
+    );
+
+    expect(idx.classes["LeafByPath"]?.isResource).toBe(true);
+    expect(idx.classes["LeafByPath"].allFields.map((f) => f.name)).toEqual([
+      "root_id",
+      "mid_power",
+      "leaf_tag",
+    ]);
+    expect(idx.classes["LeafByUid"]?.isResource).toBe(true);
+    expect(idx.classes["LeafByUid"].extendsName).toBe("NamedRoot");
+    expect(idx.classes["NamedRoot"].subclasses).toEqual([
+      "LeafByPath",
+      "LeafByUid",
+    ]);
+  });
+
+  it("safely guards against cyclic extends without infinite loops", () => {
+    const idx = buildGdProjectIndex([
+      {
+        resPath: "res://cycle_a.gd",
+        content: `class_name CycleA extends CycleB\n@export var a: int = 1\n`,
+      },
+      {
+        resPath: "res://cycle_b.gd",
+        content: `class_name CycleB extends CycleA\n@export var b: int = 2\n`,
+      },
+      {
+        resPath: "res://self_cycle.gd",
+        content: `class_name SelfCycle extends SelfCycle\n@export var s: int = 3\n`,
+      },
+      {
+        resPath: "res://path_cycle_1.gd",
+        content: `class_name PathCycle1 extends "res://path_cycle_2.gd"\n@export var p1: int = 1\n`,
+      },
+      {
+        resPath: "res://path_cycle_2.gd",
+        content: `extends "res://path_cycle_1.gd"\n@export var p2: int = 2\n`,
+      },
+    ]);
+
+    expect(idx.classes["CycleA"]?.isResource).toBe(false);
+    expect(idx.classes["CycleB"]?.isResource).toBe(false);
+    expect(idx.classes["SelfCycle"]?.isResource).toBe(false);
+    expect(idx.classes["PathCycle1"]?.isResource).toBe(false);
   });
 });

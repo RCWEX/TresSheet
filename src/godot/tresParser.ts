@@ -463,8 +463,9 @@ function isBalanced(state: BalanceState): boolean {
  * Parses a Godot 4 `.tres` file into a lossless AST (`TresDocument`).
  */
 export function parseTres(text: string): TresDocument {
-  const lineEnding: "\n" | "\r\n" = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
+  const normalizedText = text.replace(/^\uFEFF/, "");
+  const lineEnding: "\n" | "\r\n" = normalizedText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = normalizedText.split(/\r?\n/);
 
   const header: TresHeader = {
     type: "Resource",

@@ -71,7 +71,7 @@ export const ContextMenuHeader: React.FC<ContextMenuHeaderProps> = ({
   children,
 }) => (
   <div
-    className={`px-2.5 py-1 mb-0.5 text-[10.5px] leading-tight text-[#8a8a96] border-b border-[#303036] truncate flex items-center gap-1.5 ${
+    className={`px-2.5 pt-0.5 pb-1.5 mb-0.5 text-[10.5px] leading-tight text-[#8a8a96] border-b border-[#303036] truncate flex items-center gap-1.5 ${
       mono ? "font-mono" : ""
     }`}
   >

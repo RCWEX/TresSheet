@@ -267,7 +267,12 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
             }
         } else if ext == "tres" {
             if let Ok(content) = fs::read_to_string(path) {
-                let first_line = content.lines().next().unwrap_or("").to_string();
+                let first_line = content
+                    .trim_start_matches('\u{feff}')
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 if let Some(uid) = extract_uid_from_text(&first_line) {
                     uid_map.insert(res_path.clone(), uid);
                 }

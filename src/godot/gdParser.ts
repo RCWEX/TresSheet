@@ -242,10 +242,57 @@ function parseExportRangeArgs(argsStr: string): GdExportRange | undefined {
 interface ParsedScriptRaw {
   className?: string;
   extendsName: string;
+  extendsIsPath: boolean;
   resPath: string;
   uid?: string;
   enums: Record<string, GdEnumDef>;
   rawFields: RawParsedField[];
+}
+
+// Godot 4 follows Unicode UAX #31 identifiers (plus leading underscore)
+const GD_IDENT_SRC = "[\\p{ID_Start}_]\\p{ID_Continue}*";
+const SCRIPT_HEADER_ANNOTATION_RE =
+  /^(?:@(?:tool|abstract|icon\s*\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^)]*)\))\s+)+/;
+const CLASS_NAME_STMT_RE = new RegExp(
+  `^class_name\\s+(${GD_IDENT_SRC})(?:\\s*;\\s*(.*)|\\s+(.*)|\\s*$)`,
+  "u"
+);
+const EXTENDS_QUOTED_STMT_RE =
+  /^extends\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(?:\s*;\s*(.*)|\s+(.*)|\s*$)/;
+const EXTENDS_IDENT_STMT_RE = new RegExp(
+  `^extends\\s+(${GD_IDENT_SRC}(?:\\.${GD_IDENT_SRC})*)(?:\\s*;\\s*(.*)|\\s+(.*)|\\s*$)`,
+  "u"
+);
+const ENUM_START_RE = new RegExp(`^enum\\s+(${GD_IDENT_SRC})\\s*\\{(.*)$`, "u");
+const VAR_DECL_RE = new RegExp(
+  `^(${GD_IDENT_SRC})\\s*(?::\\s*([^=:\\n]+?))?\\s*(?::?=\\s*(.+))?$`,
+  "u"
+);
+
+function normalizeResPath(rawPath: string): string {
+  const body = rawPath.replace(/^res:\/\//, "").replace(/\\/g, "/");
+  const stack: string[] = [];
+  for (const seg of body.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return `res://${stack.join("/")}`;
+}
+
+function resolveRelativeResPath(fromResPath: string, target: string): string {
+  const clean = target.trim().replace(/\\/g, "/");
+  if (clean.startsWith("res://")) {
+    return normalizeResPath(clean);
+  }
+  const fromBody = fromResPath.replace(/^res:\/\//, "");
+  const lastSlash = fromBody.lastIndexOf("/");
+  const baseDir = lastSlash === -1 ? "" : fromBody.slice(0, lastSlash);
+  const combined = baseDir ? `res://${baseDir}/${clean}` : `res://${clean}`;
+  return normalizeResPath(combined);
 }
 
 interface RawParsedField {
@@ -265,9 +312,12 @@ interface RawParsedField {
  * Parses a single GDScript file into raw class, enum, and @export field metadata.
  */
 export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
-  const lines = input.content.split(/\r?\n/);
+  const normalizedContent = input.content.replace(/^\uFEFF/, "");
+  const lines = normalizedContent.split(/\r?\n/);
   let className: string | undefined;
   let extendsName = "RefCounted";
+  let extendsIsPath = false;
+  let hasExplicitExtends = false;
   const enums: Record<string, GdEnumDef> = {};
   const rawFields: RawParsedField[] = [];
 
@@ -313,26 +363,50 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
 
     const code = stripInlineComment(rawLine).trim();
 
-    // class_name Foo
-    const cnMatch = /^class_name\s+([A-Za-z_]\w*)/.exec(code);
-    if (cnMatch) {
-      className = cnMatch[1];
-      docLines = [];
-      i++;
-      continue;
+    // class_name / extends (supports Unicode names, swapped order, same-line, `;`, quoted paths,
+    // and optional leading @tool / @abstract / @icon(...) script annotations)
+    let headerRest = code.replace(SCRIPT_HEADER_ANNOTATION_RE, "").trim();
+    let matchedHeader = false;
+    while (headerRest.length > 0) {
+      const cnMatch = CLASS_NAME_STMT_RE.exec(headerRest);
+      if (cnMatch) {
+        if (!className) className = cnMatch[1];
+        matchedHeader = true;
+        headerRest = (cnMatch[2] ?? cnMatch[3] ?? "").trim();
+        continue;
+      }
+      const extQuoted = EXTENDS_QUOTED_STMT_RE.exec(headerRest);
+      if (extQuoted) {
+        if (!hasExplicitExtends) {
+          extendsName = unquoteString(extQuoted[1]);
+          extendsIsPath = true;
+          hasExplicitExtends = true;
+        }
+        matchedHeader = true;
+        headerRest = (extQuoted[2] ?? extQuoted[3] ?? "").trim();
+        continue;
+      }
+      const extIdent = EXTENDS_IDENT_STMT_RE.exec(headerRest);
+      if (extIdent) {
+        if (!hasExplicitExtends) {
+          extendsName = extIdent[1];
+          extendsIsPath = false;
+          hasExplicitExtends = true;
+        }
+        matchedHeader = true;
+        headerRest = (extIdent[2] ?? extIdent[3] ?? "").trim();
+        continue;
+      }
+      break;
     }
-
-    // extends Bar (or extends "res://...")
-    const extMatch = /^extends\s+([^\s#]+)/.exec(code);
-    if (extMatch) {
-      extendsName = unquoteString(extMatch[1]);
+    if (matchedHeader) {
       docLines = [];
       i++;
       continue;
     }
 
     // enum Name { ... } (single-line or multi-line)
-    const enumStart = /^enum\s+([A-Za-z_]\w*)\s*\{(.*)$/.exec(code);
+    const enumStart = ENUM_START_RE.exec(code);
     if (enumStart) {
       const enumName = enumStart[1];
       let body = enumStart[2];
@@ -410,8 +484,7 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
       // var foo = default
       // Also handle inline setter/getter `:` at end
       const varBody = rest.slice(4).trim();
-      const varMatch =
-        /^([A-Za-z_]\w*)\s*(?::\s*([^=:\n]+?))?\s*(?::?=\s*(.+))?$/.exec(varBody);
+      const varMatch = VAR_DECL_RE.exec(varBody);
 
       if (varMatch) {
         const fieldName = varMatch[1];
@@ -492,6 +565,7 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
   return {
     className,
     extendsName,
+    extendsIsPath,
     resPath: input.resPath,
     uid: input.uid,
     enums,
@@ -738,9 +812,24 @@ export function buildGdProjectIndex(
   );
 
   const rawByName = new Map<string, ParsedScriptRaw>();
+  const rawByPath = new Map<string, ParsedScriptRaw>();
+  const rawByPathLower = new Map<string, ParsedScriptRaw>();
   const globalEnums: Record<string, GdEnumDef> = {};
+  const pathsByUid: Record<string, string> = {};
+
+  for (const [p, u] of Object.entries(uidsByPath)) {
+    pathsByUid[u] = p;
+  }
 
   for (const p of parsedList) {
+    const normPath = normalizeResPath(p.resPath);
+    rawByPath.set(p.resPath, p);
+    rawByPath.set(normPath, p);
+    rawByPathLower.set(normPath.toLowerCase(), p);
+    if (p.uid) {
+      uidsByPath[p.resPath] = p.uid;
+      pathsByUid[p.uid] = p.resPath;
+    }
     if (p.className) {
       rawByName.set(p.className, p);
     }
@@ -749,24 +838,54 @@ export function buildGdProjectIndex(
     }
   }
 
-  // Helper: check if a class inherits from Resource
-  const isResourceMemo = new Map<string, boolean>();
-  function checkIsResource(name: string, visited = new Set<string>()): boolean {
-    if (name === "Resource") return true;
-    if (isResourceMemo.has(name)) return isResourceMemo.get(name)!;
-    if (visited.has(name)) return false;
-    visited.add(name);
-    const raw = rawByName.get(name);
-    if (!raw) {
-      isResourceMemo.set(name, false);
-      return false;
+  // Helper: resolve direct parent script raw metadata (supports class_name, res://, relative path, uid://)
+  function resolveParentRaw(child: ParsedScriptRaw): ParsedScriptRaw | undefined {
+    const ext = child.extendsName.trim();
+    if (!ext || ext === "Resource") return undefined;
+
+    if (child.extendsIsPath || ext.startsWith("res://") || ext.startsWith("uid://")) {
+      let targetPath: string | undefined;
+      if (ext.startsWith("uid://")) {
+        targetPath = pathsByUid[ext];
+      } else {
+        targetPath = resolveRelativeResPath(child.resPath, ext);
+      }
+      if (!targetPath) return undefined;
+      const hit =
+        rawByPath.get(targetPath) ??
+        rawByPathLower.get(targetPath.toLowerCase());
+      return hit && hit.resPath !== child.resPath ? hit : undefined;
     }
-    const res = checkIsResource(raw.extendsName, visited);
-    isResourceMemo.set(name, res);
+
+    const byName = rawByName.get(ext);
+    return byName && byName.resPath !== child.resPath ? byName : undefined;
+  }
+
+  // Helper: check if a parsed script inherits from Resource (with cycle guard)
+  const isResourceByPathMemo = new Map<string, boolean>();
+  function checkRawIsResource(
+    raw: ParsedScriptRaw,
+    visited = new Set<string>()
+  ): boolean {
+    if (raw.extendsName === "Resource") return true;
+    if (isResourceByPathMemo.has(raw.resPath)) {
+      return isResourceByPathMemo.get(raw.resPath)!;
+    }
+    if (visited.has(raw.resPath)) return false;
+    visited.add(raw.resPath);
+    const parent = resolveParentRaw(raw);
+    const res = parent ? checkRawIsResource(parent, visited) : false;
+    isResourceByPathMemo.set(raw.resPath, res);
     return res;
   }
 
-  // Helper: resolve enum reference in context of a class
+  function checkIsResource(name: string): boolean {
+    if (name === "Resource") return true;
+    const raw = rawByName.get(name);
+    return raw ? checkRawIsResource(raw) : false;
+  }
+
+  // Helper: resolve enum reference in context of a class (with cycle guard)
   function resolveEnumRef(
     typeName: string,
     ownerClass: ParsedScriptRaw
@@ -777,7 +896,7 @@ export function buildGdProjectIndex(
     while (cur && !seen.has(cur.resPath)) {
       seen.add(cur.resPath);
       if (cur.enums[typeName]) return cur.enums[typeName];
-      cur = rawByName.get(cur.extendsName);
+      cur = resolveParentRaw(cur);
     }
     // 2. Qualified Cross-script enum: ClassName.EnumName
     if (globalEnums[typeName]) return globalEnums[typeName];
@@ -883,11 +1002,13 @@ export function buildGdProjectIndex(
   const classes: Record<string, GdClassDef> = {};
   const classesByPath: Record<string, GdClassDef> = {};
   const classesByUid: Record<string, GdClassDef> = {};
+  const ownFieldsByPath = new Map<string, GdFieldDef[]>();
 
-  for (const raw of parsedList) {
-    if (!raw.className) continue;
-    const isResource = checkIsResource(raw.className);
-    const ownFields: GdFieldDef[] = raw.rawFields.map((rf) => {
+  function getOwnFieldsForRaw(raw: ParsedScriptRaw): GdFieldDef[] {
+    const cached = ownFieldsByPath.get(raw.resPath);
+    if (cached) return cached;
+    const definedIn = raw.className ?? raw.resPath;
+    const fields: GdFieldDef[] = raw.rawFields.map((rf) => {
       const info = classifyType(
         rf.rawType,
         raw,
@@ -921,13 +1042,24 @@ export function buildGdProjectIndex(
         defaultExpr: rf.defaultExpr,
         defaultValue,
         docComment: rf.docComment,
-        definedIn: raw.className!,
+        definedIn,
       };
     });
+    ownFieldsByPath.set(raw.resPath, fields);
+    return fields;
+  }
+
+  for (const raw of parsedList) {
+    if (!raw.className) continue;
+    const isResource = checkRawIsResource(raw);
+    const ownFields = getOwnFieldsForRaw(raw);
+    const directParent = resolveParentRaw(raw);
+    const normalizedExtendsName =
+      directParent?.className ?? raw.extendsName;
 
     const def: GdClassDef = {
       className: raw.className,
-      extendsName: raw.extendsName,
+      extendsName: normalizedExtendsName,
       resPath: raw.resPath,
       uid: raw.uid,
       ownFields,
@@ -941,16 +1073,17 @@ export function buildGdProjectIndex(
     if (def.uid) classesByUid[def.uid] = def;
   }
 
-  // Resolve inheritance chains (allFields: ancestor -> child, child overrides same-name field)
-  function resolveAllFields(
-    className: string,
+  // Resolve inheritance chains (allFields: ancestor -> child, child overrides same-name field,
+  // including anonymous intermediate base scripts, with cycle guard)
+  function resolveAllFieldsRaw(
+    raw: ParsedScriptRaw,
     visited = new Set<string>()
   ): GdFieldDef[] {
-    const cls = classes[className];
-    if (!cls || visited.has(className)) return [];
-    visited.add(className);
-    const parentFields = classes[cls.extendsName]
-      ? resolveAllFields(cls.extendsName, visited)
+    if (visited.has(raw.resPath)) return [];
+    visited.add(raw.resPath);
+    const parentRaw = resolveParentRaw(raw);
+    const parentFields = parentRaw
+      ? resolveAllFieldsRaw(parentRaw, visited)
       : [];
     const merged: GdFieldDef[] = [];
     const idxByName = new Map<string, number>();
@@ -958,7 +1091,7 @@ export function buildGdProjectIndex(
       idxByName.set(pf.name, merged.length);
       merged.push(pf);
     }
-    for (const ofield of cls.ownFields) {
+    for (const ofield of getOwnFieldsForRaw(raw)) {
       const existingIdx = idxByName.get(ofield.name);
       if (existingIdx !== undefined) {
         merged[existingIdx] = ofield;
@@ -971,32 +1104,26 @@ export function buildGdProjectIndex(
   }
 
   for (const cls of Object.values(classes)) {
-    cls.allFields = resolveAllFields(cls.className);
+    const raw = rawByPath.get(cls.resPath);
+    cls.allFields = raw ? resolveAllFieldsRaw(raw) : cls.ownFields;
   }
 
-  // Build transitive subclasses list for every class
+  // Build transitive subclasses list for every class (traversing anonymous intermediates with cycle guard)
   for (const cls of Object.values(classes)) {
-    let parentName = cls.extendsName;
-    const seen = new Set<string>([cls.className]);
-    while (parentName && classes[parentName] && !seen.has(parentName)) {
-      seen.add(parentName);
-      classes[parentName].subclasses.push(cls.className);
-      parentName = classes[parentName].extendsName;
+    const startRaw = rawByPath.get(cls.resPath);
+    if (!startRaw) continue;
+    const seen = new Set<string>([startRaw.resPath]);
+    let parentRaw = resolveParentRaw(startRaw);
+    while (parentRaw && !seen.has(parentRaw.resPath)) {
+      seen.add(parentRaw.resPath);
+      if (parentRaw.className && classes[parentRaw.className]) {
+        classes[parentRaw.className].subclasses.push(cls.className);
+      }
+      parentRaw = resolveParentRaw(parentRaw);
     }
   }
   for (const cls of Object.values(classes)) {
     cls.subclasses.sort();
-  }
-
-  const pathsByUid: Record<string, string> = {};
-  for (const [p, u] of Object.entries(uidsByPath)) {
-    pathsByUid[u] = p;
-  }
-  for (const cls of Object.values(classes)) {
-    if (cls.uid) {
-      uidsByPath[cls.resPath] = cls.uid;
-      pathsByUid[cls.uid] = cls.resPath;
-    }
   }
 
   return {

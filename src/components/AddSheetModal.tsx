@@ -34,8 +34,8 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
   const sheetNameInputRef = useRef<HTMLInputElement>(null);
   const backdropDismiss = useBackdropDismiss(onClose);
 
-  const resourceClasses = useMemo(() => {
-    const list = Object.values(index.classes)
+  const allResourceClasses = useMemo(() => {
+    return Object.values(index.classes)
       .filter((c) => c.isResource)
       .map((c) => {
         let tresCount = 0;
@@ -48,15 +48,17 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
         if (b.tresCount !== a.tresCount) return b.tresCount - a.tresCount;
         return a.cls.className.localeCompare(b.cls.className);
       });
+  }, [index]);
 
+  const resourceClasses = useMemo(() => {
     const q = classQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
+    if (!q) return allResourceClasses;
+    return allResourceClasses.filter(
       ({ cls }) =>
         cls.className.toLowerCase().includes(q) ||
         cls.resPath.toLowerCase().includes(q)
     );
-  }, [index, classQuery]);
+  }, [allResourceClasses, classQuery]);
 
   const suggestDirForClass = (clsName: string): string | undefined => {
     const dirs: string[] = [];
@@ -224,45 +226,53 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
             </div>
 
             <div className="max-h-48 overflow-y-auto flex flex-col gap-0.5 pr-1">
-              {resourceClasses.map(({ cls, tresCount }) => {
-                const active = cls.className === selectedClass;
-                return (
-                  <button
-                    key={cls.className}
-                    type="button"
-                    onClick={() => handleChooseClass(cls.className)}
-                    onDoubleClick={() => handleDoubleClickClass(cls.className)}
-                    className={`relative w-full pl-3 pr-2.5 py-1.5 rounded text-left flex items-center justify-between gap-2 transition-colors ${
-                      active
-                        ? "bg-[#282b36] text-[#f4f4f5]"
-                        : "hover:bg-[#242429] text-[#d4d4d8]"
-                    }`}
-                  >
-                    {active && (
-                      <span className="absolute left-0 top-1 bottom-1 w-[2px] rounded-r bg-[#5c85d6]" />
-                    )}
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium font-mono truncate">
-                        {cls.className}
-                        {cls.extendsName !== "Resource" && (
-                          <span className="text-[10px] text-[#71717a] font-normal ml-1.5">
-                            extends {cls.extendsName}
-                          </span>
+              {resourceClasses.length === 0 ? (
+                <div className="px-3 py-3 text-center text-xs text-[#71717a] select-none">
+                  {allResourceClasses.length === 0
+                    ? "未扫描到继承 Resource 且声明了 class_name 的脚本"
+                    : "未找到匹配的 Resource 类，请从扫描列表中点选"}
+                </div>
+              ) : (
+                resourceClasses.map(({ cls, tresCount }) => {
+                  const active = cls.className === selectedClass;
+                  return (
+                    <button
+                      key={cls.className}
+                      type="button"
+                      onClick={() => handleChooseClass(cls.className)}
+                      onDoubleClick={() => handleDoubleClickClass(cls.className)}
+                      className={`relative w-full pl-3 pr-2.5 py-1.5 rounded text-left flex items-center justify-between gap-2 transition-colors ${
+                        active
+                          ? "bg-[#282b36] text-[#f4f4f5]"
+                          : "hover:bg-[#242429] text-[#d4d4d8]"
+                      }`}
+                    >
+                      {active && (
+                        <span className="absolute left-0 top-1 bottom-1 w-[2px] rounded-r bg-[#5c85d6]" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium font-mono truncate">
+                          {cls.className}
+                          {cls.extendsName !== "Resource" && (
+                            <span className="text-[10px] text-[#71717a] font-normal ml-1.5">
+                              extends {cls.extendsName}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-[#71717a] truncate font-mono">
+                          {cls.resPath}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono tabular-nums text-[#8a8a96]">
+                        <span>{cls.allFields.length} 字段</span>
+                        {tresCount > 0 && (
+                          <span className="text-[#a8c0ee]">{tresCount} .tres</span>
                         )}
                       </div>
-                      <div className="text-[10px] text-[#71717a] truncate font-mono">
-                        {cls.resPath}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono tabular-nums text-[#8a8a96]">
-                      <span>{cls.allFields.length} 字段</span>
-                      {tresCount > 0 && (
-                        <span className="text-[#a8c0ee]">{tresCount} .tres</span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
 
