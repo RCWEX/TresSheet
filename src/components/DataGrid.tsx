@@ -130,7 +130,10 @@ import {
   CellValueUpdater,
 } from "./CellEditor";
 import { ExtResourcePicker } from "./ExtResourcePicker";
-import { FlattenedDictEntryCell } from "./TypedDictEditor";
+import {
+  FlattenedDictAppendButton,
+  FlattenedDictEntryCell,
+} from "./TypedDictEditor";
 import { usePointerAxisReorder } from "../hooks/usePointerListReorder";
 import {
   ContextMenu,
@@ -467,6 +470,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     fieldKey: string;
     token: number;
   } | null>(null);
+  const lastScrolledDictFocusTokenRef = useRef(0);
   const [locatedFile, setLocatedFile] = useState<{
     resPath: string;
     token: number;
@@ -2580,33 +2584,87 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
-  const handleAppendDictEntryCell = useCallback(
-    (row: LoadedTresRow, item: FieldItem) => {
-      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
-      const dictField = item.parentDictField;
+  const appendDictEntryForRow = useCallback(
+    (row: LoadedTresRow, dictField: GdFieldDef) => {
       const curEntries = getEffectiveDictEntries(row.doc, dictField);
-      if (item.dictEntryIndex !== curEntries.length) return;
       const maxKeyCount = getDictKeyMaxCount(dictField, index);
       if (maxKeyCount !== null && curEntries.length >= maxKeyCount) return;
 
       const draft = cloneTresDocument(row.doc);
       const res = appendFlattenedDictEntry(draft, dictField, index);
-      if (!res.appended) {
+      if (!res.appended || res.newIndex < 0) {
         if (dictField.keyKind !== "enum" && dictField.keyKind !== "bool") {
           onNotify(res.exhaustedReason ?? "无法继续添加", true);
         }
         return;
       }
+
+      const targetFieldKey = `${dictField.name}[entry:${res.newIndex}]`;
       setCopiedSource(null);
+      cancelLocatedHighlight();
+      onSelectNonSubResource();
       onUpdateRowDoc(row.resPath, draft, dictField.name);
-      selectCell(row, item);
       setPendingDictKeyFocus({
         rowResPath: row.resPath,
-        fieldKey: item.key,
+        fieldKey: targetFieldKey,
         token: ++editTokenRef.current,
       });
     },
-    [index, onNotify, onUpdateRowDoc, selectCell]
+    [
+      cancelLocatedHighlight,
+      index,
+      onNotify,
+      onSelectNonSubResource,
+      onUpdateRowDoc,
+    ]
+  );
+
+  // After appending a flattened dict entry (including expanding a new row/col from `+ 新增一行` / `array_add`),
+  // wait until the new slot is committed into `visibleFieldIndexMap` & mounted in DOM before selecting & scrolling.
+  useEffect(() => {
+    if (!pendingDictKeyFocus) return;
+    if (pendingDictKeyFocus.token === lastScrolledDictFocusTokenRef.current) {
+      return;
+    }
+    if (
+      !rowIndexMap.has(pendingDictKeyFocus.rowResPath) ||
+      !visibleFieldIndexMap.has(pendingDictKeyFocus.fieldKey)
+    ) {
+      return;
+    }
+    lastScrolledDictFocusTokenRef.current = pendingDictKeyFocus.token;
+    const coord: CellCoord = {
+      rowResPath: pendingDictKeyFocus.rowResPath,
+      fieldKey: pendingDictKeyFocus.fieldKey,
+    };
+    const key = cellKeyOf(coord.rowResPath, coord.fieldKey);
+    setSelectedCell((prev) =>
+      prev?.rowResPath === coord.rowResPath && prev?.fieldKey === coord.fieldKey
+        ? prev
+        : coord
+    );
+    setSelectionAnchor(coord);
+    setSelectionCursor(coord);
+    setSelectedCellKeys((prev) =>
+      prev.size === 1 && prev.has(key) ? prev : new Set([key])
+    );
+    setEditingCell(null);
+    scrollCellIntoView(coord, true);
+  }, [
+    pendingDictKeyFocus,
+    rowIndexMap,
+    visibleFieldIndexMap,
+    scrollCellIntoView,
+  ]);
+
+  const handleAppendDictEntryCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem) => {
+      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
+      const curEntries = getEffectiveDictEntries(row.doc, item.parentDictField);
+      if (item.dictEntryIndex < curEntries.length) return;
+      appendDictEntryForRow(row, item.parentDictField);
+    },
+    [appendDictEntryForRow]
   );
 
   const handleDictEntryCommitKey = useCallback(
@@ -2691,9 +2749,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
           row.doc,
           item.parentDictField
         );
-        if (item.dictEntryIndex === curEntries.length) {
+        if (item.dictEntryIndex >= curEntries.length) {
           handleAppendDictEntryCell(row, item);
-        } else if (item.dictEntryIndex < curEntries.length) {
+        } else {
           requestEditCell(row, item, "edit");
         }
         return;
@@ -3927,9 +3985,15 @@ export const DataGrid: React.FC<DataGridProps> = ({
             row.doc,
             item.parentDictField
           );
-          if (item.dictEntryIndex === curEntries.length) {
-            handleAppendDictEntryCell(row, item);
-            return;
+          if (item.dictEntryIndex >= curEntries.length) {
+            const maxKeyCount = getDictKeyMaxCount(
+              item.parentDictField,
+              index
+            );
+            if (maxKeyCount === null || curEntries.length < maxKeyCount) {
+              handleAppendDictEntryCell(row, item);
+              return;
+            }
           }
           moveSelection(effectiveFocus, "down", false);
           return;
@@ -4008,9 +4072,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
             row.doc,
             item.parentDictField
           );
-          if (item.dictEntryIndex === curEntries.length) {
+          if (item.dictEntryIndex >= curEntries.length) {
             handleAppendDictEntryCell(row, item);
-          } else if (item.dictEntryIndex < curEntries.length) {
+          } else {
             requestEditCell(row, item, "edit");
           }
           return;
@@ -4443,7 +4507,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     }
     if (item.parentDictField && item.dictEntryIndex !== undefined) {
       const curEntries = getEffectiveDictEntries(row.doc, item.parentDictField);
-      if (item.dictEntryIndex === curEntries.length) {
+      if (item.dictEntryIndex >= curEntries.length) {
         handleAppendDictEntryCell(row, item);
       }
       return;
@@ -4711,10 +4775,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
       );
     }
 
+    const isCompactTypeLabel = item.field.rawType.length <= 6;
+    const hasRightAction = Boolean(
+      emptyArraySlotRemove || canFlatten || isMultilineStringField(item.field)
+    );
+
     return (
       <div className="flex items-center justify-between gap-2 min-w-0 w-full">
-        {/* Left: Alias takes strict priority (shrink-0); raw English name compresses/truncates first */}
-        <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+        {/* Left: Fixed child slots (`↳ #1`, `↳ [0]`) stay shrink-0 so right type uses all remaining space;
+            regular/sub-field rows keep natural width without prematurely truncating right type labels */}
+        <div
+          className={`flex items-center gap-1.5 ${
+            isFixedChild ? "shrink-0" : "min-w-0 shrink overflow-hidden"
+          }`}
+        >
           {(item.parentSubField ||
             item.parentArrayField ||
             item.parentDictField) && (
@@ -4728,7 +4802,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 {alias}
               </span>
               {displaySettings.aliasDisplayMode === "alias_with_raw" && (
-                <span className="font-mono text-[0.83em] text-[#6b6b76] truncate min-w-0 flex-1">
+                <span className="font-mono text-[0.83em] text-[#6b6b76] truncate min-w-0 shrink">
                   {item.field.name}
                 </span>
               )}
@@ -4741,7 +4815,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   : isDictElem
                   ? "text-[#c8c8d2]"
                   : "text-[#d4d4d8]"
-              } truncate`}
+              } ${isFixedChild ? "whitespace-nowrap" : "truncate"}`}
             >
               {item.field.name}
             </span>
@@ -4749,9 +4823,27 @@ export const DataGrid: React.FC<DataGridProps> = ({
         </div>
 
         {/* Right: Single-line Right-Aligned Type Tag + optional Flatten / Empty Slot Remove / Multiline Expand Icon */}
-        <div className="flex items-center gap-1 shrink-0 max-w-[44%]">
+        <div
+          className={`flex items-center justify-end gap-1 ${
+            isFixedChild
+              ? "min-w-0 flex-1 overflow-hidden"
+              : !displaySettings.showFieldType || isCompactTypeLabel
+              ? "shrink-0"
+              : hasRightAction
+              ? "shrink-[999] overflow-hidden min-w-[calc(5ch+24px)]"
+              : "shrink-[999] overflow-hidden min-w-[5ch]"
+          }`}
+        >
           {displaySettings.showFieldType && (
-            <span className="text-[0.83em] font-mono text-[#6b6b76] truncate text-right">
+            <span
+              className={`text-[0.83em] font-mono text-[#6b6b76] truncate text-right ${
+                isFixedChild
+                  ? "min-w-0 flex-1"
+                  : isCompactTypeLabel
+                  ? "shrink-0"
+                  : "min-w-0 shrink"
+              }`}
+            >
               {item.field.rawType}
             </span>
           )}
@@ -6767,10 +6859,59 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           </span>
                         </button>
                       </td>
-                      <td
-                        colSpan={Math.max(rows.length, 1)}
-                        className="border-b border-b-[#27272d] border-r border-r-[#27272d] bg-[#18181b]"
-                      />
+                      {group.parentDictField && rows.length > 0 ? (
+                        rows.map((row, rowIdx) => {
+                          const colKey = `__file__:${row.resPath}`;
+                          const colW = columnWidths[colKey] ?? defaultFileColW;
+                          const dictField = group.parentDictField!;
+                          const displayLength =
+                            group.dictDisplayLength ?? group.items.length;
+                          const entries = getEffectiveDictEntries(
+                            row.doc,
+                            dictField
+                          );
+                          const isFull = entries.length === displayLength;
+                          const isLocatedCol =
+                            locatedFile?.resPath === row.resPath;
+                          const isDraggingCol =
+                            fileReorder.draggingIdx === rowIdx;
+                          return (
+                            <td
+                              key={`arr_add_cell_${group.groupKey}_${row.resPath}`}
+                              style={{
+                                width: colW,
+                                minWidth: colW,
+                                maxWidth: colW,
+                              }}
+                              className={`group/cell border-b border-b-[#27272d] border-r border-r-[#27272d] bg-[#18181b] px-1.5 py-1 text-center align-middle ${
+                                !isDraggingCol && isLocatedCol
+                                  ? "ts-locate-col-cell"
+                                  : ""
+                              }`}
+                            >
+                              {isFull && (
+                                <div className="w-full flex items-center justify-center">
+                                  <FlattenedDictAppendButton
+                                    parentDictField={dictField}
+                                    entries={entries}
+                                    doc={row.doc}
+                                    index={index}
+                                    tooltip="新键值对"
+                                    onAppendEntry={() =>
+                                      appendDictEntryForRow(row, dictField)
+                                    }
+                                  />
+                                </div>
+                              )}
+                            </td>
+                          );
+                        })
+                      ) : (
+                        <td
+                          colSpan={Math.max(rows.length, 1)}
+                          className="border-b border-b-[#27272d] border-r border-r-[#27272d] bg-[#18181b]"
+                        />
+                      )}
                     </tr>
                   )}
                 </React.Fragment>
@@ -7593,16 +7734,42 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       );
                     }
                     if (entry.kind === "array_add") {
+                      const isDictAdd = entry.slotKind === "dict_entry";
+                      const dictEntries = isDictAdd
+                        ? getEffectiveDictEntries(row.doc, entry.parentField)
+                        : null;
+                      const dictDisplayLen =
+                        entry.group.dictDisplayLength ??
+                        entry.group.items.length;
+                      const showDictQuickAppend =
+                        isDictAdd &&
+                        dictEntries !== null &&
+                        dictEntries.length === dictDisplayLen;
                       return (
                         <td
                           key={`cell_arradd_${row.resPath}_${entry.group.groupKey}`}
                           style={{ width: 40, minWidth: 40, maxWidth: 40 }}
-                          className={`relative border-r border-r-[#27272d] border-b border-b-[#27272d] bg-[#19191d] ${rowDropIndicatorCls} ${
+                          className={`group/cell relative border-r border-r-[#27272d] border-b border-b-[#27272d] bg-[#19191d] px-1 text-center align-middle ${rowDropIndicatorCls} ${
                             !isDraggingRow && isLocatedRow
                               ? "ts-locate-row-cell"
                               : ""
                           }`}
-                        />
+                        >
+                          {showDictQuickAppend && dictEntries && (
+                            <div className="w-full flex items-center justify-center">
+                              <FlattenedDictAppendButton
+                                parentDictField={entry.parentField}
+                                entries={dictEntries}
+                                doc={row.doc}
+                                index={index}
+                                tooltip="新键值对"
+                                onAppendEntry={() =>
+                                  appendDictEntryForRow(row, entry.parentField)
+                                }
+                              />
+                            </div>
+                          )}
+                        </td>
                       );
                     }
                     const item = entry.item;

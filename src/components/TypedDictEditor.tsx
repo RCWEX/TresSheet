@@ -1704,6 +1704,72 @@ function focusElementCleanly(
   return true;
 }
 
+export interface FlattenedDictAppendButtonProps {
+  parentDictField: GdFieldDef;
+  entries: readonly { key: TresValue; value: TresValue }[];
+  doc: TresDocument;
+  index: GdProjectIndex;
+  alwaysVisible?: boolean;
+  tooltip?: string;
+  onAppendEntry: () => void;
+}
+
+export const FlattenedDictAppendButton: React.FC<
+  FlattenedDictAppendButtonProps
+> = ({
+  parentDictField,
+  entries,
+  doc,
+  index,
+  alwaysVisible = false,
+  tooltip = "新键值对",
+  onAppendEntry,
+}) => {
+  const nextCandidate = generateNextUniqueDictKey(
+    parentDictField,
+    entries,
+    doc,
+    index
+  );
+  const canAdd = nextCandidate.key !== null;
+  const isFiniteKeyExhausted =
+    !canAdd &&
+    (parentDictField.keyKind === "enum" || parentDictField.keyKind === "bool");
+  if (isFiniteKeyExhausted) {
+    return null;
+  }
+  return (
+    <button
+      type="button"
+      tabIndex={-1}
+      disabled={!canAdd}
+      data-no-cell-select="true"
+      data-tooltip={
+        canAdd ? tooltip : nextCandidate.exhaustedReason ?? "无法继续添加"
+      }
+      aria-label="新键值对"
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!canAdd) return;
+        onAppendEntry();
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className={`inline-flex items-center justify-center w-6 h-[18px] rounded border transition-opacity ${
+        canAdd
+          ? "border-[#363640] bg-[#24242b] text-[#8a8a96] hover:text-[#e4e4e7] hover:border-[#4c556a] hover:bg-[#2a2e3b] cursor-pointer"
+          : "border-[#2c2c34] bg-[#202026] text-[#52525c] cursor-not-allowed"
+      } ${
+        alwaysVisible
+          ? "opacity-100"
+          : "opacity-0 group-hover/cell:opacity-100 focus:opacity-100"
+      }`}
+    >
+      <Plus className="w-3 h-3" />
+    </button>
+  );
+};
+
 export interface FlattenedDictEntryCellProps {
   projectRoot: string | null;
   parentDictField: GdFieldDef;
@@ -1756,7 +1822,6 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   const lastHandledPendingFocusTokenRef = useRef(0);
 
   const entry = slotIndex < entries.length ? entries[slotIndex] : undefined;
-  const isAppendSlot = slotIndex === entries.length;
   const compositeDefer = !isSelected;
 
   // Relay focus precisely to the newly created entry's Key control after append render settles
@@ -1786,63 +1851,22 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
     focusElementCleanly(focusables[0], false);
   }, [entry, editRequest]);
 
-  // 1. Appendable blank slot (`slotIndex === entries.length`): lightweight `+` on hover or single-selected.
+  // 1. Any blank slot (`slotIndex >= entries.length`): lightweight `+` on hover or single-selected.
   //    For finite key spaces (Enum / bool), hide `+` completely once all keys are exhausted.
-  if (isAppendSlot) {
-    const nextCandidate = generateNextUniqueDictKey(
-      parentDictField,
-      entries,
-      doc,
-      index
-    );
-    const canAdd = nextCandidate.key !== null;
-    const isFiniteKeyExhausted =
-      !canAdd &&
-      (parentDictField.keyKind === "enum" || parentDictField.keyKind === "bool");
-    if (isFiniteKeyExhausted) {
-      return <div className={controlH} />;
-    }
+  if (!entry) {
     return (
-      <div
-        className={`w-full ${controlH} flex items-center justify-center`}
-      >
-        <button
-          type="button"
-          tabIndex={-1}
-          disabled={!canAdd}
-          data-no-cell-select="true"
-          data-tooltip={
-            canAdd
-              ? "追加新键值对（或双击 / 按 Enter）"
-              : nextCandidate.exhaustedReason ?? "无法继续添加"
-          }
-          aria-label="追加新键值对"
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!canAdd) return;
-            onAppendEntry();
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className={`inline-flex items-center justify-center w-6 h-[18px] rounded border transition-opacity ${
-            canAdd
-              ? "border-[#363640] bg-[#24242b] text-[#8a8a96] hover:text-[#e4e4e7] hover:border-[#4c556a] hover:bg-[#2a2e3b] cursor-pointer"
-              : "border-[#2c2c34] bg-[#202026] text-[#52525c] cursor-not-allowed"
-          } ${
-            isSelected
-              ? "opacity-100"
-              : "opacity-0 group-hover/cell:opacity-100 focus:opacity-100"
-          }`}
-        >
-          <Plus className="w-3 h-3" />
-        </button>
+      <div className={`w-full ${controlH} flex items-center justify-center`}>
+        <FlattenedDictAppendButton
+          parentDictField={parentDictField}
+          entries={entries}
+          doc={doc}
+          index={index}
+          alwaysVisible={isSelected}
+          tooltip="新键值对"
+          onAppendEntry={onAppendEntry}
+        />
       </div>
     );
-  }
-
-  // 2. Deeper blank slot (`slotIndex > entries.length`): strictly empty, safe no-op
-  if (!entry) {
-    return <div className={controlH} />;
   }
 
   // 3. Populated entry slot (`slotIndex < entries.length`): dynamic type-weighted `[Key Control] : [Value Control]`
