@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronRight, Pencil, Plus, Trash2, X } from "lucide-react";
+import { ChevronRight, ListPlus, Pencil, Plus, Trash2, X } from "lucide-react";
 import {
   GdEnumOption,
   GdFieldDef,
@@ -22,10 +22,13 @@ import {
   areDictKeysEqual,
   computeDictEntryColumnTracks,
   createDictValueFieldDef,
+  filterDictKeySuggestions,
   generateNextUniqueDictKey,
   getDictEntryDefaultValue,
   getDictKeyEnumOptions,
+  getDictValueDefaultForKind,
   getDictValueEnumOptions,
+  getMissingEnumDictKeysInEntries,
   hasDuplicateDictKey,
   hasDuplicateExtResourceDictKey,
   isDrawerDictField,
@@ -42,6 +45,7 @@ import {
 import {
   computeAnchoredPopoverLayout,
   isInsideOwnedPopover,
+  shouldDismissPopoverOnScroll,
 } from "../utils/pickerLayout";
 import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
@@ -176,6 +180,8 @@ export interface TypedDictKeyControlProps {
   doc: TresDocument;
   index: GdProjectIndex;
   ownerPopoverId?: string;
+  /** Sheet-wide String / StringName key candidates sorted by frequency */
+  keySuggestions?: readonly string[];
   /** Compact inline mode for Mode B flattened dictionary table cells */
   compact?: boolean;
   controlH?: string;
@@ -198,6 +204,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   doc,
   index,
   ownerPopoverId,
+  keySuggestions,
   compact = false,
   controlH = "h-7",
   fontCls = "text-xs",
@@ -232,9 +239,102 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   hasLocalEditRef.current = hasLocalEdit;
   const [isComposing, setIsComposing] = useState(false);
   const skipNextBlurRef = useRef(false);
+  const textInputRef = useRef<HTMLInputElement>(null);
+  const suggestPopRef = useRef<HTMLDivElement>(null);
+  const [isSuggestOpen, setIsSuggestOpen] = useState(false);
+  const [isFilteringByInput, setIsFilteringByInput] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(-1);
+  const [suggestLayout, setSuggestLayout] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({ top: 0, left: 0, width: 160, maxHeight: 200 });
+
   const formattedCurrentKey = formatTextKey(currentKey);
   const isTextDraftClean =
     !hasLocalEdit && !isComposing && !dupError && textDraft === formattedCurrentKey;
+
+  const isStringKeyKind = keyKind === "String" || keyKind === "StringName";
+  const filteredSuggestions =
+    isStringKeyKind && keySuggestions && keySuggestions.length > 0
+      ? filterDictKeySuggestions(keySuggestions, entries, rowIdx, textDraft, {
+          filterByQuery: isFilteringByInput,
+        })
+      : [];
+  const showSuggestPopover =
+    isStringKeyKind &&
+    isTextFocused &&
+    isSuggestOpen &&
+    filteredSuggestions.length > 0;
+
+  // Keep highlighted index within filtered bounds
+  useEffect(() => {
+    if (highlightedIdx >= filteredSuggestions.length) {
+      setHighlightedIdx(-1);
+    }
+  }, [filteredSuggestions.length, highlightedIdx]);
+
+  // Anchor suggestion dropdown to the key input with viewport clamping & flip-upward support
+  useLayoutEffect(() => {
+    if (!showSuggestPopover) return;
+    const updateLayout = () => {
+      const inputEl = textInputRef.current;
+      if (!inputEl) return;
+      const r = inputEl.getBoundingClientRect();
+      const viewportW =
+        document.documentElement.clientWidth || window.innerWidth;
+      const viewportH =
+        document.documentElement.clientHeight || window.innerHeight;
+      const width = Math.min(280, Math.max(160, Math.round(r.width)));
+      const layout = computeAnchoredPopoverLayout(
+        { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+        viewportW,
+        viewportH,
+        {
+          width,
+          preferredHeight: Math.min(200, filteredSuggestions.length * 26 + 10),
+          maxHeight: 200,
+          minHeight: 72,
+          viewportMargin: 8,
+          gap: 3,
+        }
+      );
+      setSuggestLayout({
+        top: layout.top,
+        bottom: layout.bottom,
+        left: layout.left,
+        width,
+        maxHeight: layout.maxHeight,
+      });
+    };
+    updateLayout();
+    window.addEventListener("resize", updateLayout);
+    return () => window.removeEventListener("resize", updateLayout);
+  }, [showSuggestPopover, filteredSuggestions.length]);
+
+  // Dismiss suggestion dropdown on external scroll (e.g. DataGrid or Drawer scrolling)
+  useEffect(() => {
+    if (!showSuggestPopover) return;
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, suggestPopRef.current)) {
+        setIsSuggestOpen(false);
+        setHighlightedIdx(-1);
+      }
+    };
+    window.addEventListener("scroll", onScroll, true);
+    return () => window.removeEventListener("scroll", onScroll, true);
+  }, [showSuggestPopover]);
+
+  // Keep keyboard-highlighted suggestion scrolled into view
+  useEffect(() => {
+    if (!showSuggestPopover || highlightedIdx < 0) return;
+    const itemEl = suggestPopRef.current?.querySelector<HTMLElement>(
+      `[data-suggest-idx="${highlightedIdx}"]`
+    );
+    itemEl?.scrollIntoView({ block: "nearest" });
+  }, [showSuggestPopover, highlightedIdx]);
 
   // Sync external key updates when not actively editing text
   useEffect(() => {
@@ -243,6 +343,9 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       setDupError(null);
       hasLocalEditRef.current = false;
       setHasLocalEdit(false);
+      setIsSuggestOpen(false);
+      setIsFilteringByInput(false);
+      setHighlightedIdx(-1);
     }
   }, [currentKey, isTextFocused]);
 
@@ -368,7 +471,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     );
   }
 
-  // 3. STRING / STRINGNAME KEY — real-time uniqueness validation + clean Esc/blur revert on duplicate
+  // 3. STRING / STRINGNAME KEY — real-time uniqueness validation + clean Esc/blur revert + sheet-wide key autocomplete
   if (keyKind === "String" || keyKind === "StringName") {
     const makeKey = (s: string): TresValue =>
       keyKind === "StringName"
@@ -378,13 +481,35 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     const handleChange = (nextStr: string) => {
       hasLocalEditRef.current = true;
       setHasLocalEdit(true);
+      setIsFilteringByInput(true);
+      setHighlightedIdx(-1);
       setTextDraft(nextStr);
+      if (keySuggestions && keySuggestions.length > 0) {
+        setIsSuggestOpen(true);
+      }
       const candidate = makeKey(nextStr);
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
         setDupError("键已存在，不能重复");
         return;
       }
       setDupError(null);
+      onCommitKey(candidate);
+    };
+
+    const acceptSuggestion = (chosen: string) => {
+      const candidate = makeKey(chosen);
+      setIsSuggestOpen(false);
+      setHighlightedIdx(-1);
+      setIsFilteringByInput(false);
+      if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
+        setTextDraft(chosen);
+        setDupError("键已存在，不能重复");
+        return;
+      }
+      setTextDraft(chosen);
+      setDupError(null);
+      hasLocalEditRef.current = false;
+      setHasLocalEdit(false);
       onCommitKey(candidate);
     };
 
@@ -398,6 +523,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
         <input
+          ref={textInputRef}
           type="text"
           data-dict-key-input="true"
           data-draft-clean={isTextDraftClean ? "true" : undefined}
@@ -417,6 +543,11 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             setIsTextFocused(true);
             hasLocalEditRef.current = false;
             setHasLocalEdit(false);
+            setIsFilteringByInput(false);
+            setHighlightedIdx(-1);
+            if (keySuggestions && keySuggestions.length > 0) {
+              setIsSuggestOpen(true);
+            }
             onFocusEdit?.();
           }}
           onCompositionStart={() => setIsComposing(true)}
@@ -424,26 +555,84 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           onChange={(e) => handleChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
+            if (e.key === "ArrowDown" && filteredSuggestions.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              if (!showSuggestPopover) {
+                setIsSuggestOpen(true);
+                setHighlightedIdx(0);
+              } else {
+                setHighlightedIdx((prev) =>
+                  prev < 0 || prev >= filteredSuggestions.length - 1 ? 0 : prev + 1
+                );
+              }
+              return;
+            }
+            if (e.key === "ArrowUp" && filteredSuggestions.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              if (!showSuggestPopover) {
+                setIsSuggestOpen(true);
+                setHighlightedIdx(filteredSuggestions.length - 1);
+              } else {
+                setHighlightedIdx((prev) =>
+                  prev <= 0 ? filteredSuggestions.length - 1 : prev - 1
+                );
+              }
+              return;
+            }
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
               e.nativeEvent.stopImmediatePropagation();
+              if (showSuggestPopover) {
+                setIsSuggestOpen(false);
+                setHighlightedIdx(-1);
+                return;
+              }
               skipNextBlurRef.current = true;
               revertDraft();
               setIsTextFocused(false);
+              setIsSuggestOpen(false);
+              setIsFilteringByInput(false);
+              setHighlightedIdx(-1);
               e.currentTarget.blur();
               onEditComplete?.("escape");
-            } else if (e.key === "Enter" && compact) {
-              e.preventDefault();
-              e.stopPropagation();
-              e.nativeEvent.stopImmediatePropagation();
-              skipNextBlurRef.current = true;
-              if (dupError) revertDraft();
-              hasLocalEditRef.current = false;
-              setHasLocalEdit(false);
-              setIsTextFocused(false);
-              e.currentTarget.blur();
-              onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
+            } else if (e.key === "Enter") {
+              if (
+                showSuggestPopover &&
+                highlightedIdx >= 0 &&
+                highlightedIdx < filteredSuggestions.length
+              ) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+                acceptSuggestion(filteredSuggestions[highlightedIdx]);
+                return;
+              }
+              // Unconditionally close suggestion popup on Enter so subsequent
+              // sheet candidate refreshes cannot re-open it after commit.
+              setIsSuggestOpen(false);
+              setIsFilteringByInput(false);
+              setHighlightedIdx(-1);
+              if (compact) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+                skipNextBlurRef.current = true;
+                if (dupError) revertDraft();
+                hasLocalEditRef.current = false;
+                setHasLocalEdit(false);
+                setIsTextFocused(false);
+                e.currentTarget.blur();
+                onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
+              } else {
+                if (dupError) revertDraft();
+                hasLocalEditRef.current = false;
+                setHasLocalEdit(false);
+              }
             } else if (e.key === "Tab" && compact) {
               e.preventDefault();
               e.stopPropagation();
@@ -453,17 +642,26 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               hasLocalEditRef.current = false;
               setHasLocalEdit(false);
               setIsTextFocused(false);
+              setIsSuggestOpen(false);
+              setIsFilteringByInput(false);
+              setHighlightedIdx(-1);
               if (!e.shiftKey && onTabNext) {
                 onTabNext();
               } else {
                 e.currentTarget.blur();
                 onEditComplete?.(e.shiftKey ? "shift-tab" : "tab");
               }
+            } else if (e.key === "Tab") {
+              setIsSuggestOpen(false);
+              setHighlightedIdx(-1);
             }
           }}
           onBlur={() => {
             setIsTextFocused(false);
             setIsComposing(false);
+            setIsSuggestOpen(false);
+            setIsFilteringByInput(false);
+            setHighlightedIdx(-1);
             hasLocalEditRef.current = false;
             setHasLocalEdit(false);
             if (skipNextBlurRef.current) {
@@ -485,6 +683,56 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               : "border-[#36363e] focus:border-[#5c85d6]"
           }`}
         />
+        {showSuggestPopover &&
+          createPortal(
+            <div
+              ref={suggestPopRef}
+              role="listbox"
+              data-popover-open="true"
+              data-dict-key-suggest="true"
+              data-owner-popover={ownerPopoverId}
+              style={{
+                top: suggestLayout.top,
+                bottom: suggestLayout.bottom,
+                left: suggestLayout.left,
+                width: suggestLayout.width,
+                maxHeight: suggestLayout.maxHeight,
+              }}
+              onMouseDown={(e) => {
+                // Keep input focused when clicking scrollbar/container inside the suggestion list
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-[70] rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/65 py-1 overflow-y-auto ts-thin-scrollbar select-none"
+            >
+              {filteredSuggestions.map((sug, idx) => {
+                const isActive = idx === highlightedIdx;
+                return (
+                  <div
+                    key={sug}
+                    role="option"
+                    aria-selected={isActive}
+                    data-suggest-idx={idx}
+                    onMouseEnter={() => setHighlightedIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      acceptSuggestion(sug);
+                    }}
+                    className={`px-2 py-1 text-xs font-mono truncate cursor-pointer transition-colors ${
+                      isActive
+                        ? "bg-[#2b3447] text-[#eef2ff]"
+                        : "text-[#d4d4d8] hover:bg-[#2a2a31]"
+                    }`}
+                  >
+                    {sug}
+                  </div>
+                );
+              })}
+            </div>,
+            document.body
+          )}
         {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
@@ -1222,6 +1470,8 @@ export interface TypedDictCellProps {
   entries: { key: TresValue; value: TresValue }[];
   doc: TresDocument;
   index: GdProjectIndex;
+  /** Sheet-wide String / StringName key candidates sorted by frequency */
+  keySuggestions?: readonly string[];
   compact: boolean;
   controlH: string;
   fontCls: string;
@@ -1242,6 +1492,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
   entries,
   doc,
   index,
+  keySuggestions,
   controlH,
   readOnly = false,
   isSelected = false,
@@ -1385,6 +1636,10 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
 
   const nextKeyCandidate = generateNextUniqueDictKey(field, entries, doc, index);
   const canAddEntry = nextKeyCandidate.key !== null;
+  const missingEnumOpts =
+    field.keyKind === "enum"
+      ? getMissingEnumDictKeysInEntries(entries, field, doc, index)
+      : [];
 
   const handleAddEntry = () => {
     if (!nextKeyCandidate.key) return;
@@ -1396,6 +1651,21 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
       })),
       { key: nextKeyCandidate.key, value: defaultVal },
     ]);
+  };
+
+  const handleFillAllEnumKeys = () => {
+    if (missingEnumOpts.length === 0) return;
+    const next = entries.map((e) => ({
+      key: structuredClone(e.key),
+      value: structuredClone(e.value),
+    }));
+    for (const opt of missingEnumOpts) {
+      next.push({
+        key: { kind: "int", value: opt.value },
+        value: structuredClone(getDictValueDefaultForKind(field, index)),
+      });
+    }
+    commitEntries(next);
   };
 
   const dictPreviewTooltipAttrs =
@@ -1592,6 +1862,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
                       doc={doc}
                       index={index}
                       ownerPopoverId={popoverId}
+                      keySuggestions={keySuggestions}
                       onCommitKey={(nextKey) => {
                         const next = entries.map((e) => ({
                           key: structuredClone(e.key),
@@ -1675,7 +1946,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
             )}
 
             {/* Add Key-Value Footer */}
-            <div className="flex flex-col gap-1 pt-0.5 border-t border-[#303036]">
+            <div className="flex items-center gap-1.5 pt-0.5 border-t border-[#303036]">
               <button
                 type="button"
                 disabled={!canAddEntry}
@@ -1683,19 +1954,30 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
                   !canAddEntry ? nextKeyCandidate.exhaustedReason : undefined
                 }
                 onClick={handleAddEntry}
-                className={`w-full flex items-center justify-center gap-1.5 h-7 rounded border text-xs font-medium transition-colors ${
+                className={`flex-1 min-w-0 flex items-center justify-center gap-1.5 h-7 rounded border text-xs font-medium transition-colors ${
                   canAddEntry
                     ? "bg-[#2a2a2f] border-[#3a3a42] text-[#d4d4d8] hover:bg-[#32323a] cursor-pointer"
                     : "bg-[#222227] border-[#2e2e36] text-[#63636e] cursor-not-allowed"
                 }`}
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
                   {canAddEntry
                     ? "添加键值对"
                     : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
                 </span>
               </button>
+              {field.keyKind === "enum" && missingEnumOpts.length > 0 && (
+                <button
+                  type="button"
+                  data-tooltip={`补齐剩余 ${missingEnumOpts.length} 个枚举键`}
+                  onClick={handleFillAllEnumKeys}
+                  className="shrink-0 h-7 px-2.5 rounded border border-[#3a3a42] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <ListPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span>补齐全部</span>
+                </button>
+              )}
             </div>
           </div>,
           document.body
@@ -1822,6 +2104,8 @@ export interface FlattenedDictEntryCellProps {
   slotIndex: number;
   doc: TresDocument;
   index: GdProjectIndex;
+  /** Sheet-wide String / StringName key candidates sorted by frequency */
+  keySuggestions?: readonly string[];
   rowDensity: RowDensity;
   isSelected: boolean;
   isEditing: boolean;
@@ -1845,6 +2129,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   slotIndex,
   doc,
   index,
+  keySuggestions,
   rowDensity,
   isSelected,
   editRequest,
@@ -2190,6 +2475,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           currentKey={entry.key}
           doc={doc}
           index={index}
+          keySuggestions={keySuggestions}
           compact
           controlH={controlH}
           fontCls={fontCls}

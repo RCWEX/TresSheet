@@ -7,7 +7,11 @@ import {
   TresValue,
 } from "./types";
 import { FLATTENABLE_ARRAY_ELEMENT_KINDS } from "./flattenedArrayOps";
-import { buildTypedDictValue, setPropertyInList } from "./subResourceOps";
+import {
+  buildTypedDictValue,
+  cloneTresDocument,
+  setPropertyInList,
+} from "./subResourceOps";
 import {
   collectSubResourceRefsInValue,
   gcAndTopoSortSubResources,
@@ -738,6 +742,297 @@ export function upsertFlattenedDictEntry(
   const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
   setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
   return "inserted";
+}
+
+export const getDictValueDefaultForKind = getDictEntryDefaultValue;
+
+function extractNonEmptyStringKey(key: TresValue): string | null {
+  if ((key.kind === "string" || key.kind === "string_name") && key.value.length > 0) {
+    return key.value;
+  }
+  return null;
+}
+
+/**
+ * Collects all non-empty `String` / `StringName` keys observed for `dictField`
+ * across all loaded documents in the current sheet (plus script default dict keys).
+ * Deduplicated and sorted by frequency descending, then lexicographically ascending.
+ */
+export function collectSheetStringDictKeys(
+  docs: readonly TresDocument[],
+  dictField: GdFieldDef
+): string[] {
+  if (
+    dictField.kind !== "dictionary" ||
+    (dictField.keyKind !== "String" && dictField.keyKind !== "StringName")
+  ) {
+    return [];
+  }
+
+  const freq = new Map<string, number>();
+
+  for (const doc of docs) {
+    const entries = getEffectiveDictEntries(doc, dictField);
+    const seenInDoc = new Set<string>();
+    for (const entry of entries) {
+      const k = extractNonEmptyStringKey(entry.key);
+      if (k !== null && !seenInDoc.has(k)) {
+        seenInDoc.add(k);
+        freq.set(k, (freq.get(k) ?? 0) + 1);
+      }
+    }
+  }
+
+  // Include script-declared default dictionary keys as fallback candidates even if
+  // every loaded file explicitly overrides the field.
+  if (
+    dictField.defaultValue &&
+    (dictField.defaultValue.kind === "typed_dict" ||
+      dictField.defaultValue.kind === "dict")
+  ) {
+    for (const entry of dictField.defaultValue.entries) {
+      const k = extractNonEmptyStringKey(entry.key);
+      if (k !== null && !freq.has(k)) {
+        freq.set(k, 0);
+      }
+    }
+  }
+
+  return Array.from(freq.entries())
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0].localeCompare(b[0]);
+    })
+    .map(([k]) => k);
+}
+
+export interface FilterDictKeySuggestionsOptions {
+  /**
+   * When `false` (e.g. just focused before typing any filter character),
+   * skips query filtering and also excludes the current entry's own existing non-empty key
+   * so clicking an already-filled key does not show a redundant self-only popup.
+   */
+  filterByQuery?: boolean;
+}
+
+/**
+ * Filters sheet-collected `String` / `StringName` dictionary key candidates for a
+ * specific entry being edited:
+ * - Unconditionally excludes all non-empty keys already used in the same document
+ *   (including the current entry's own existing key).
+ * - Also excludes any candidate strictly equal to the current input text (`cand === query`).
+ * - When `filterByQuery === false` or `query` is empty, returns all remaining candidates
+ *   in original frequency order.
+ * - When `filterByQuery !== false` and `query` is non-empty, filters by case-insensitive
+ *   substring match with case-insensitive exact matches prioritized first.
+ */
+export function filterDictKeySuggestions(
+  candidates: readonly string[],
+  entries: readonly { key: TresValue; value: TresValue }[],
+  _ignoreRowIdx: number,
+  query: string,
+  options?: FilterDictKeySuggestionsOptions
+): string[] {
+  if (candidates.length === 0) return [];
+
+  const filterByQuery = options?.filterByQuery ?? true;
+  const excludedKeys = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const existingKey = extractNonEmptyStringKey(entries[i].key);
+    if (existingKey !== null) {
+      excludedKeys.add(existingKey);
+    }
+  }
+
+  const available = candidates.filter(
+    (c) => !excludedKeys.has(c) && !(query.length > 0 && c === query)
+  );
+  if (!filterByQuery || query.length === 0) {
+    return available;
+  }
+
+  const lowerQuery = query.toLowerCase();
+  const exactInsensitiveMatches: string[] = [];
+  const substringMatches: string[] = [];
+
+  for (const cand of available) {
+    const lowerCand = cand.toLowerCase();
+    if (!lowerCand.includes(lowerQuery)) continue;
+    if (lowerCand === lowerQuery) {
+      exactInsensitiveMatches.push(cand);
+    } else {
+      substringMatches.push(cand);
+    }
+  }
+
+  return [...exactInsensitiveMatches, ...substringMatches];
+}
+
+/**
+ * Returns enum options missing from `entries` for a `Dictionary[Enum, V]` field,
+ * preserving the enum declaration order.
+ */
+export function getMissingEnumDictKeysInEntries(
+  entries: readonly { key: TresValue; value: TresValue }[],
+  dictField: GdFieldDef,
+  doc: TresDocument,
+  index?: GdProjectIndex | null
+): GdEnumOption[] {
+  if (dictField.kind !== "dictionary" || dictField.keyKind !== "enum") {
+    return [];
+  }
+  const opts = getDictKeyEnumOptions(dictField, index);
+  if (opts.length === 0) return [];
+  return opts.filter(
+    (opt) =>
+      findDictEntryIndex(entries, { kind: "int", value: opt.value }, doc) === -1
+  );
+}
+
+/**
+ * Returns enum options missing from `doc`'s effective entries for a `Dictionary[Enum, V]` field,
+ * preserving the enum declaration order.
+ */
+export function getMissingEnumDictKeys(
+  doc: TresDocument,
+  dictField: GdFieldDef,
+  index?: GdProjectIndex | null
+): GdEnumOption[] {
+  const entries = getEffectiveDictEntries(doc, dictField);
+  return getMissingEnumDictKeysInEntries(entries, dictField, doc, index);
+}
+
+/**
+ * Appends all missing enum keys (in enum declaration order) to a `Dictionary[Enum, V]`
+ * field inside mutable `draft`, preserving all existing entries and values untouched.
+ * Each appended entry receives an independent default value instance.
+ * Does NOT mutate `draft` when no enum keys are missing.
+ */
+export function fillMissingEnumDictKeys(
+  draft: TresDocument,
+  dictField: GdFieldDef,
+  index?: GdProjectIndex | null
+): { addedCount: number } {
+  if (dictField.kind !== "dictionary" || dictField.keyKind !== "enum") {
+    return { addedCount: 0 };
+  }
+  const curEntries = getEffectiveDictEntries(draft, dictField);
+  const missingOpts = getMissingEnumDictKeysInEntries(
+    curEntries,
+    dictField,
+    draft,
+    index
+  );
+  if (missingOpts.length === 0) {
+    return { addedCount: 0 };
+  }
+
+  const nextEntries = curEntries.map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+
+  for (const opt of missingOpts) {
+    nextEntries.push({
+      key: { kind: "int", value: opt.value },
+      value: structuredClone(getDictValueDefaultForKind(dictField, index)),
+    });
+  }
+
+  const typedVal = buildTypedDictValue(draft, dictField, nextEntries, index);
+  setPropertyInList(draft.resource.properties, dictField.name, typedVal);
+  return { addedCount: missingOpts.length };
+}
+
+export interface BatchFillEnumDictTarget {
+  rowResPath: string;
+  dictField: GdFieldDef;
+}
+
+export interface BatchFillEnumDictUpdate {
+  rowResPath: string;
+  nextDoc: TresDocument;
+  dirtyFieldNames: string[];
+}
+
+export interface BatchFillEnumDictResult {
+  updates: BatchFillEnumDictUpdate[];
+  updatedFileCount: number;
+  totalAddedKeys: number;
+  alreadyCompleteCount: number;
+}
+
+/**
+ * Atomically fills missing enum keys across one or more files/fields, returning
+ * per-file cloned document updates suitable for a single Undo/Redo batch commit.
+ */
+export function executeBatchFillMissingEnumDictKeys(
+  docsByResPath: ReadonlyMap<string, TresDocument>,
+  targets: readonly BatchFillEnumDictTarget[],
+  index?: GdProjectIndex | null
+): BatchFillEnumDictResult {
+  const fieldsByRow = new Map<string, GdFieldDef[]>();
+  const seenRowField = new Set<string>();
+
+  for (const t of targets) {
+    if (t.dictField.kind !== "dictionary" || t.dictField.keyKind !== "enum") {
+      continue;
+    }
+    const dedupeKey = `${t.rowResPath}\0${t.dictField.name}`;
+    if (seenRowField.has(dedupeKey)) continue;
+    seenRowField.add(dedupeKey);
+    const list = fieldsByRow.get(t.rowResPath);
+    if (list) {
+      list.push(t.dictField);
+    } else {
+      fieldsByRow.set(t.rowResPath, [t.dictField]);
+    }
+  }
+
+  const updates: BatchFillEnumDictUpdate[] = [];
+  let totalAddedKeys = 0;
+  let alreadyCompleteCount = 0;
+
+  for (const [rowResPath, dictFields] of fieldsByRow.entries()) {
+    const origDoc = docsByResPath.get(rowResPath);
+    if (!origDoc) continue;
+
+    let draft: TresDocument | null = null;
+    const dirtyFieldNames: string[] = [];
+
+    for (const dictField of dictFields) {
+      const targetDoc = draft ?? origDoc;
+      if (getMissingEnumDictKeys(targetDoc, dictField, index).length === 0) {
+        alreadyCompleteCount++;
+        continue;
+      }
+      if (!draft) {
+        draft = cloneTresDocument(origDoc);
+      }
+      const { addedCount } = fillMissingEnumDictKeys(draft, dictField, index);
+      if (addedCount > 0) {
+        totalAddedKeys += addedCount;
+        dirtyFieldNames.push(dictField.name);
+      } else {
+        alreadyCompleteCount++;
+      }
+    }
+
+    if (draft && dirtyFieldNames.length > 0) {
+      updates.push({
+        rowResPath,
+        nextDoc: draft,
+        dirtyFieldNames,
+      });
+    }
+  }
+
+  return {
+    updates,
+    updatedFileCount: updates.length,
+    totalAddedKeys,
+    alreadyCompleteCount,
+  };
 }
 
 /**

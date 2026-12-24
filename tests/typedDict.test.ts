@@ -12,14 +12,19 @@ import {
 import {
   appendFlattenedDictEntry,
   areDictKeysEqual,
+  collectSheetStringDictKeys,
   computeDictEntryColumnTracks,
   computeFlattenedDictMaxLength,
   createDictEntryFieldDef,
   deleteFlattenedDictEntryAtIndex,
+  executeBatchFillMissingEnumDictKeys,
+  fillMissingEnumDictKeys,
+  filterDictKeySuggestions,
   generateNextUniqueDictKey,
   getDictColumnWeightTier,
   getDictKeyMaxCount,
   getEffectiveDictEntries,
+  getMissingEnumDictKeys,
   hasDuplicateDictKey,
   hasDuplicateExtResourceDictKey,
   isDrawerDictField,
@@ -1119,5 +1124,322 @@ script = ExtResource("1_ds")
     expect(truncated.length).toBe(50);
     expect(truncated.endsWith("…")).toBe(true);
     expect(truncateDictPreviewText("line1\nline2", 50)).toBe("line1 line2");
+  });
+});
+
+describe("Dictionary[String/StringName, V] sheet-wide key autocomplete & Dictionary[Enum, V] fill-all", () => {
+  const EXTRA_INDEX = buildGdProjectIndex([
+    {
+      resPath: "res://scripts/defs.gd",
+      uid: "uid://defs002",
+      content: `class_name AutoDefs
+extends RefCounted
+
+enum StatType {
+	HP = 0,
+	MP = 5,
+	ATK = 10,
+}
+
+enum Rank {
+	COMMON = 1,
+	RARE = 2,
+}
+`,
+    },
+    {
+      resPath: "res://scripts/auto_sheet.gd",
+      uid: "uid://autosheet001",
+      content: `class_name AutoSheet
+extends Resource
+
+@export var tags: Dictionary[String, int] = {"default_tag": 1}
+@export var named_tags: Dictionary[StringName, float] = {&"base_sn": 0.5}
+@export var stat_vec: Dictionary[AutoDefs.StatType, Vector2] = {}
+@export var stat_color: Dictionary[AutoDefs.StatType, Color] = {}
+@export var stat_arr: Dictionary[AutoDefs.StatType, Array[int]] = {}
+@export var stat_rank: Dictionary[AutoDefs.StatType, AutoDefs.Rank] = {}
+`,
+    },
+  ]);
+
+  const autoCls = EXTRA_INDEX.classes["AutoSheet"];
+  const getAutoField = (name: string): GdFieldDef => {
+    const f = autoCls.allFields.find((x) => x.name === name);
+    if (!f) throw new Error(`Missing field ${name}`);
+    return f;
+  };
+
+  it("collectSheetStringDictKeys deduplicates, ignores empty keys, sorts by frequency desc then alpha, and includes script defaults", () => {
+    const tagsField = getAutoField("tags");
+    const snField = getAutoField("named_tags");
+    const enumField = getAutoField("stat_rank");
+
+    const doc1 = parseTres(`[gd_resource type="Resource" script_class="AutoSheet" format=3]
+
+[resource]
+tags = Dictionary[String, int]({"": 0, "fire": 1, "ice": 2, "wind": 3})
+named_tags = Dictionary[StringName, float]({&"speed": 1.0, &"crit": 2.0})
+`);
+    const doc2 = parseTres(`[gd_resource type="Resource" script_class="AutoSheet" format=3]
+
+[resource]
+tags = Dictionary[String, int]({"ice": 5, "earth": 1})
+named_tags = Dictionary[StringName, float]({&"crit": 3.0, &"": 0.0})
+`);
+    const doc3 = parseTres(`[gd_resource type="Resource" script_class="AutoSheet" format=3]
+
+[resource]
+tags = Dictionary[String, int]({"ice": 8, "earth": 2, "alpha": 9})
+`);
+
+    // ice: 3, earth: 2, alpha: 1, fire: 1, wind: 1, default_tag: 0 (fallback from script default)
+    expect(collectSheetStringDictKeys([doc1, doc2, doc3], tagsField)).toEqual([
+      "ice",
+      "earth",
+      "alpha",
+      "fire",
+      "wind",
+      "default_tag",
+    ]);
+
+    // StringName: crit (2), base_sn (1 from doc3 default), speed (1) -> tie breaks alphabetically
+    expect(collectSheetStringDictKeys([doc1, doc2, doc3], snField)).toEqual([
+      "crit",
+      "base_sn",
+      "speed",
+    ]);
+
+    // Non-string dictionary returns empty
+    expect(collectSheetStringDictKeys([doc1, doc2], enumField)).toEqual([]);
+  });
+
+  it("filterDictKeySuggestions unconditionally excludes own/other used keys and exact current input, prioritizing case-insensitive exact matches", () => {
+    const candidates = [
+      "attack_speed",
+      "ATK",
+      "atk",
+      "max_atk",
+      "hp",
+      "mp",
+    ];
+    const entries = [
+      { key: { kind: "string" as const, value: "hp" }, value: { kind: "int" as const, value: 100 } },
+      { key: { kind: "string" as const, value: "mp" }, value: { kind: "int" as const, value: 50 } },
+      { key: { kind: "string" as const, value: "" }, value: { kind: "int" as const, value: 0 } },
+    ];
+
+    // Editing row 2 (blank ""): excludes "hp" and "mp" used by rows 0 & 1
+    expect(
+      filterDictKeySuggestions(candidates, entries, 2, "", {
+        filterByQuery: false,
+      })
+    ).toEqual(["attack_speed", "ATK", "atk", "max_atk"]);
+
+    // Focusing row 0 ("hp") in BOTH unfiltered and filtered modes unconditionally excludes own key "hp"
+    expect(
+      filterDictKeySuggestions(["hp", "mp"], entries, 0, "hp", {
+        filterByQuery: false,
+      })
+    ).toEqual([]);
+    expect(
+      filterDictKeySuggestions(["hp", "mp", "hp_max"], entries, 0, "hp", {
+        filterByQuery: true,
+      })
+    ).toEqual(["hp_max"]);
+    expect(
+      filterDictKeySuggestions(candidates, entries, 0, "hp", {
+        filterByQuery: false,
+      })
+    ).toEqual(["attack_speed", "ATK", "atk", "max_atk"]);
+
+    // Typing "atk" on row 2: excludes exact identical "atk", keeps case-variant "ATK" first then substring "max_atk"
+    expect(
+      filterDictKeySuggestions(candidates, entries, 2, "atk", {
+        filterByQuery: true,
+      })
+    ).toEqual(["ATK", "max_atk"]);
+
+    // Typing "ATK" on row 2: excludes exact identical "ATK", keeps case-variant "atk" first then substring "max_atk"
+    expect(
+      filterDictKeySuggestions(candidates, entries, 2, "ATK", {
+        filterByQuery: true,
+      })
+    ).toEqual(["atk", "max_atk"]);
+
+    // Typing exact key "abc" when only "abc" exists in sheet candidates -> returns empty so popup naturally closes
+    const liveEntries = [
+      { key: { kind: "string" as const, value: "abc" }, value: { kind: "int" as const, value: 1 } },
+    ];
+    expect(
+      filterDictKeySuggestions(["abc"], liveEntries, 0, "abc", {
+        filterByQuery: true,
+      })
+    ).toEqual([]);
+    expect(
+      filterDictKeySuggestions(["abc", "abcdef"], liveEntries, 0, "abc", {
+        filterByQuery: true,
+      })
+    ).toEqual(["abcdef"]);
+  });
+
+  it("fillMissingEnumDictKeys appends missing enum keys in declaration order with independent default value instances and no-ops when complete", () => {
+    const costsField = getField("costs");
+    const seededCostsField = getField("seeded_costs");
+    const statVecField = getAutoField("stat_vec");
+    const statColorField = getAutoField("stat_color");
+    const statArrField = getAutoField("stat_arr");
+    const statRankField = getAutoField("stat_rank");
+
+    // 1. Preserves existing entry order & values, appends missing enum keys in declaration order
+    const doc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+costs = Dictionary[int, int]({2: 99})
+`);
+    expect(getMissingEnumDictKeys(doc, costsField, DICT_INDEX).map((o) => o.name)).toEqual([
+      "GOLD",
+      "WOOD",
+    ]);
+    expect(fillMissingEnumDictKeys(doc, costsField, DICT_INDEX)).toEqual({
+      addedCount: 2,
+    });
+    expect(getEffectiveDictEntries(doc, costsField)).toEqual([
+      { key: { kind: "int", value: 2 }, value: { kind: "int", value: 99 } },
+      { key: { kind: "int", value: 0 }, value: { kind: "int", value: 0 } },
+      { key: { kind: "int", value: 1 }, value: { kind: "int", value: 0 } },
+    ]);
+
+    // Calling again when all enum keys exist returns 0 and does not alter doc
+    const snapshot = serializeTres(doc);
+    expect(fillMissingEnumDictKeys(doc, costsField, DICT_INDEX)).toEqual({
+      addedCount: 0,
+    });
+    expect(serializeTres(doc)).toBe(snapshot);
+
+    // Works when existing entries come from script default (seeded_costs has GOLD:100, WOOD:50 -> appends STONE:0)
+    const defaultDoc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+`);
+    expect(fillMissingEnumDictKeys(defaultDoc, seededCostsField, DICT_INDEX)).toEqual({
+      addedCount: 1,
+    });
+    expect(getEffectiveDictEntries(defaultDoc, seededCostsField)).toEqual([
+      { key: { kind: "int", value: 0 }, value: { kind: "int", value: 100 } },
+      { key: { kind: "int", value: 1 }, value: { kind: "int", value: 50 } },
+      { key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } },
+    ]);
+
+    // 2. Independent default value instances for composite types (Vector2, Color, Array) & enum value defaults
+    const autoDoc = parseTres(`[gd_resource type="Resource" script_class="AutoSheet" format=3]
+
+[resource]
+`);
+    expect(fillMissingEnumDictKeys(autoDoc, statVecField, EXTRA_INDEX)).toEqual({
+      addedCount: 3,
+    });
+    const vecEntries = getEffectiveDictEntries(autoDoc, statVecField);
+    expect(vecEntries).toHaveLength(3);
+    expect(vecEntries[0].value).not.toBe(vecEntries[1].value);
+    expect(vecEntries[1].value).not.toBe(vecEntries[2].value);
+    if (vecEntries[0].value.kind === "vector2") {
+      vecEntries[0].value.x = 42;
+    }
+    expect(vecEntries[1].value).toEqual({ kind: "vector2", x: 0, y: 0 });
+
+    expect(fillMissingEnumDictKeys(autoDoc, statColorField, EXTRA_INDEX)).toEqual({
+      addedCount: 3,
+    });
+    const colEntries = getEffectiveDictEntries(autoDoc, statColorField);
+    expect(colEntries[0].value).not.toBe(colEntries[1].value);
+    if (colEntries[0].value.kind === "color") {
+      colEntries[0].value.r = 1;
+    }
+    expect(colEntries[1].value).toEqual({ kind: "color", r: 0, g: 0, b: 0, a: 1 });
+
+    expect(fillMissingEnumDictKeys(autoDoc, statArrField, EXTRA_INDEX)).toEqual({
+      addedCount: 3,
+    });
+    const arrEntries = getEffectiveDictEntries(autoDoc, statArrField);
+    expect(arrEntries[0].value).not.toBe(arrEntries[1].value);
+    if (arrEntries[0].value.kind === "array") {
+      arrEntries[0].value.items.push({ kind: "int", value: 7 });
+    }
+    expect(arrEntries[1].value).toEqual({ kind: "array", items: [] });
+
+    // Enum value kind defaults to first enum member (COMMON = 1)
+    expect(fillMissingEnumDictKeys(autoDoc, statRankField, EXTRA_INDEX)).toEqual({
+      addedCount: 3,
+    });
+    expect(getEffectiveDictEntries(autoDoc, statRankField)).toEqual([
+      { key: { kind: "int", value: 0 }, value: { kind: "int", value: 1 } },
+      { key: { kind: "int", value: 5 }, value: { kind: "int", value: 1 } },
+      { key: { kind: "int", value: 10 }, value: { kind: "int", value: 1 } },
+    ]);
+  });
+
+  it("executeBatchFillMissingEnumDictKeys atomically updates only incomplete files and deduplicates targets", () => {
+    const costsField = getField("costs");
+    const enumBoolField = getField("enum_bool");
+
+    const docFull = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+costs = Dictionary[int, int]({0: 1, 1: 2, 2: 3})
+`);
+    const docPartial = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+costs = Dictionary[int, int]({1: 50})
+`);
+    const docEmpty = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+`);
+
+    const docsMap = new Map([
+      ["res://full.tres", docFull],
+      ["res://partial.tres", docPartial],
+      ["res://empty.tres", docEmpty],
+    ]);
+
+    const res = executeBatchFillMissingEnumDictKeys(
+      docsMap,
+      [
+        { rowResPath: "res://full.tres", dictField: costsField },
+        { rowResPath: "res://partial.tres", dictField: costsField },
+        { rowResPath: "res://partial.tres", dictField: costsField }, // duplicate target ignored
+        { rowResPath: "res://partial.tres", dictField: enumBoolField },
+        { rowResPath: "res://empty.tres", dictField: costsField },
+      ],
+      DICT_INDEX
+    );
+
+    expect(res.updatedFileCount).toBe(2);
+    expect(res.alreadyCompleteCount).toBe(1);
+    // partial: 2 missing in costs + 3 missing in enum_bool; empty: 3 missing in costs => 8 total
+    expect(res.totalAddedKeys).toBe(8);
+    expect(res.updates.map((u) => u.rowResPath)).toEqual([
+      "res://partial.tres",
+      "res://empty.tres",
+    ]);
+
+    const partialUpdate = res.updates[0];
+    expect(partialUpdate.dirtyFieldNames).toEqual(["costs", "enum_bool"]);
+    expect(getEffectiveDictEntries(partialUpdate.nextDoc, costsField)).toEqual([
+      { key: { kind: "int", value: 1 }, value: { kind: "int", value: 50 } },
+      { key: { kind: "int", value: 0 }, value: { kind: "int", value: 0 } },
+      { key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } },
+    ]);
+    expect(getEffectiveDictEntries(partialUpdate.nextDoc, enumBoolField)).toEqual([
+      { key: { kind: "int", value: 0 }, value: { kind: "bool", value: false } },
+      { key: { kind: "int", value: 1 }, value: { kind: "bool", value: false } },
+      { key: { kind: "int", value: 2 }, value: { kind: "bool", value: false } },
+    ]);
+
+    // Original docs remain untouched
+    expect(getEffectiveDictEntries(docPartial, costsField)).toHaveLength(1);
+    expect(getEffectiveDictEntries(docEmpty, costsField)).toHaveLength(0);
   });
 });

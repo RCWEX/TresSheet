@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -8,6 +8,7 @@ import {
   FileCode2,
   GripVertical,
   Layers,
+  ListPlus,
   Pin,
   PinOff,
   Plus,
@@ -42,11 +43,14 @@ import {
   gcAndTopoSortSubResources,
 } from "../godot/tresSerializer";
 import {
+  collectSheetStringDictKeys,
   createDictValueFieldDef,
   generateNextUniqueDictKey,
   getDictEntryDefaultValue,
   getDictKeyEnumOptions,
+  getDictValueDefaultForKind,
   getEffectiveDictEntries,
+  getMissingEnumDictKeysInEntries,
   updateFlattenedDictEntryValue,
 } from "../godot/typedDictOps";
 import { CellEditor, CellValueUpdater, summarizeSubResource } from "./CellEditor";
@@ -65,6 +69,8 @@ interface SubResourceDrawerProps {
     dictEntryIndex?: number;
   } | null;
   index: GdProjectIndex;
+  /** Loaded documents in the active sheet (used for sheet-wide String/StringName dict key autocomplete) */
+  sheetDocs?: readonly TresDocument[];
   fieldAliases: Record<string, Record<string, string>>;
   aliasDisplayMode: AliasDisplayMode;
   width: number;
@@ -311,6 +317,8 @@ interface SubResourceFieldBodyProps {
   ownerSubId?: string;
   doc: TresDocument;
   index: GdProjectIndex;
+  /** Sheet-wide String/StringName dictionary key candidates (for top-level sheet dict fields) */
+  dictKeySuggestions?: readonly string[];
   fieldAliases: Record<string, Record<string, string>>;
   aliasDisplayMode: AliasDisplayMode;
   depth: number;
@@ -324,6 +332,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
   ownerSubId,
   doc,
   index,
+  dictKeySuggestions,
   fieldAliases,
   aliasDisplayMode,
   depth,
@@ -362,6 +371,10 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
         : [];
     const nextKeyCandidate = generateNextUniqueDictKey(field, entries, doc, index);
     const canAddEntry = nextKeyCandidate.key !== null;
+    const missingEnumOpts =
+      field.keyKind === "enum"
+        ? getMissingEnumDictKeysInEntries(entries, field, doc, index)
+        : [];
 
     const getCurEntriesInDraft = (
       draft: TresDocument
@@ -412,6 +425,22 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
           key: structuredClone(nextKeyCandidate.key!),
           value: getDictEntryDefaultValue(field, index),
         });
+        setDictEntries(draft, cur);
+      });
+    };
+
+    const handleFillAllEnumDictKeys = () => {
+      if (missingEnumOpts.length === 0) return;
+      onMutateDoc((draft) => {
+        const cur = getCurEntriesInDraft(draft);
+        const missing = getMissingEnumDictKeysInEntries(cur, field, draft, index);
+        if (missing.length === 0) return;
+        for (const opt of missing) {
+          cur.push({
+            key: { kind: "int", value: opt.value },
+            value: structuredClone(getDictValueDefaultForKind(field, index)),
+          });
+        }
         setDictEntries(draft, cur);
       });
     };
@@ -482,6 +511,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                     currentKey={entry.key}
                     doc={doc}
                     index={index}
+                    keySuggestions={!ownerSubId ? dictKeySuggestions : undefined}
                     onCommitKey={(nextKey) => {
                       onMutateDoc((draft) => {
                         const cur = getCurEntriesInDraft(draft);
@@ -707,26 +737,39 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
         })}
 
         {/* Add Key-Value Footer */}
-        <button
-          type="button"
-          disabled={!canAddEntry}
-          data-tooltip={
-            !canAddEntry ? nextKeyCandidate.exhaustedReason : undefined
-          }
-          onClick={handleAddDictEntry}
-          className={`w-full h-8 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
-            canAddEntry
-              ? "bg-[#2a2a2f] border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] cursor-pointer"
-              : "bg-[#222227] border-[#2e2e36] text-[#63636e] cursor-not-allowed"
-          }`}
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>
-            {canAddEntry
-              ? "添加键值对"
-              : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
-          </span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!canAddEntry}
+            data-tooltip={
+              !canAddEntry ? nextKeyCandidate.exhaustedReason : undefined
+            }
+            onClick={handleAddDictEntry}
+            className={`flex-1 min-w-0 h-8 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+              canAddEntry
+                ? "bg-[#2a2a2f] border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] cursor-pointer"
+                : "bg-[#222227] border-[#2e2e36] text-[#63636e] cursor-not-allowed"
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">
+              {canAddEntry
+                ? "添加键值对"
+                : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
+            </span>
+          </button>
+          {field.keyKind === "enum" && missingEnumOpts.length > 0 && (
+            <button
+              type="button"
+              data-tooltip={`补齐剩余 ${missingEnumOpts.length} 个枚举键`}
+              onClick={handleFillAllEnumDictKeys}
+              className="shrink-0 h-8 px-2.5 rounded-md border border-[#3a3a44] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <ListPlus className="w-3.5 h-3.5 shrink-0" />
+              <span>补齐全部</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -1585,6 +1628,7 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
   projectRoot,
   context,
   index,
+  sheetDocs,
   fieldAliases,
   aliasDisplayMode,
   width,
@@ -1619,6 +1663,19 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
     mutator(draft);
     onUpdateDoc(draft, context.field.name);
   };
+
+  const drawerDictKeySuggestions = useMemo(() => {
+    if (!context || !sheetDocs || context.field.kind !== "dictionary") {
+      return undefined;
+    }
+    if (
+      context.field.keyKind !== "String" &&
+      context.field.keyKind !== "StringName"
+    ) {
+      return undefined;
+    }
+    return collectSheetStringDictKeys(sheetDocs, context.field);
+  }, [context, sheetDocs]);
 
   const singleDictEntryInfo =
     context &&
@@ -1737,6 +1794,7 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
               ownerProps={context.doc.resource.properties}
               doc={context.doc}
               index={index}
+              dictKeySuggestions={drawerDictKeySuggestions}
               fieldAliases={fieldAliases}
               aliasDisplayMode={aliasDisplayMode}
               depth={0}

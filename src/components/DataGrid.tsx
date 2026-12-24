@@ -20,6 +20,7 @@ import {
   Eraser,
   FileCode2,
   Folder,
+  ListPlus,
   Pencil,
   Plus,
   RotateCcw,
@@ -60,10 +61,14 @@ import {
 } from "../godot/flattenedArrayOps";
 import {
   appendFlattenedDictEntry,
+  collectSheetStringDictKeys,
   computeFlattenedDictMaxLength,
   createDictEntryFieldDef,
+  executeBatchFillMissingEnumDictKeys,
+  getDictKeyEnumOptions,
   getDictKeyMaxCount,
   getEffectiveDictEntries,
+  getMissingEnumDictKeys,
   isDrawerDictField,
   isFlattenableDictField,
   isSimpleDictValueKind,
@@ -1004,6 +1009,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
     }
     return merged;
   }, [baseClass, rows, index]);
+
+  // Sheet-wide String / StringName dictionary key candidates sorted by frequency
+  const dictKeySuggestionsByField = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    const rowDocs = rows.map((r) => r.doc);
+    for (const f of allSheetFields) {
+      if (
+        f.kind === "dictionary" &&
+        (f.keyKind === "String" || f.keyKind === "StringName")
+      ) {
+        const keys = collectSheetStringDictKeys(rowDocs, f);
+        if (keys.length > 0) {
+          map[f.name] = keys;
+        }
+      }
+    }
+    return map;
+  }, [rows, allSheetFields]);
 
   const parsedFieldSearch = useMemo(
     () => parseFieldSearch(fieldSearchQuery, fieldSearchGroupOnly),
@@ -5138,16 +5161,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
         let hasPopulatedArrayItemRemoval = false;
         let allSelectedDictEntry = effectiveSelectedKeys.size > 0;
         let hasPopulatedDictEntry = false;
+        let allSelectedEnumDictWhole = effectiveSelectedKeys.size > 0;
+        const enumDictFillTargets: {
+          rowResPath: string;
+          dictField: GdFieldDef;
+        }[] = [];
+        let totalMissingEnumDictKeys = 0;
         for (const k of effectiveSelectedKeys) {
           const parsed = parseCellKey(k);
           if (!parsed) {
             allSelectedDictEntry = false;
+            allSelectedEnumDictWhole = false;
             continue;
           }
           const r = rows.find((rr) => rr.resPath === parsed.rowResPath);
           const it = visibleFieldItems.find((fi) => fi.key === parsed.fieldKey);
           if (!r || !it) {
             allSelectedDictEntry = false;
+            allSelectedEnumDictWhole = false;
             continue;
           }
           if (it.parentArrayField && it.arrayIndex !== undefined) {
@@ -5167,7 +5198,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
           } else {
             allSelectedDictEntry = false;
           }
+          if (
+            it.field.kind === "dictionary" &&
+            it.field.keyKind === "enum" &&
+            !it.parentDictField &&
+            !it.parentSubField &&
+            !isLockedExtSubCell(r, it) &&
+            getDictKeyEnumOptions(it.field, index).length > 0
+          ) {
+            enumDictFillTargets.push({
+              rowResPath: r.resPath,
+              dictField: it.field,
+            });
+            totalMissingEnumDictKeys += getMissingEnumDictKeys(
+              r.doc,
+              it.field,
+              index
+            ).length;
+          } else {
+            allSelectedEnumDictWhole = false;
+          }
         }
+
+        const showFillEnumDictItem =
+          allSelectedEnumDictWhole && enumDictFillTargets.length > 0;
 
         const canOpenDictEntryDrawer = Boolean(
           isSingle &&
@@ -5177,6 +5231,39 @@ export const DataGrid: React.FC<DataGridProps> = ({
             hasPopulatedDictEntry &&
             isDrawerDictField(targetItem.parentDictField)
         );
+
+        const handleFillMissingEnumDictSelection = () => {
+          if (totalMissingEnumDictKeys <= 0 || enumDictFillTargets.length === 0) {
+            return;
+          }
+          const docsMap = new Map<string, TresDocument>();
+          for (const r of rows) {
+            docsMap.set(r.resPath, r.doc);
+          }
+          const res = executeBatchFillMissingEnumDictKeys(
+            docsMap,
+            enumDictFillTargets,
+            index
+          );
+          if (res.updates.length > 0) {
+            if (onBatchUpdateRowDocs) {
+              onBatchUpdateRowDocs(res.updates);
+            } else {
+              for (const upd of res.updates) {
+                onUpdateRowDoc(
+                  upd.rowResPath,
+                  upd.nextDoc,
+                  upd.dirtyFieldNames[0] ?? ""
+                );
+              }
+            }
+            onNotify(
+              res.updatedFileCount > 1
+                ? `已补齐 ${res.totalAddedKeys} 个枚举键（${res.updatedFileCount} 个文件）`
+                : `已补齐 ${res.totalAddedKeys} 个枚举键`
+            );
+          }
+        };
 
         return (
           <ContextMenu x={cellContextMenu.x} y={cellContextMenu.y}>
@@ -5207,6 +5294,22 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 }}
               >
                 打开详情抽屉
+              </ContextMenuItem>
+            )}
+            {showFillEnumDictItem && (
+              <ContextMenuItem
+                icon={<ListPlus className="w-3 h-3" />}
+                disabled={totalMissingEnumDictKeys === 0}
+                onClick={() => {
+                  if (totalMissingEnumDictKeys > 0) {
+                    handleFillMissingEnumDictSelection();
+                  }
+                  setCellContextMenu(null);
+                }}
+              >
+                {totalMissingEnumDictKeys === 0
+                  ? "补齐全部枚举键（无缺失）"
+                  : "补齐全部枚举键"}
               </ContextMenuItem>
             )}
             <ContextMenuItem
@@ -5539,6 +5642,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           value={cellVal}
           doc={row.doc}
           index={index}
+          dictKeySuggestions={dictKeySuggestionsByField[group.parentDictField.name]}
           compact
           rowDensity={displaySettings.rowDensity}
           gridManaged
@@ -6633,6 +6737,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                       slotIndex={item.dictEntryIndex}
                                       doc={row.doc}
                                       index={index}
+                                      keySuggestions={
+                                        dictKeySuggestionsByField[
+                                          item.parentDictField.name
+                                        ]
+                                      }
                                       rowDensity={displaySettings.rowDensity}
                                       isSelected={isSingleSelected}
                                       isEditing={isCellEditing}
@@ -6709,6 +6818,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     index={index}
                                     columnSamplePaths={
                                       columnSamplePathsByField[item.field.name]
+                                    }
+                                    dictKeySuggestions={
+                                      !item.parentSubField
+                                        ? dictKeySuggestionsByField[
+                                            item.field.name
+                                          ]
+                                        : undefined
                                     }
                                     compact
                                     rowDensity={displaySettings.rowDensity}
@@ -7906,6 +8022,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               slotIndex={item.dictEntryIndex}
                               doc={row.doc}
                               index={index}
+                              keySuggestions={
+                                dictKeySuggestionsByField[
+                                  item.parentDictField.name
+                                ]
+                              }
                               rowDensity={displaySettings.rowDensity}
                               isSelected={isSingleSelected}
                               isEditing={isCellEditing}
@@ -7969,6 +8090,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             index={index}
                             columnSamplePaths={
                               columnSamplePathsByField[item.field.name]
+                            }
+                            dictKeySuggestions={
+                              !item.parentSubField
+                                ? dictKeySuggestionsByField[item.field.name]
+                                : undefined
                             }
                             compact
                             rowDensity={displaySettings.rowDensity}

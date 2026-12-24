@@ -89,6 +89,8 @@ interface CellEditorProps {
   index: GdProjectIndex;
   /** Optional sibling res:// paths observed in the same column across other rows (helps detect path string arrays even when empty) */
   columnSamplePaths?: string[];
+  /** Optional sheet-wide String / StringName dictionary key candidates sorted by frequency */
+  dictKeySuggestions?: readonly string[];
   onChange: (updater: CellValueUpdater) => void;
   onMutateDoc?: (mutator: (draft: TresDocument) => void) => void;
   onOpenSubResourceDrawer?: () => void;
@@ -2215,6 +2217,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   doc,
   index,
   columnSamplePaths,
+  dictKeySuggestions,
   onChange,
   onMutateDoc,
   onOpenSubResourceDrawer,
@@ -4037,6 +4040,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         entries={entries}
         doc={doc}
         index={index}
+        keySuggestions={dictKeySuggestions}
         compact={compact}
         controlH={controlH}
         fontCls={fontCls}

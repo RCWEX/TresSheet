@@ -1464,6 +1464,11 @@ export const App: React.FC = () => {
     [activeRows]
   );
 
+  const activeSheetDocs = useMemo(
+    () => activeRows.map((r) => r.doc),
+    [activeRows]
+  );
+
   const viewMode: TableViewMode = config.viewMode ?? "transposed";
   const sidebarWidth = clampSidebarWidth(config.sidebarWidth);
   const sidebarCollapsed = !!config.sidebarCollapsed;
@@ -1942,6 +1947,7 @@ export const App: React.FC = () => {
                       : null
                   }
                   index={index}
+                  sheetDocs={activeSheetDocs}
                   fieldAliases={fieldAliases}
                   aliasDisplayMode={displaySettings.aliasDisplayMode}
                   width={drawerWidth}
