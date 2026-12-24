@@ -24,6 +24,7 @@ import {
   shouldDismissPopoverOnScroll,
 } from "../utils/pickerLayout";
 import { ProjectImageThumb } from "./ProjectImageThumb";
+import { useI18n } from "../i18n";
 
 interface ExtResourcePickerProps {
   projectRoot: string | null;
@@ -221,6 +222,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   inlineCompact = false,
   clearButtonMode = "always",
 }) => {
+  const { t, tPlural } = useI18n();
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
   useEffect(() => {
@@ -518,7 +520,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
               <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#8a8a96]" />
             ) : null)}
           <span className="truncate flex-1 min-w-0 text-left">
-            {fileName || placeholder || (inlineCompact ? "选择…" : "")}
+            {fileName || placeholder || (inlineCompact ? t("picker.selectEllipsis") : "")}
           </span>
         </button>
       )}
@@ -528,8 +530,8 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           type="button"
           tabIndex={-1}
           data-no-cell-select="true"
-          data-tooltip={currentPath ? "选择/替换资源" : "选择资源"}
-          aria-label={currentPath ? "选择/替换资源" : "选择资源"}
+          data-tooltip={currentPath ? t("picker.selectOrReplace") : t("picker.selectResource")}
+          aria-label={currentPath ? t("picker.selectOrReplace") : t("picker.selectResource")}
           onClick={(e) => {
             e.stopPropagation();
             e.currentTarget.blur();
@@ -556,7 +558,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           type="button"
           tabIndex={-1}
           data-no-cell-select="true"
-          data-tooltip="清空"
+          data-tooltip={t("common.clear")}
           onClick={(e) => {
             e.stopPropagation();
             e.currentTarget.blur();
@@ -575,8 +577,8 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           type="button"
           tabIndex={-1}
           data-no-cell-select="true"
-          data-tooltip="清空"
-          aria-label="清空"
+          data-tooltip={t("common.clear")}
+          aria-label={t("common.clear")}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
@@ -616,8 +618,10 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={
                   panelMode === "sub"
-                    ? "搜索内联 SubResource 类…"
-                    : `搜索 ${resourceType || "项目文件"}…`
+                    ? t("picker.searchSubClass")
+                    : t("picker.searchTarget", {
+                        target: resourceType || t("picker.projectFiles"),
+                      })
                 }
                 className="flex-1 min-w-0 bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
               />
@@ -629,10 +633,10 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                     setQuery("");
                     setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
                   }}
-                  className="text-[10px] px-1.5 py-0.5 rounded border shrink-0 bg-[#2a2a2f] border-[#383840] text-[#a1a1aa] hover:text-[#e4e4e7] flex items-center gap-1"
+                  className="text-[10px] px-1.5 py-0.5 rounded border shrink-0 bg-[#2a2a2f] border-[#383840] text-[#a1a1aa] hover:text-[#e4e4e7] flex items-center gap-1 whitespace-nowrap"
                 >
                   <ArrowLeft className="w-2.5 h-2.5" />
-                  返回
+                  {t("common.back")}
                 </button>
               ) : (
                 <button
@@ -643,9 +647,9 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                       ? "bg-[#2e3240] border-[#5c85d6]/60 text-[#d4d8e8]"
                       : "bg-[#2a2a2f] border-[#383840] text-[#a1a1aa] hover:text-[#e4e4e7]"
                   }`}
-                  data-tooltip="切换仅显示匹配类型或显示全部项目文件"
+                  data-tooltip={t("picker.toggleFilterTooltip")}
                 >
-                  {showAllFiles ? "全部" : resourceType || "筛选"}
+                  {showAllFiles ? t("common.all") : resourceType || t("common.filter")}
                 </button>
               )}
             </div>
@@ -654,7 +658,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
               <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-1 flex flex-col bg-[#1e1e21]">
                 {filteredSubChoices.length === 0 ? (
                   <div className="pl-[2.625rem] pr-2.5 py-1.5 min-h-[2.25rem] flex items-center text-left text-xs text-[#71717a] select-none shrink-0">
-                    无匹配资源类型
+                    {t("picker.noMatchingClasses")}
                   </div>
                 ) : (
                   filteredSubChoices.map((clsName) => (
@@ -689,7 +693,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                     <span className="w-6 h-6 shrink-0 flex items-center justify-center">
                       <X className="w-3.5 h-3.5 text-[#8a8a96]" />
                     </span>
-                    <span>清空</span>
+                    <span>{t("common.clear")}</span>
                   </button>
                 )}
 
@@ -700,14 +704,14 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                     resourceType &&
                     resourceType !== "Resource" ? (
                       <span>
-                        项目中未找到{" "}
+                        {t("picker.noExternalOfTypeBefore")}{" "}
                         <span className="font-mono text-[#9494a2]">
                           {resourceType}
                         </span>{" "}
-                        类型的外部资源
+                        {t("picker.noExternalOfTypeAfter")}
                       </span>
                     ) : (
-                      <span>未找到匹配的外部资源</span>
+                      <span>{t("picker.noMatchingExternal")}</span>
                     )}
                   </div>
                 ) : (
@@ -776,7 +780,9 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                   >
                     <Plus className="w-3.5 h-3.5 text-[#7ea1e8] shrink-0" />
                     <span className="truncate">
-                      新建内联 SubResource（{inlineSubResourceChoices[0]}）
+                      {t("picker.newInlineSubNamed", {
+                        className: inlineSubResourceChoices[0],
+                      })}
                     </span>
                   </button>
                 ) : (
@@ -791,10 +797,14 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                   >
                     <span className="flex items-center gap-1.5 min-w-0">
                       <Plus className="w-3.5 h-3.5 text-[#7ea1e8] shrink-0" />
-                      <span className="truncate">新建内联 SubResource…</span>
+                      <span className="truncate">{t("picker.newInlineSub")}</span>
                     </span>
-                    <span className="text-[10px] font-mono text-[#8a8a96] shrink-0">
-                      {inlineSubResourceChoices.length} 类
+                    <span className="text-[10px] font-mono text-[#8a8a96] shrink-0 whitespace-nowrap">
+                      {tPlural(
+                        inlineSubResourceChoices.length,
+                        "picker.classCountOne",
+                        "picker.classCount"
+                      )}
                     </span>
                   </button>
                 )}

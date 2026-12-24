@@ -277,13 +277,13 @@ fn parse_registered_translations(project_godot_content: &str) -> Vec<String> {
 
 fn validate_path_in_project(project_root: &Path, target: &Path) -> Result<(), String> {
     let canon_root = fs::canonicalize(project_root)
-        .map_err(|e| format!("无法访问项目目录 ({}): {}", project_root.display(), e))?;
+        .map_err(|e| format!("Failed to access project directory ({}): {}", project_root.display(), e))?;
 
     if target.exists() {
         let canon_target = fs::canonicalize(target)
-            .map_err(|e| format!("无法规范化目标路径 ({}): {}", target.display(), e))?;
+            .map_err(|e| format!("Failed to canonicalize target path ({}): {}", target.display(), e))?;
         if !canon_target.starts_with(&canon_root) {
-            return Err(format!("禁止写入项目目录之外的文件: {}", target.display()));
+            return Err(format!("Refusing to write outside project directory: {}", target.display()));
         }
         return Ok(());
     }
@@ -305,41 +305,41 @@ fn validate_path_in_project(project_root: &Path, target: &Path) -> Result<(), St
     }
 
     let ancestor = existing_ancestor
-        .ok_or_else(|| format!("目标路径无有效的父目录: {}", target.display()))?;
+        .ok_or_else(|| format!("No valid parent directory for target path: {}", target.display()))?;
 
     // Reject any `..` components in the target path relative to existing ancestor
     if let Ok(rel_tail) = target.strip_prefix(ancestor) {
         for comp in rel_tail.components() {
             if matches!(comp, Component::ParentDir) {
-                return Err(format!("禁止使用非法父级跳转路径写入: {}", target.display()));
+                return Err(format!("Refusing to write via parent directory traversal: {}", target.display()));
             }
         }
     } else if tail_parts.is_empty() {
-        return Err(format!("目标路径无效: {}", target.display()));
+        return Err(format!("Invalid target path: {}", target.display()));
     }
 
     let canon_ancestor = fs::canonicalize(ancestor)
-        .map_err(|e| format!("无法规范化目标父目录 ({}): {}", ancestor.display(), e))?;
+        .map_err(|e| format!("Failed to canonicalize target parent directory ({}): {}", ancestor.display(), e))?;
     if !canon_ancestor.starts_with(&canon_root) {
-        return Err(format!("禁止写入项目目录之外的文件: {}", target.display()));
+        return Err(format!("Refusing to write outside project directory: {}", target.display()));
     }
     Ok(())
 }
 
 fn portable_config_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("Failed to resolve executable path: {}", e))?;
     let exe_dir = exe
         .parent()
-        .ok_or_else(|| "无法获取程序所在目录".to_string())?;
+        .ok_or_else(|| "Failed to resolve executable directory".to_string())?;
     let data_dir = exe_dir.join("data");
-    fs::create_dir_all(&data_dir).map_err(|e| format!("创建 data 目录失败: {}", e))?;
+    fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to create data directory: {}", e))?;
     Ok(data_dir.join("workspace.json"))
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录失败 ({}): {}", parent.display(), e))?;
+            .map_err(|e| format!("Failed to create directory ({}): {}", parent.display(), e))?;
     }
 
     let file_name = path
@@ -350,9 +350,9 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
 
     {
         let mut f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("创建临时文件失败 ({}): {}", tmp_path.display(), e))?;
+            .map_err(|e| format!("Failed to create temporary file ({}): {}", tmp_path.display(), e))?;
         f.write_all(content.as_bytes())
-            .map_err(|e| format!("写入临时文件失败 ({}): {}", tmp_path.display(), e))?;
+            .map_err(|e| format!("Failed to write temporary file ({}): {}", tmp_path.display(), e))?;
         f.sync_all().ok();
     }
 
@@ -363,20 +363,20 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
             let _ = fs::remove_file(&bak_path);
             fs::rename(path, &bak_path).map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
-                format!("备份原文件失败 ({}): {}", path.display(), e)
+                format!("Failed to back up original file ({}): {}", path.display(), e)
             })?;
             if let Err(e) = fs::rename(&tmp_path, path) {
                 // Rollback backup
                 let _ = fs::rename(&bak_path, path);
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!("替换目标文件失败 ({}): {}", path.display(), e));
+                return Err(format!("Failed to replace target file ({}): {}", path.display(), e));
             }
             let _ = fs::remove_file(&bak_path);
         }
     } else {
         fs::rename(&tmp_path, path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
-            format!("写入新文件失败 ({}): {}", path.display(), e)
+            format!("Failed to write new file ({}): {}", path.display(), e)
         })?;
     }
 
@@ -389,7 +389,7 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
     let project_file = root.join("project.godot");
     if !project_file.is_file() {
         return Err(format!(
-            "所选目录不是有效的 Godot 项目（未找到 project.godot）：{}",
+            "Not a valid Godot project (project.godot not found): {}",
             project_root
         ));
     }
@@ -517,7 +517,7 @@ fn read_tres_files_in_dir(
     };
 
     if !scan_dir.is_dir() {
-        return Err(format!("扫描目录不存在：{}", scan_dir.display()));
+        return Err(format!("Scan directory does not exist: {}", scan_dir.display()));
     }
 
     let mut entries = Vec::new();
@@ -572,7 +572,7 @@ fn read_tres_files_in_dir(
 fn read_text_file(abs_path: String) -> Result<FileReadResult, String> {
     let path = PathBuf::from(&abs_path);
     let content = fs::read_to_string(&path)
-        .map_err(|e| format!("读取文件失败 ({}): {}", abs_path, e))?;
+        .map_err(|e| format!("Failed to read file ({}): {}", abs_path, e))?;
     Ok(FileReadResult {
         abs_path,
         content,
@@ -643,7 +643,7 @@ fn write_files_atomic(
                 ok: false,
                 conflicts,
                 written: Vec::new(),
-                error: Some("检测到磁盘文件已被外部程序（如 Godot）修改，请确认是否覆盖。".to_string()),
+                error: Some("Files were modified externally on disk (e.g. by Godot). Confirm overwrite.".to_string()),
             };
         }
     }
@@ -683,7 +683,7 @@ fn load_workspace_config() -> Result<Option<String>, String> {
         return Ok(None);
     }
     let content = fs::read_to_string(&path)
-        .map_err(|e| format!("读取工作区配置失败: {}", e))?;
+        .map_err(|e| format!("Failed to read workspace config: {}", e))?;
     Ok(Some(content))
 }
 
@@ -698,7 +698,7 @@ fn save_workspace_config(config_json: String) -> Result<(), String> {
 fn list_subdirectories(project_root: String) -> Result<Vec<String>, String> {
     let root = PathBuf::from(&project_root);
     if !root.is_dir() {
-        return Err("项目根目录不存在".to_string());
+        return Err("Project root directory does not exist".to_string());
     }
     let mut dirs = vec!["".to_string()];
     let walker = WalkDir::new(&root)
@@ -723,7 +723,7 @@ fn set_webview_zoom(webview: tauri::Webview, scale: f64) -> Result<(), String> {
     let clamped = scale.clamp(0.5, 2.5);
     webview
         .set_zoom(clamped)
-        .map_err(|e| format!("设置缩放失败: {}", e))
+        .map_err(|e| format!("Failed to set zoom: {}", e))
 }
 
 #[tauri::command]
@@ -737,7 +737,7 @@ fn read_project_image_data_url(
         .unwrap_or(res_path.trim())
         .trim_start_matches(|c| c == '/' || c == '\\');
     if rel.is_empty() {
-        return Err("图片路径为空".to_string());
+        return Err("Image path is empty".to_string());
     }
 
     let root = PathBuf::from(&project_root);
@@ -745,11 +745,11 @@ fn read_project_image_data_url(
 
     // Ensure canonical path stays within project_root
     let canon_root = fs::canonicalize(&root)
-        .map_err(|e| format!("无法访问项目目录: {}", e))?;
+        .map_err(|e| format!("Failed to access project directory: {}", e))?;
     let canon_file = fs::canonicalize(&candidate)
-        .map_err(|e| format!("图片不存在 ({}): {}", res_path, e))?;
+        .map_err(|e| format!("Image not found ({}): {}", res_path, e))?;
     if !canon_file.starts_with(&canon_root) {
-        return Err("禁止访问项目目录之外的文件".to_string());
+        return Err("Refusing to access file outside project directory".to_string());
     }
 
     let ext = canon_file
@@ -765,17 +765,17 @@ fn read_project_image_data_url(
         "svg" => "image/svg+xml",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
-        _ => return Err(format!("不支持的图片格式: .{}", ext)),
+        _ => return Err(format!("Unsupported image format: .{}", ext)),
     };
 
     let meta = fs::metadata(&canon_file)
-        .map_err(|e| format!("读取图片元信息失败: {}", e))?;
+        .map_err(|e| format!("Failed to read image metadata: {}", e))?;
     if meta.len() > 16 * 1024 * 1024 {
-        return Err("图片超过 16MB 预览上限".to_string());
+        return Err("Image exceeds 16MB preview limit".to_string());
     }
 
     let bytes = fs::read(&canon_file)
-        .map_err(|e| format!("读取图片失败: {}", e))?;
+        .map_err(|e| format!("Failed to read image: {}", e))?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(format!("data:{};base64,{}", mime, encoded))
 }
@@ -796,7 +796,7 @@ fn force_close_window(
     state.frontend_ready.store(false, Ordering::SeqCst);
     window
         .destroy()
-        .map_err(|e| format!("关闭窗口失败: {}", e))
+        .map_err(|e| format!("Failed to close window: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

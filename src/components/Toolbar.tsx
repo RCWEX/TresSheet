@@ -24,6 +24,8 @@ import {
   SortMode,
   TableViewMode,
 } from "../types/workspace";
+import { UiLocale, useI18n } from "../i18n";
+import { UiLanguageSwitcher } from "./UiLanguageSwitcher";
 
 export type { SortMode };
 
@@ -61,6 +63,7 @@ interface ToolbarProps {
   availableLocales?: string[];
   activeLocale?: string | null;
   onActiveLocaleChange?: (locale: string | null) => void;
+  onUiLanguageChange?: (next: UiLocale) => void;
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
@@ -94,7 +97,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   availableLocales = [],
   activeLocale = null,
   onActiveLocaleChange,
+  onUiLanguageChange,
 }) => {
+  const { t } = useI18n();
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   const displayBtnRef = useRef<HTMLButtonElement>(null);
   const displayPopRef = useRef<HTMLDivElement>(null);
@@ -193,7 +198,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   }, [displayMenuOpen]);
 
   const segBtnCls = (active: boolean) =>
-    `flex-1 h-6 rounded text-[11px] font-medium transition-colors ${
+    `flex-1 h-6 px-1 rounded text-[11px] font-medium whitespace-nowrap transition-colors ${
       active
         ? "bg-[#2c3140] text-[#dce5f7] border border-[#5c85d6]/60"
         : "bg-[#242429] text-[#a1a1aa] border border-[#32323a] hover:text-[#e4e4e7] hover:bg-[#2a2a31]"
@@ -206,8 +211,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           type="button"
           onClick={onToggleSidebar}
-          data-tooltip={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
-          aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+          data-tooltip={sidebarCollapsed ? t("toolbar.expandSidebar") : t("toolbar.collapseSidebar")}
+          aria-label={sidebarCollapsed ? t("toolbar.expandSidebar") : t("toolbar.collapseSidebar")}
           aria-pressed={!sidebarCollapsed}
           className="h-7 w-7 rounded-md bg-transparent hover:bg-[#2c2c34] active:bg-[#32323b] border border-transparent hover:border-[#3c3c46] text-[#9a9aa6] hover:text-[#f4f4f5] flex items-center justify-center shrink-0 transition-colors"
         >
@@ -246,7 +251,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             ref={fieldSearchInputRef}
             value={fieldSearchQuery}
             onChange={(e) => onFieldSearchChange(e.target.value)}
-            placeholder={fieldSearchGroupOnly ? "搜索分组" : "搜索属性"}
+            placeholder={fieldSearchGroupOnly ? t("toolbar.searchGroupPlaceholder") : t("toolbar.searchFieldPlaceholder")}
             className="w-full min-w-0 bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] outline-none"
           />
           {fieldSearchQuery && (
@@ -256,8 +261,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 onFieldSearchChange("");
                 fieldSearchInputRef.current?.focus();
               }}
-              data-tooltip="清空"
-              aria-label="清空属性搜索"
+              data-tooltip={t("common.clear")}
+              aria-label={t("toolbar.clearFieldSearch")}
               className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#32323a] shrink-0 transition-colors"
             >
               <X className="w-3 h-3" />
@@ -270,7 +275,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               fieldSearchInputRef.current?.focus();
             }}
             aria-pressed={fieldSearchGroupOnly}
-            data-tooltip="仅匹配分组 (#)"
+            data-tooltip={t("toolbar.matchGroupsOnly")}
             className={`h-[18px] w-[18px] rounded-[3px] text-[11px] font-mono font-semibold leading-none flex items-center justify-center shrink-0 transition-colors border ${
               fieldSearchGroupOnly
                 ? "bg-[#2c3b59] border-[#5c85d6]/80 text-[#a5c4ff]"
@@ -288,7 +293,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             ref={fileSearchInputRef}
             value={fileSearchQuery}
             onChange={(e) => onFileSearchChange(e.target.value)}
-            placeholder="搜索文件"
+            placeholder={t("toolbar.searchFilePlaceholder")}
             className="w-full min-w-0 bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] outline-none"
           />
           {fileSearchQuery && (
@@ -298,8 +303,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 onFileSearchChange("");
                 fileSearchInputRef.current?.focus();
               }}
-              data-tooltip="清空"
-              aria-label="清空文件搜索"
+              data-tooltip={t("common.clear")}
+              aria-label={t("toolbar.clearFileSearch")}
               className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#32323a] shrink-0 transition-colors"
             >
               <X className="w-3 h-3" />
@@ -318,11 +323,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             className="bg-transparent text-xs text-[#d4d4d8] cursor-pointer min-w-0 truncate"
           >
             <option value="__ALL__" className="bg-[#242428] text-[#e4e4e7]">
-              全部目录
+              {t("toolbar.allDirs")}
             </option>
             {subDirOptions.map((d) => (
               <option key={d} value={d} className="bg-[#242428] text-[#e4e4e7]">
-                {d || "(根)"}
+                {d || t("toolbar.rootDir")}
               </option>
             ))}
           </select>
@@ -338,7 +343,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           className="bg-transparent text-xs text-[#d4d4d8] cursor-pointer"
         >
           <option value="path_asc" className="bg-[#242428] text-[#e4e4e7]">
-            路径
+            {t("toolbar.sort.path")}
           </option>
           <option value="name_asc" className="bg-[#242428] text-[#e4e4e7]">
             A→Z
@@ -347,10 +352,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             Z→A
           </option>
           <option value="dirty_first" className="bg-[#242428] text-[#e4e4e7]">
-            已改
+            {t("toolbar.sort.dirty")}
           </option>
           <option value="custom" className="bg-[#242428] text-[#e4e4e7]">
-            自定义
+            {t("toolbar.sort.custom")}
           </option>
         </select>
       </div>
@@ -360,7 +365,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           ref={localeBtnRef}
           type="button"
-          aria-label="本地化语言切换"
+          aria-label={t("toolbar.locSwitcherLabel")}
           aria-haspopup="listbox"
           aria-expanded={localeMenuOpen}
           onClick={() => {
@@ -369,8 +374,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           }}
           data-tooltip={
             activeLocale
-              ? `当前译文模式：${activeLocale}（编辑命中格将写回 .csv）`
-              : "切换本地化译文预览与原地编辑"
+              ? t("toolbar.locActiveTooltip", { locale: activeLocale })
+              : t("toolbar.locInactiveTooltip")
           }
           className={`w-[92px] h-7 px-1.5 rounded border text-xs flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
             activeLocale
@@ -402,12 +407,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           type="button"
           onClick={onToggleViewMode}
-          data-tooltip={viewMode === "transposed" ? "切换为文件竖排" : "切换为属性竖排"}
+          data-tooltip={viewMode === "transposed" ? t("toolbar.switchToClassic") : t("toolbar.switchToTransposed")}
           className="h-7 px-2 rounded border text-xs flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap bg-[#2a2c35] border-[#5c85d6]/50 text-[#d4d8e8] hover:bg-[#313440] hover:border-[#5c85d6]/70 hover:text-[#eef1fa]"
         >
           <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
           <span className="whitespace-nowrap">
-            {viewMode === "transposed" ? "属性竖排" : "文件竖排"}
+            {viewMode === "transposed" ? t("toolbar.viewTransposed") : t("toolbar.viewClassic")}
           </span>
         </button>
 
@@ -417,7 +422,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             type="button"
             disabled={!canUndo}
             onClick={onUndo}
-            data-tooltip="撤销 (Ctrl+Z)"
+            data-tooltip={t("toolbar.undo")}
             className="h-7 w-6 rounded flex items-center justify-center text-[#c4c4cc] hover:bg-[#2a2a2f] disabled:opacity-30 transition-colors"
           >
             <Undo2 className="w-3.5 h-3.5" />
@@ -426,7 +431,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             type="button"
             disabled={!canRedo}
             onClick={onRedo}
-            data-tooltip="重做 (Ctrl+Y)"
+            data-tooltip={t("toolbar.redo")}
             className="h-7 w-6 rounded flex items-center justify-center text-[#c4c4cc] hover:bg-[#2a2a2f] disabled:opacity-30 transition-colors"
           >
             <Redo2 className="w-3.5 h-3.5" />
@@ -438,21 +443,21 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           ref={displayBtnRef}
           type="button"
           onClick={() => setDisplayMenuOpen((v) => !v)}
-          data-tooltip="显示设置"
-          className={`h-7 px-2 rounded border text-xs flex items-center gap-1 transition-colors shrink-0 ${
+          data-tooltip={t("toolbar.displaySettings")}
+          className={`h-7 px-2 rounded border text-xs flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
             displayMenuOpen
               ? "bg-[#2c3140] border-[#5c85d6]/60 text-[#dce5f7]"
               : "bg-[#26262b] border-[#32323a] text-[#c4c4cc] hover:text-[#e4e4e7] hover:bg-[#2c2c33]"
           }`}
         >
           <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden 2xl:inline">显示</span>
+          <span className="hidden 2xl:inline whitespace-nowrap">{t("toolbar.displayShort")}</span>
         </button>
 
         {/* Native WebView Zoom */}
         <div
           className="flex items-center gap-1 bg-[#26262b] border border-[#32323a] rounded px-1.5 h-7 shrink-0"
-          data-tooltip="缩放 (Ctrl+= / - / 0)"
+          data-tooltip={t("toolbar.zoomTooltip")}
         >
           <ZoomIn className="w-3 h-3 text-[#71717a] shrink-0" />
           <select
@@ -473,16 +478,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           type="button"
           disabled={totalDirtyCount === 0}
           onClick={onOpenDiffModal}
-          data-tooltip="预览改动并保存 (Ctrl+S 快捷保存)"
-          className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1 transition-colors shrink-0 ${
+          data-tooltip={t("toolbar.saveTooltip")}
+          className={`h-7 px-2.5 rounded text-xs font-medium flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
             totalDirtyCount > 0
               ? "bg-[#5c85d6] hover:bg-[#6b91dd] text-white"
               : "bg-[#26262b] border border-[#32323a] text-[#71717a] cursor-not-allowed"
           }`}
         >
           <Eye className="w-3.5 h-3.5 shrink-0" />
-          <span className="tabular-nums">
-            保存{totalDirtyCount > 0 ? ` (${totalDirtyCount})` : ""}
+          <span className="tabular-nums whitespace-nowrap">
+            {t("common.save")}{totalDirtyCount > 0 ? ` (${totalDirtyCount})` : ""}
           </span>
         </button>
       </div>
@@ -495,7 +500,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <div
             ref={localePopRef}
             role="listbox"
-            aria-label="选择本地化语言"
+            aria-label={t("toolbar.locSelectLabel")}
             data-popover-open="true"
             style={{
               top: localePopPos.top,
@@ -564,14 +569,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-2xl shadow-black/60 p-3 flex flex-col gap-3 select-none"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-xs font-semibold text-[#e4e4e7] pb-1.5 border-b border-[#303036]">
-              显示设置
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#303036]">
+              <span className="text-xs font-semibold text-[#e4e4e7] whitespace-nowrap">
+                {t("display.title")}
+              </span>
+              <UiLanguageSwitcher onChange={onUiLanguageChange} />
             </div>
 
             {/* Font Size */}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-[11px] text-[#a1a1aa]">
-                <span>字号</span>
+                <span>{t("display.fontSize")}</span>
                 <span className="font-mono tabular-nums text-[#d4d4d8]">
                   {displaySettings.fontSize}px
                 </span>
@@ -592,13 +600,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             {/* Row Density */}
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11px] text-[#a1a1aa]">行高</span>
+              <span className="text-[11px] text-[#a1a1aa]">{t("display.rowDensity")}</span>
               <div className="flex gap-1">
                 {(
                   [
-                    ["compact", "紧凑"],
-                    ["standard", "标准"],
-                    ["relaxed", "宽松"],
+                    ["compact", t("display.density.compact")],
+                    ["standard", t("display.density.standard")],
+                    ["relaxed", t("display.density.relaxed")],
                   ] as [RowDensity, string][]
                 ).map(([key, label]) => (
                   <button
@@ -615,13 +623,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             {/* Default Column Width Preset */}
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11px] text-[#a1a1aa]">列宽</span>
+              <span className="text-[11px] text-[#a1a1aa]">{t("display.colWidth")}</span>
               <div className="flex gap-1">
                 {(
                   [
-                    ["compact", "紧凑"],
-                    ["standard", "标准"],
-                    ["wide", "宽"],
+                    ["compact", t("display.width.compact")],
+                    ["standard", t("display.width.standard")],
+                    ["wide", t("display.width.wide")],
                   ] as [ColWidthPreset, string][]
                 ).map(([key, label]) => (
                   <button
@@ -642,7 +650,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             {/* Field Type Inline Display */}
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11px] text-[#a1a1aa]">字段类型</span>
+              <span className="text-[11px] text-[#a1a1aa]">{t("display.fieldType")}</span>
               <div className="flex gap-1">
                 <button
                   type="button"
@@ -651,7 +659,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   }
                   className={segBtnCls(displaySettings.showFieldType)}
                 >
-                  显示
+                  {t("display.show")}
                 </button>
                 <button
                   type="button"
@@ -660,14 +668,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   }
                   className={segBtnCls(!displaySettings.showFieldType)}
                 >
-                  隐藏
+                  {t("display.hide")}
                 </button>
               </div>
             </div>
 
             {/* Custom Name Display Mode */}
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11px] text-[#a1a1aa]">自定义名称</span>
+              <span className="text-[11px] text-[#a1a1aa]">{t("display.customName")}</span>
               <div className="flex gap-1">
                 <button
                   type="button"
@@ -678,7 +686,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                     displaySettings.aliasDisplayMode === "alias_only"
                   )}
                 >
-                  仅显示自定义
+                  {t("display.aliasOnly")}
                 </button>
                 <button
                   type="button"
@@ -691,7 +699,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                     displaySettings.aliasDisplayMode === "alias_with_raw"
                   )}
                 >
-                  同时显示原名
+                  {t("display.aliasWithRaw")}
                 </button>
               </div>
             </div>

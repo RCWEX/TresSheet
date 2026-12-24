@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { usePointerListReorder } from "../hooks/usePointerListReorder";
+import { useI18n } from "../i18n";
 import { fieldTooltipAttrs } from "../utils/tooltipAttrs";
 import {
   GdFieldDef,
@@ -118,13 +119,14 @@ const SubResourceCardEditor: React.FC<SubResourceCardEditorProps> = ({
   depth,
   onMutateDoc,
 }) => {
+  const { t } = useI18n();
   const cls = resolveSubResourceClass(doc, sub, index);
   const [expandedNested, setExpandedNested] = useState<Record<string, boolean>>({});
 
   if (!cls) {
     return (
       <div className="text-xs text-[#8a8a96] py-1">
-        未找到脚本定义（type={sub.type}, id={sub.id}），属性将无损保留。
+        {t("drawer.scriptNotFound", { type: sub.type, id: sub.id })}
       </div>
     );
   }
@@ -132,7 +134,7 @@ const SubResourceCardEditor: React.FC<SubResourceCardEditorProps> = ({
   if (cls.allFields.length === 0) {
     return (
       <div className="text-xs text-[#71717a] py-1">
-        {cls.className} 无 @export 字段。
+        {t("drawer.noExportFields", { className: cls.className })}
       </div>
     );
   }
@@ -338,6 +340,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
   depth,
   onMutateDoc,
 }) => {
+  const { t, tPlural } = useI18n();
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [classFilter, setClassFilter] = useState("");
   const [collapsedCards, setCollapsedCards] = useState<Record<number, boolean>>({});
@@ -459,7 +462,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
       <div className="flex flex-col gap-2.5">
         {entries.length === 0 && (
           <div className="rounded-md border border-[#303036] bg-[#1a1a1e] py-5 text-center text-xs text-[#71717a] font-mono">
-            {"{}"}（空字典）
+            {"{}"} {t("drawer.emptyDict")}
           </div>
         )}
 
@@ -565,7 +568,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
 
                 <button
                   type="button"
-                  data-tooltip="删除键值对"
+                  data-tooltip={t("drawer.deleteEntry")}
                   onClick={() => handleDeleteDictEntry(idx)}
                   className="p-1 rounded text-[#8a8a96] hover:text-[#e58585] hover:bg-[#32323a] shrink-0"
                 >
@@ -595,7 +598,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                             }
                             className="text-[#8a8a96] hover:text-[#e58585] transition-colors shrink-0"
                           >
-                            清空为 null
+                            {t("drawer.clearToNull")}
                           </button>
                         </div>
                         <SubResourceCardEditor
@@ -613,7 +616,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                       <div className="flex flex-col gap-2">
                         <div className="text-xs text-[#a1a1aa] font-medium flex items-center gap-1.5">
                           <FileCode2 className="w-3.5 h-3.5" />
-                          外部资源引用 (ExtResource)
+                          {t("drawer.extResourceHeading")}
                         </div>
                         <ExtResourcePicker
                           projectRoot={projectRoot}
@@ -683,7 +686,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                             resourceType={field.valueResourceType}
                             index={index}
                             compact={false}
-                            placeholder="外部 .tres 引用…"
+                            placeholder={t("drawer.extTresPlaceholder")}
                             onSelect={(resPath) => {
                               if (!resPath) return;
                               onMutateDoc((draft) => {
@@ -754,19 +757,23 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
             <Plus className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">
               {canAddEntry
-                ? "添加键值对"
-                : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
+                ? t("drawer.addEntry")
+                : nextKeyCandidate.exhaustedReason ?? t("common.cannotAddMore")}
             </span>
           </button>
           {field.keyKind === "enum" && missingEnumOpts.length > 0 && (
             <button
               type="button"
-              data-tooltip={`补齐剩余 ${missingEnumOpts.length} 个枚举键`}
+              data-tooltip={tPlural(
+                missingEnumOpts.length,
+                "drawer.fillMissingEnumTooltipOne",
+                "drawer.fillMissingEnumTooltip"
+              )}
               onClick={handleFillAllEnumDictKeys}
-              className="shrink-0 h-8 px-2.5 rounded-md border border-[#3a3a44] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer"
+              className="shrink-0 h-8 px-2.5 rounded-md border border-[#3a3a44] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
             >
               <ListPlus className="w-3.5 h-3.5 shrink-0" />
-              <span>补齐全部</span>
+              <span>{t("drawer.fillAll")}</span>
             </button>
           )}
         </div>
@@ -801,7 +808,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
               </div>
               <button
                 type="button"
-                data-tooltip="清空为 null"
+                data-tooltip={t("drawer.clearToNull")}
                 onClick={() =>
                   onMutateDoc((draft) => {
                     const tp = getTargetProps(draft);
@@ -830,7 +837,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
           <div className="rounded-md border border-[#32323a] bg-[#212126] p-3 flex flex-col gap-2">
             <div className="text-xs text-[#a1a1aa] font-medium flex items-center gap-1.5">
               <FileCode2 className="w-3.5 h-3.5" />
-              外部资源引用 (ExtResource)
+              {t("drawer.extResourceHeading")}
             </div>
             <ExtResourcePicker
               projectRoot={projectRoot}
@@ -868,7 +875,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 <input
                   value={classFilter}
                   onChange={(e) => setClassFilter(e.target.value)}
-                  placeholder="搜索 Resource 类…"
+                  placeholder={t("drawer.searchResourceClass")}
                   className="w-full bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
                 />
               </div>
@@ -907,7 +914,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 resourceType={field.resourceType}
                 index={index}
                 compact={false}
-                placeholder="外部 .tres 引用…"
+                placeholder={t("drawer.extTresPlaceholder")}
                 onSelect={(resPath) => {
                   if (!resPath) return;
                   onMutateDoc((draft) => {
@@ -1072,7 +1079,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 {items.length > 1 && (
                   <span
                     onPointerDown={(e) => drawerReorder.startDrag(idx, e)}
-                    data-tooltip="拖拽排序"
+                    data-tooltip={t("common.dragToReorder")}
                     className="text-[#63636e] hover:text-[#b4b4be] cursor-grab active:cursor-grabbing shrink-0 touch-none"
                   >
                     <GripVertical className="w-3.5 h-3.5" />
@@ -1105,7 +1112,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 <div className="flex items-center gap-0.5 ml-auto shrink-0">
                   <button
                     type="button"
-                    data-tooltip="上移"
+                    data-tooltip={t("drawer.moveUp")}
                     disabled={idx === 0}
                     onClick={() => handleMove(idx, -1)}
                     className="p-1 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#32323a] disabled:opacity-30"
@@ -1114,7 +1121,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                   </button>
                   <button
                     type="button"
-                    data-tooltip="下移"
+                    data-tooltip={t("drawer.moveDown")}
                     disabled={idx === items.length - 1}
                     onClick={() => handleMove(idx, 1)}
                     className="p-1 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#32323a] disabled:opacity-30"
@@ -1123,7 +1130,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                   </button>
                   <button
                     type="button"
-                    data-tooltip="深拷贝此条"
+                    data-tooltip={t("drawer.duplicateItem")}
                     onClick={() => handleDuplicate(idx)}
                     className="p-1 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#32323a]"
                   >
@@ -1131,7 +1138,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                   </button>
                   <button
                     type="button"
-                    data-tooltip="删除此条"
+                    data-tooltip={t("drawer.deleteItem")}
                     onClick={() => handleDelete(idx)}
                     className="p-1 rounded text-[#8a8a96] hover:text-[#e58585] hover:bg-[#32323a]"
                   >
@@ -1177,7 +1184,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
               {items.length > 1 && (
                 <span
                   onPointerDown={(e) => drawerReorder.startDrag(idx, e)}
-                  data-tooltip="拖拽排序"
+                  data-tooltip={t("common.dragToReorder")}
                   className="text-[#63636e] hover:text-[#b4b4be] cursor-grab active:cursor-grabbing shrink-0 touch-none"
                 >
                   <GripVertical className="w-3.5 h-3.5" />
@@ -1244,7 +1251,9 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
             className="w-full h-8 rounded-md bg-[#2a2a2f] border border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
-            添加 {choices[0] ?? field.resourceType}
+            {t("drawer.addClass", {
+              className: choices[0] ?? field.resourceType ?? "Resource",
+            })}
           </button>
         ) : (
           <div className="flex flex-col gap-1.5">
@@ -1257,7 +1266,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
               className="w-full h-8 rounded-md bg-[#2a2a2f] border border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
-              添加子资源
+              {t("drawer.addSubResource")}
             </button>
             {addMenuOpen && (
               <div className="rounded-md border border-[#383842] bg-[#1a1a1e] p-1.5 flex flex-col gap-1">
@@ -1268,7 +1277,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                       autoFocus
                       value={classFilter}
                       onChange={(e) => setClassFilter(e.target.value)}
-                      placeholder="搜索类名…"
+                      placeholder={t("drawer.searchClassName")}
                       className="w-full bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
                     />
                   </div>
@@ -1276,7 +1285,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 <div className="flex flex-col gap-0.5 max-h-56 overflow-y-auto">
                   {filteredChoices.length === 0 ? (
                     <div className="px-2.5 py-2 text-xs text-[#71717a] text-center">
-                      无匹配类
+                      {t("drawer.noMatchingClass")}
                     </div>
                   ) : (
                     filteredChoices.map((clsName) => {
@@ -1293,7 +1302,7 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                           </span>
                           {field.resourceType !== "Resource" && (
                             <span className="text-[10px] text-[#71717a] shrink-0 ml-2">
-                              {isBase ? "基类" : "子类"}
+                              {isBase ? t("drawer.baseClass") : t("drawer.subClass")}
                             </span>
                           )}
                         </button>
@@ -1315,7 +1324,9 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
                 resourceType={field.resourceType}
                 index={index}
                 compact={false}
-                placeholder={`+ 添加外部 ${field.resourceType} (.tres) 引用…`}
+                placeholder={t("drawer.addExternalPlaceholder", {
+                  type: field.resourceType,
+                })}
                 onSelect={handleAddExt}
               />
             </div>
@@ -1346,12 +1357,13 @@ const SingleDictEntryDrawerBody: React.FC<SingleDictEntryDrawerBodyProps> = ({
   aliasDisplayMode,
   onMutateDoc,
 }) => {
+  const { t } = useI18n();
   const entries = getEffectiveDictEntries(doc, parentDictField);
   const entry = entries[entryIndex];
   if (!entry) {
     return (
       <div className="rounded-md border border-[#303036] bg-[#1a1a1e] py-5 text-center text-xs text-[#71717a]">
-        该字典条目已不存在
+        {t("drawer.dictEntryMissing")}
       </div>
     );
   }
@@ -1391,7 +1403,7 @@ const SingleDictEntryDrawerBody: React.FC<SingleDictEntryDrawerBodyProps> = ({
             </div>
             <button
               type="button"
-              data-tooltip="清空为 null"
+              data-tooltip={t("drawer.clearToNull")}
               onClick={() =>
                 onMutateDoc((draft) => {
                   updateFlattenedDictEntryValue(
@@ -1429,7 +1441,7 @@ const SingleDictEntryDrawerBody: React.FC<SingleDictEntryDrawerBodyProps> = ({
         <div className="rounded-md border border-[#32323a] bg-[#212126] p-3 flex flex-col gap-2">
           <div className="text-xs text-[#a1a1aa] font-medium flex items-center gap-1.5">
             <FileCode2 className="w-3.5 h-3.5" />
-            外部资源引用 (ExtResource)
+            {t("drawer.extResourceHeading")}
           </div>
           <ExtResourcePicker
             projectRoot={projectRoot}
@@ -1506,7 +1518,7 @@ const SingleDictEntryDrawerBody: React.FC<SingleDictEntryDrawerBodyProps> = ({
             resourceType={parentDictField.valueResourceType}
             index={index}
             compact={false}
-            placeholder="外部 .tres 引用…"
+            placeholder={t("drawer.extTresPlaceholder")}
             onSelect={(resPath) => {
               if (!resPath) return;
               onMutateDoc((draft) => {
@@ -1638,6 +1650,7 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
   onUpdateDoc,
   onClose,
 }) => {
+  const { t } = useI18n();
   const handleStartResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
@@ -1749,7 +1762,7 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
           <button
             type="button"
             onClick={onTogglePin}
-            data-tooltip={pinned ? "取消固定" : "固定分栏"}
+            data-tooltip={pinned ? t("drawer.unpin") : t("drawer.pin")}
             className={`p-1.5 rounded transition-colors ${
               pinned
                 ? "bg-[#2c3140] text-[#7ea1e8]"
@@ -1765,7 +1778,7 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
           <button
             type="button"
             onClick={onClose}
-            data-tooltip="关闭"
+            data-tooltip={t("common.close")}
             className="p-1.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2d2d34] transition-colors"
           >
             <X className="w-3.5 h-3.5" />

@@ -22,6 +22,7 @@ import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "./ContextMenu";
+import { useI18n } from "../i18n";
 
 interface SidebarProps {
   projectRoot: string | null;
@@ -66,6 +67,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDeleteSheet,
   onReorderSheets,
 }) => {
+  const { t, tPlural } = useI18n();
   const [renaming, setRenaming] = useState<{
     sheetId: string;
     draft: string;
@@ -221,7 +223,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="h-[18px] flex items-center gap-1.5 min-w-0">
             <FolderOpen className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" />
             <span className="text-xs leading-4 font-medium text-[#e4e4e7] truncate flex-1 min-w-0">
-              {projectRoot ? projectName : "选择 Godot 项目…"}
+              {projectRoot ? projectName : t("sidebar.selectProject")}
             </span>
             {projectRoot && (
               <button
@@ -232,8 +234,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   onRefreshProject();
                 }}
                 onKeyDown={(e) => e.stopPropagation()}
-                data-tooltip="刷新项目"
-                aria-label="刷新项目"
+                data-tooltip={t("sidebar.refreshProject")}
+                aria-label={t("sidebar.refreshProject")}
                 className="p-0.5 -mr-0.5 rounded text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#35353d] transition-colors disabled:opacity-40 shrink-0"
               >
                 <RefreshCw
@@ -252,7 +254,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-hidden={!index}
             className="mt-1 h-[15px] text-[11px] leading-[15px] text-[#8a8a95] tabular-nums truncate"
           >
-            {index ? `${resourceClassCount} 类 · ${enumCount} 枚举` : "\u00A0"}
+            {index
+              ? t(
+                  resourceClassCount === 1 && enumCount === 1
+                    ? "sidebar.projectStatsOneEach"
+                    : resourceClassCount === 1
+                    ? "sidebar.projectStatsOneClass"
+                    : enumCount === 1
+                    ? "sidebar.projectStatsOneEnum"
+                    : "sidebar.projectStats",
+                  { classes: resourceClassCount, enums: enumCount }
+                )
+              : "\u00A0"}
           </div>
         </div>
       </div>
@@ -260,7 +273,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Sheet Section Header */}
       <div className="px-2.5 pt-2.5 pb-1.5 flex items-center justify-between gap-1 min-w-0">
         <span className="text-[11px] font-medium text-[#8a8a95] whitespace-nowrap truncate min-w-0">
-          配表映射 ({sheets.length})
+          {t("sidebar.sheetsTitle", { count: sheets.length })}
         </span>
         <button
           type="button"
@@ -269,7 +282,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className="px-1.5 py-0.5 rounded bg-[#2a2a2f] border border-[#383840] text-[#d4d4d8] hover:bg-[#323239] hover:text-white text-[11px] font-medium flex items-center gap-0.5 whitespace-nowrap shrink-0 disabled:opacity-40 transition-colors"
         >
           <Plus className="w-3 h-3 shrink-0" />
-          新建
+          {t("sidebar.newSheet")}
         </button>
       </div>
 
@@ -370,19 +383,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                     {dirtyCount > 0 && (
                       <span
-                        data-tooltip={`${dirtyCount} 个未保存`}
+                        data-tooltip={t("sidebar.unsavedCount", { count: dirtyCount })}
                         className="w-1.5 h-1.5 rounded-full bg-[#d99b43] shrink-0"
                       />
                     )}
 
                     {/* Fixed-width right slot: row count swaps in-place with edit/delete icons on hover */}
-                    <div className="relative w-11 h-5 shrink-0 flex items-center justify-end">
+                    <div className="relative w-[52px] h-5 shrink-0 flex items-center justify-end">
                       <span
-                        className={`text-[11px] text-[#71717a] tabular-nums transition-opacity duration-100 pointer-events-none truncate ${
+                        className={`text-[11px] text-[#71717a] tabular-nums whitespace-nowrap transition-opacity duration-100 pointer-events-none truncate ${
                           isAnySheetDragging ? "" : "group-hover:opacity-0"
                         }`}
                       >
-                        {rowCount !== undefined ? `${rowCount} 行` : ""}
+                        {rowCount !== undefined
+                          ? tPlural(rowCount, "sidebar.rowCountOne", "sidebar.rowCount")
+                          : ""}
                       </span>
                       <div
                         className={`absolute inset-0 flex items-center justify-end gap-0.5 opacity-0 pointer-events-none transition-opacity duration-100 ${
@@ -393,7 +408,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       >
                         <button
                           type="button"
-                          data-tooltip="编辑"
+                          data-tooltip={t("common.edit")}
                           onClick={(e) => {
                             e.stopPropagation();
                             onEditSheet(sheet);
@@ -404,7 +419,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </button>
                         <button
                           type="button"
-                          data-tooltip="移除"
+                          data-tooltip={t("common.remove")}
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteSheet(sheet.id);
@@ -440,7 +455,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onPickProject();
             }}
           >
-            切换项目
+            {t("sidebar.switchProject")}
           </ContextMenuItem>
           <ContextMenuItem
             icon={<RefreshCw className="w-3 h-3" />}
@@ -450,7 +465,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onRefreshProject();
             }}
           >
-            刷新项目
+            {t("sidebar.refreshProject")}
           </ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem
@@ -461,7 +476,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onCloseProject();
             }}
           >
-            关闭项目
+            {t("sidebar.closeProject")}
           </ContextMenuItem>
         </ContextMenu>
       )}
@@ -477,7 +492,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               setSheetContextMenu(null);
             }}
           >
-            编辑
+            {t("common.edit")}
           </ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem
@@ -488,7 +503,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               setSheetContextMenu(null);
             }}
           >
-            删除
+            {t("common.delete")}
           </ContextMenuItem>
         </ContextMenu>
       )}

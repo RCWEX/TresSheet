@@ -16,6 +16,7 @@ import {
   collectSubResourceRefsInValue,
   gcAndTopoSortSubResources,
 } from "./tresSerializer";
+import { t } from "../i18n";
 
 /**
  * Single-cell editable value kinds for strongly-typed `Dictionary[K, V]`:
@@ -450,7 +451,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "已包含全部枚举项" };
+      return { key: null, exhaustedReason: t("dict.exhausted.enum") };
     }
     case "bool": {
       const fVal: TresValue = { kind: "bool", value: false };
@@ -461,7 +462,7 @@ export function generateNextUniqueDictKey(
       if (findDictEntryIndex(existingEntries, tVal, doc) === -1) {
         return { key: tVal };
       }
-      return { key: null, exhaustedReason: "已包含全部布尔键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.bool") };
     }
     case "int":
     case "flags": {
@@ -471,7 +472,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "float": {
       for (let n = 0; n < 100000; n++) {
@@ -480,7 +481,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "String":
     case "file": {
@@ -494,7 +495,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "StringName": {
       const empty: TresValue = { kind: "string_name", value: "" };
@@ -507,7 +508,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "Vector2": {
       for (let n = 0; n < 100000; n++) {
@@ -516,7 +517,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "Vector2i": {
       for (let n = 0; n < 100000; n++) {
@@ -525,7 +526,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "Color": {
       const presets: [number, number, number, number][] = [
@@ -556,7 +557,7 @@ export function generateNextUniqueDictKey(
           return { key: candidate };
         }
       }
-      return { key: null, exhaustedReason: "无法生成唯一键" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unique") };
     }
     case "ext_resource":
     case "sub_resource": {
@@ -564,10 +565,10 @@ export function generateNextUniqueDictKey(
       if (findDictEntryIndex(existingEntries, nullKey, doc) === -1) {
         return { key: nullKey };
       }
-      return { key: null, exhaustedReason: "请先为当前空资源键选择资源" };
+      return { key: null, exhaustedReason: t("dict.exhausted.emptyResource") };
     }
     default:
-      return { key: null, exhaustedReason: "该键类型暂不支持自动生成" };
+      return { key: null, exhaustedReason: t("dict.exhausted.unsupported") };
   }
 }
 

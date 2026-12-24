@@ -15,7 +15,7 @@ interface ContextMenuProps {
 export const ContextMenu: React.FC<ContextMenuProps> = ({
   x,
   y,
-  widthClass = "w-44",
+  widthClass = "min-w-44 w-max max-w-[280px]",
   children,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);

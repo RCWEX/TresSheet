@@ -97,6 +97,8 @@ export interface WorkspaceConfig {
   projectSnapshots?: Record<string, ProjectWorkspaceSnapshot>;
   /** Per-project persisted active localization locale (normalized projectRoot -> locale code or null for raw Key) */
   activeLocaleByProject?: Record<string, string | null>;
+  /** Persisted UI language ("zh" | "en"); auto-detected from navigator.language when omitted */
+  uiLanguage?: "zh" | "en";
 }
 
 export interface ScannedCsvFile {

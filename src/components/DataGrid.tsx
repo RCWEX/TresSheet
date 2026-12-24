@@ -60,6 +60,7 @@ import {
   removeFlattenedArrayIndexAcrossDocs,
   setFlattenedArrayElement,
 } from "../godot/flattenedArrayOps";
+import { useI18n } from "../i18n";
 import {
   appendFlattenedDictEntry,
   collectSheetStringDictKeys,
@@ -469,6 +470,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onRegisterCommitActiveCell,
   localization,
 }) => {
+  const { t, tPlural } = useI18n();
   const [virtualArrayDisplayLengths, setVirtualArrayDisplayLengths] = useState<
     Record<string, number>
   >({});
@@ -2056,8 +2058,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
   );
 
   const notifyAbstractSubGuidance = useCallback(() => {
-    onNotify("该 SubResource 类型不可直接实例化，请从分组标题格创建", true);
-  }, [onNotify]);
+    onNotify(t("grid.toast.abstractSub"), true);
+  }, [onNotify, t]);
 
   const isCellReadOnly = useCallback(
     (row: LoadedTresRow, item: FieldItem): boolean => {
@@ -2219,7 +2221,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       const extInfo = getFlattenedExtInfo(row, parentSubField);
       if (!extInfo) return;
       if (!extInfo.extDoc) {
-        onNotify(`无法读取外部资源 ${extInfo.fileName}，暂不能转为内联`, true);
+        onNotify(t("grid.toast.extReadFailed", { fileName: extInfo.fileName }), true);
         return;
       }
       setCopiedSource(null);
@@ -2232,7 +2234,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         index
       );
       if (!created) {
-        onNotify(`转换 ${extInfo.fileName} 为内联失败`, true);
+        onNotify(t("grid.toast.extConvertFailed", { fileName: extInfo.fileName }), true);
         return;
       }
       onRecordExtInlineBaseline?.(
@@ -2247,7 +2249,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         id: created.id,
       });
       onUpdateRowDoc(row.resPath, draft, parentSubField.name);
-      onNotify(`已将 ${extInfo.fileName} 转为内联（Ctrl+Z 可撤销）`);
+      onNotify(t("grid.toast.extConverted", { fileName: extInfo.fileName }));
     },
     [
       getFlattenedExtInfo,
@@ -2255,6 +2257,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       onRecordExtInlineBaseline,
       onUpdateRowDoc,
+      t,
     ]
   );
 
@@ -2686,7 +2689,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       const res = appendFlattenedDictEntry(draft, dictField, index);
       if (!res.appended || res.newIndex < 0) {
         if (dictField.keyKind !== "enum" && dictField.keyKind !== "bool") {
-          onNotify(res.exhaustedReason ?? "无法继续添加", true);
+          onNotify(res.exhaustedReason ?? t("common.cannotAddMore"), true);
         }
         return;
       }
@@ -2708,6 +2711,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       onSelectNonSubResource,
       onUpdateRowDoc,
+      t,
     ]
   );
 
@@ -2895,7 +2899,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       effectiveSelectedKeys: Set<string>,
       effectiveFocus: CellCoord,
       options?: {
-        actionLabel?: "复制" | "剪切";
+        action?: "copy" | "cut";
         highlightSource?: boolean;
         silent?: boolean;
       }
@@ -2910,7 +2914,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       focusRow?: LoadedTresRow;
       focusItem?: FieldItem;
     } => {
-      const actionLabel = options?.actionLabel ?? "复制";
+      const action = options?.action ?? "copy";
       const highlightSource = options?.highlightSource ?? true;
       const silent = options?.silent ?? false;
 
@@ -2933,7 +2937,12 @@ export const DataGrid: React.FC<DataGridProps> = ({
       }
 
       if (!analysis.isRectangular) {
-        onNotify(`请${actionLabel}单个单元格或连续矩形区域`, true);
+        onNotify(
+          action === "cut"
+            ? t("grid.toast.cutRectOnly")
+            : t("grid.toast.copyRectOnly"),
+          true
+        );
         return {
           handled: true,
           copied: false,
@@ -2994,7 +3003,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (validCopied === 0) {
         if (!silent) {
-          onNotify("空白单元格无可复制内容");
+          onNotify(t("grid.toast.blankCopy"));
         }
         return {
           handled: true,
@@ -3032,14 +3041,25 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (isSingle && singleEntry && focusRow && focusItem) {
           if (totalSubResources > 0) {
             onNotify(
-              `已深拷贝 ${focusRow.fileName}.${focusItem.field.name}（含 ${totalSubResources} 个内联 SubResource）`
+              tPlural(
+                totalSubResources,
+                "grid.toast.deepCopiedOne",
+                "grid.toast.deepCopied",
+                { file: focusRow.fileName, field: focusItem.field.name }
+              )
             );
           } else {
-            onNotify(`已复制单元格 ${focusItem.field.name}`);
+            onNotify(
+              t("grid.toast.copiedCell", { field: focusItem.field.name })
+            );
           }
         } else {
           onNotify(
-            `已复制 ${analysis.rowCount}×${analysis.colCount} 区域（${validCopied} 格）`
+            t("grid.toast.copiedRange", {
+              rows: analysis.rowCount,
+              cols: analysis.colCount,
+              count: validCopied,
+            })
           );
         }
       }
@@ -3065,6 +3085,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       rowResPaths,
       rows,
+      t,
+      tPlural,
       viewMode,
       visibleFieldItems,
       visibleFieldKeys,
@@ -3074,7 +3096,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const performCopySelection = useCallback(
     (effectiveSelectedKeys: Set<string>, effectiveFocus: CellCoord): boolean => {
       return writeSelectionToClipboard(effectiveSelectedKeys, effectiveFocus, {
-        actionLabel: "复制",
+        action: "copy",
         highlightSource: true,
         silent: false,
       }).handled;
@@ -3192,7 +3214,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (targets.length === 0) {
         if (lockedSkippedCount > 0) {
-          onNotify("该子字段属于只读外部资源，请先转为内联后再编辑", true);
+          onNotify(t("grid.toast.readonlyExtSub"), true);
           return true;
         }
         return false;
@@ -3240,14 +3262,22 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (result.pastedCount === 1) {
           if (result.clonedSubResourceCount > 0) {
             onNotify(
-              `已深克隆粘贴到 ${focusRow.fileName}.${focusItem.field.name}`
+              t("grid.toast.deepPasted", {
+                file: focusRow.fileName,
+                field: focusItem.field.name,
+              })
             );
           } else {
-            onNotify(`已粘贴到 ${focusRow.fileName}.${focusItem.field.name}`);
+            onNotify(
+              t("grid.toast.pastedCell", {
+                file: focusRow.fileName,
+                field: focusItem.field.name,
+              })
+            );
           }
         } else {
           onNotify(
-            result.firstErrorReason ?? "类型不匹配，无法粘贴",
+            result.firstErrorReason ?? t("grid.toast.pasteTypeMismatch"),
             true
           );
         }
@@ -3255,14 +3285,26 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (result.pastedCount > 0 && totalSkipped > 0) {
           onNotify(
             lockedSkippedCount > 0 && result.skippedCount === 0
-              ? `已粘贴 ${result.pastedCount} 格，跳过 ${lockedSkippedCount} 格（只读外部资源）`
-              : `已粘贴 ${result.pastedCount} 格，跳过 ${totalSkipped} 格`
+              ? t("grid.toast.pastedSkippedLocked", {
+                  pasted: result.pastedCount,
+                  skipped: lockedSkippedCount,
+                })
+              : t("grid.toast.pastedSkipped", {
+                  pasted: result.pastedCount,
+                  skipped: totalSkipped,
+                })
           );
         } else if (result.pastedCount > 0) {
-          onNotify(`已粘贴 ${result.pastedCount} 格`);
+          onNotify(
+            tPlural(
+              result.pastedCount,
+              "grid.toast.pastedCountOne",
+              "grid.toast.pastedCount"
+            )
+          );
         } else if (totalSkipped > 0) {
           onNotify(
-            `已粘贴 0 格，跳过 ${totalSkipped} 格（类型不匹配或只读）`,
+            t("grid.toast.pastedZero", { skipped: totalSkipped }),
             true
           );
         }
@@ -3279,6 +3321,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onUpdateRowDoc,
       rowResPaths,
       rows,
+      t,
+      tPlural,
       viewMode,
       visibleFieldItems,
       visibleFieldKeys,
@@ -3354,7 +3398,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (targets.length === 0) {
         if (lockedSkippedCount > 0 && !opts?.silent) {
-          onNotify("只读外部资源子字段不可清空，请先转为内联", true);
+          onNotify(t("grid.toast.readonlyExtClear"), true);
         }
         return null;
       }
@@ -3415,25 +3459,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (result.clearedCount > 0) {
           if (allDictEntries) {
             onNotify(
-              result.clearedCount === 1
-                ? "已删除键值对"
-                : `已删除 ${result.clearedCount} 个键值对`
+              tPlural(
+                result.clearedCount,
+                "grid.toast.deletedEntryOne",
+                "grid.toast.deletedEntry"
+              )
             );
           } else {
             onNotify(
-              result.clearedCount === 1
-                ? "已清空单元格"
-                : `已清空 ${result.clearedCount} 个单元格`
+              tPlural(
+                result.clearedCount,
+                "grid.toast.clearedCellOne",
+                "grid.toast.clearedCell"
+              )
             );
           }
         } else if (result.alreadyClearedCount > 0 && result.skippedCount === 0) {
           if (!allDictEntries) {
-            onNotify("所选单元格已是空值或默认值");
+            onNotify(t("grid.toast.alreadyEmpty"));
           }
         } else if (result.skippedCount > 0 && result.alreadyClearedCount === 0) {
-          onNotify("所选单元格不支持清空", true);
+          onNotify(t("grid.toast.clearUnsupported"), true);
         } else if (result.alreadyClearedCount > 0 && result.skippedCount > 0) {
-          onNotify("所选单元格已是空值/默认值或不支持清空");
+          onNotify(t("grid.toast.alreadyEmptyOrUnsupported"));
         }
       }
 
@@ -3448,6 +3496,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       onUpdateRowDoc,
       rows,
+      t,
+      tPlural,
       visibleFieldItems,
       fieldGroups,
       pinVirtualArrayDisplayLength,
@@ -3530,9 +3580,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
       }
       setCopiedSource(null);
       onNotify(
-        result.removedCount === 1
-          ? "已移除数组项"
-          : `已移除 ${result.removedCount} 个数组项`
+        tPlural(
+          result.removedCount,
+          "grid.toast.removedArrayItemOne",
+          "grid.toast.removedArrayItem"
+        )
       );
     },
     [
@@ -3543,6 +3595,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onUpdateRowDoc,
       pinVirtualArrayDisplayLength,
       rows,
+      tPlural,
       visibleFieldItems,
     ]
   );
@@ -3583,10 +3636,15 @@ export const DataGrid: React.FC<DataGridProps> = ({
         }
       }
       onNotify(
-        `已删除 ${parentArrayField.name}[${arrayIndex}]（影响 ${updates.length} 个文件）`
+        tPlural(
+          updates.length,
+          "grid.toast.deletedArraySlotOne",
+          "grid.toast.deletedArraySlot",
+          { field: parentArrayField.name, index: arrayIndex }
+        )
       );
     },
-    [index, onBatchUpdateRowDocs, onNotify, onUpdateRowDoc, rows, sheetId]
+    [index, onBatchUpdateRowDocs, onNotify, onUpdateRowDoc, rows, sheetId, tPlural]
   );
 
   const performCutSelection = useCallback(
@@ -3605,7 +3663,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (isLockedExtSubCell(r, it)) lockedCells++;
       }
       if (totalCells > 0 && lockedCells === totalCells) {
-        onNotify("只读外部资源子字段不可剪切，请先转为内联", true);
+        onNotify(t("grid.toast.readonlyExtCut"), true);
         return true;
       }
 
@@ -3613,7 +3671,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         effectiveSelectedKeys,
         effectiveFocus,
         {
-          actionLabel: "剪切",
+          action: "cut",
           highlightSource: false,
           silent: true,
         }
@@ -3628,14 +3686,28 @@ export const DataGrid: React.FC<DataGridProps> = ({
       if (copyRes.isSingle && copyRes.focusRow && copyRes.focusItem) {
         if (copyRes.totalSubResources > 0) {
           onNotify(
-            `已剪切 ${copyRes.focusRow.fileName}.${copyRes.focusItem.field.name}（含 ${copyRes.totalSubResources} 个内联 SubResource）`
+            tPlural(
+              copyRes.totalSubResources,
+              "grid.toast.cutDeepOne",
+              "grid.toast.cutDeep",
+              {
+                file: copyRes.focusRow.fileName,
+                field: copyRes.focusItem.field.name,
+              }
+            )
           );
         } else {
-          onNotify(`已剪切单元格 ${copyRes.focusItem.field.name}`);
+          onNotify(
+            t("grid.toast.cutCell", { field: copyRes.focusItem.field.name })
+          );
         }
       } else {
         onNotify(
-          `已剪切 ${copyRes.rowCount}×${copyRes.colCount} 区域（${copyRes.validCopied} 格）`
+          t("grid.toast.cutRange", {
+            rows: copyRes.rowCount,
+            cols: copyRes.colCount,
+            count: copyRes.validCopied,
+          })
         );
       }
       return true;
@@ -3645,6 +3717,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       performClearSelection,
       rows,
+      t,
+      tPlural,
       visibleFieldItems,
       writeSelectionToClipboard,
     ]
@@ -3686,7 +3760,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (targets.length === 0) {
         if (lockedSkippedCount > 0) {
-          onNotify("只读外部资源子字段不可重置，请先转为内联", true);
+          onNotify(t("grid.toast.readonlyExtReset"), true);
         }
         return;
       }
@@ -3716,16 +3790,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       if (result.resetCount > 0) {
         onNotify(
-          result.resetCount === 1
-            ? "已重置为默认值"
-            : `已重置 ${result.resetCount} 格为默认值`
+          tPlural(
+            result.resetCount,
+            "grid.toast.resetOne",
+            "grid.toast.resetMany"
+          )
         );
       } else if (result.alreadyDefaultCount > 0 && result.skippedCount === 0) {
-        onNotify("所选单元格已是默认值");
+        onNotify(t("grid.toast.alreadyDefault"));
       } else if (result.skippedCount > 0 && result.alreadyDefaultCount === 0) {
-        onNotify("所选单元格不支持重置", true);
+        onNotify(t("grid.toast.resetUnsupported"), true);
       } else if (result.alreadyDefaultCount > 0 && result.skippedCount > 0) {
-        onNotify("所选单元格已是默认值或不支持重置");
+        onNotify(t("grid.toast.alreadyDefaultOrUnsupported"));
       }
     },
     [
@@ -3736,6 +3812,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
       onNotify,
       onUpdateRowDoc,
       rows,
+      t,
+      tPlural,
       visibleFieldItems,
     ]
   );
@@ -4945,8 +5023,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
               type="button"
               data-no-cell-select="true"
               data-no-drag
-              data-tooltip="移除空槽位"
-              aria-label="移除空槽位"
+              data-tooltip={t("grid.action.removeEmptySlot")}
+              aria-label={t("grid.action.removeEmptySlot")}
               onMouseDown={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
@@ -4965,10 +5043,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
               type="button"
               data-tooltip={
                 item.field.kind === "array"
-                  ? "将该数组按索引平铺展开"
+                  ? t("grid.action.flattenArray")
                   : item.field.kind === "dictionary"
-                  ? "将该字典按条目平铺展开"
-                  : "将该 SubResource 属性打平展开"
+                  ? t("grid.action.flattenDict")
+                  : t("grid.action.flattenSub")
               }
               onClick={(e) => {
                 e.stopPropagation();
@@ -4989,8 +5067,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
               <button
                 type="button"
                 data-no-cell-select="true"
-                data-tooltip={isExpanded ? "收起多行文本" : "展开多行文本"}
-                aria-label={isExpanded ? "收起多行文本" : "展开多行文本"}
+                data-tooltip={
+                  isExpanded
+                    ? t("grid.action.collapseMultiline")
+                    : t("grid.action.expandMultiline")
+                }
+                aria-label={
+                  isExpanded
+                    ? t("grid.action.collapseMultiline")
+                    : t("grid.action.expandMultiline")
+                }
                 aria-pressed={isExpanded}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
@@ -5077,7 +5163,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
               setContextMenu(null);
             }}
           >
-            克隆为新 .tres…
+            {t("grid.menu.cloneRow")}
           </ContextMenuItem>
           <ContextMenuItem
             icon={<ClipboardCopy className="w-3 h-3" />}
@@ -5086,7 +5172,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
               setContextMenu(null);
             }}
           >
-            复制该 .tres 全文
+            {t("grid.menu.copyFullTres")}
           </ContextMenuItem>
           {contextMenu.row.isDirty && !contextMenu.row.isNew && (
             <>
@@ -5099,7 +5185,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setContextMenu(null);
                 }}
               >
-                撤销未保存修改
+                {t("grid.menu.revertRow")}
               </ContextMenuItem>
             </>
           )}
@@ -5121,7 +5207,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
               setFieldContextMenu(null);
             }}
           >
-            设置自定义名称
+            {t("grid.menu.setCustomName")}
           </ContextMenuItem>
           {fieldContextMenu.currentAlias && (
             <>
@@ -5138,7 +5224,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setFieldContextMenu(null);
                 }}
               >
-                清除自定义名称
+                {t("grid.menu.clearCustomName")}
               </ContextMenuItem>
             </>
           )}
@@ -5155,7 +5241,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
               setGroupContextMenu(null);
             }}
           >
-            设置自定义名称
+            {t("grid.menu.setCustomName")}
           </ContextMenuItem>
           {groupContextMenu.currentCustomName && (
             <>
@@ -5172,7 +5258,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setGroupContextMenu(null);
                 }}
               >
-                清除自定义名称
+                {t("grid.menu.clearCustomName")}
               </ContextMenuItem>
             </>
           )}
@@ -5370,8 +5456,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
             }
             onNotify(
               res.updatedFileCount > 1
-                ? `已补齐 ${res.totalAddedKeys} 个枚举键（${res.updatedFileCount} 个文件）`
-                : `已补齐 ${res.totalAddedKeys} 个枚举键`
+                ? t("grid.toast.filledEnumKeysMulti", {
+                    keys: res.totalAddedKeys,
+                    files: res.updatedFileCount,
+                  })
+                : tPlural(
+                    res.totalAddedKeys,
+                    "grid.toast.filledEnumKeysOne",
+                    "grid.toast.filledEnumKeys",
+                    { keys: res.totalAddedKeys }
+                  )
             );
           }
         };
@@ -5389,7 +5483,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setCellContextMenu(null);
               }}
             >
-              编辑
+              {t("common.edit")}
             </ContextMenuItem>
             {locMenuEligible && localization && (
               <ContextMenuItem
@@ -5406,7 +5500,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setCellContextMenu(null);
                 }}
               >
-                本地化译文…
+                {t("grid.menu.translations")}
               </ContextMenuItem>
             )}
             {canOpenDictEntryDrawer && targetRow && targetItem?.parentDictField && (
@@ -5422,7 +5516,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setCellContextMenu(null);
                 }}
               >
-                打开详情抽屉
+                {t("grid.menu.openDrawer")}
               </ContextMenuItem>
             )}
             {showFillEnumDictItem && (
@@ -5437,8 +5531,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 }}
               >
                 {totalMissingEnumDictKeys === 0
-                  ? "补齐全部枚举键（无缺失）"
-                  : "补齐全部枚举键"}
+                  ? t("grid.menu.fillAllEnumKeysNone")
+                  : t("grid.menu.fillAllEnumKeys")}
               </ContextMenuItem>
             )}
             <ContextMenuItem
@@ -5449,7 +5543,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setCellContextMenu(null);
               }}
             >
-              复制
+              {t("common.copy")}
             </ContextMenuItem>
             <ContextMenuItem
               icon={<Scissors className="w-3 h-3" />}
@@ -5462,7 +5556,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setCellContextMenu(null);
               }}
             >
-              剪切
+              {t("common.cut")}
             </ContextMenuItem>
             <ContextMenuItem
               icon={<ClipboardPaste className="w-3 h-3" />}
@@ -5475,7 +5569,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setCellContextMenu(null);
               }}
             >
-              粘贴
+              {t("common.paste")}
             </ContextMenuItem>
             <ContextMenuSeparator />
             {allSelectedDictEntry ? (
@@ -5491,7 +5585,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   setCellContextMenu(null);
                 }}
               >
-                删除此键值对
+                {t("grid.menu.deleteEntry")}
               </ContextMenuItem>
             ) : (
               <>
@@ -5506,7 +5600,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     setCellContextMenu(null);
                   }}
                 >
-                  清空
+                  {t("common.clear")}
                 </ContextMenuItem>
                 <ContextMenuItem
                   icon={<RotateCcw className="w-3 h-3" />}
@@ -5518,7 +5612,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     setCellContextMenu(null);
                   }}
                 >
-                  重置
+                  {t("common.reset")}
                 </ContextMenuItem>
               </>
             )}
@@ -5534,7 +5628,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     setCellContextMenu(null);
                   }}
                 >
-                  移除此项
+                  {t("grid.menu.removeItem")}
                 </ContextMenuItem>
               </>
             )}
@@ -5546,7 +5640,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         <ContextMenu
           x={arrayRowContextMenu.x}
           y={arrayRowContextMenu.y}
-          widthClass="w-52"
+          widthClass="min-w-52 w-max max-w-[300px]"
         >
           <ContextMenuHeader mono>
             {arrayRowContextMenu.slotKind === "dict_entry"
@@ -5565,7 +5659,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setArrayRowContextMenu(null);
               }}
             >
-              移除空槽位
+              {t("grid.action.removeEmptySlot")}
             </ContextMenuItem>
           ) : (
             <ContextMenuItem
@@ -5579,7 +5673,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 setArrayRowContextMenu(null);
               }}
             >
-              {`删除第 [${arrayRowContextMenu.slotIndex}] 项（全部文件）`}
+              {t("grid.menu.deleteArrayIndexAll", {
+                index: arrayRowContextMenu.slotIndex,
+              })}
             </ContextMenuItem>
           )}
         </ContextMenu>
@@ -5814,8 +5910,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
             <button
               type="button"
               data-no-cell-select="true"
-              data-tooltip="转为内联（独立化编辑）"
-              aria-label="转为内联（独立化编辑）"
+              data-tooltip={t("grid.action.makeUnique")}
+              aria-label={t("grid.action.makeUnique")}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -5832,13 +5928,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
               aria-disabled={!matchedSheet}
               data-tooltip={
                 matchedSheet
-                  ? `跳转到「${matchedSheet.name}」定位该资源`
-                  : "该资源未关联到任何已配置的表"
+                  ? t("grid.action.jumpToSheet", { name: matchedSheet.name })
+                  : t("grid.action.unmappedSheet")
               }
               aria-label={
                 matchedSheet
-                  ? `跳转到「${matchedSheet.name}」定位该资源`
-                  : "该资源未关联到任何已配置的表"
+                  ? t("grid.action.jumpToSheet", { name: matchedSheet.name })
+                  : t("grid.action.unmappedSheet")
               }
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
@@ -5998,12 +6094,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 }}
                 className={`sticky top-0 left-0 z-30 bg-[#242428] px-3 py-1.5 text-left align-middle ${frozenCornerEdgeCls}`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className={`${fontCls} font-semibold leading-snug text-[#e4e4e7]`}>
-                    属性
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className={`${fontCls} font-semibold leading-snug text-[#e4e4e7] whitespace-nowrap`}>
+                    {t("grid.header.fields")}
                   </span>
-                  <span className="text-[0.83em] text-[#71717a] tabular-nums shrink-0">
-                    {fieldItems.length} 属性 · {rows.length} 文件
+                  <span className="text-[0.83em] text-[#71717a] tabular-nums truncate">
+                    {t(
+                      fieldItems.length === 1 && rows.length === 1
+                        ? "grid.header.fieldsAndFilesOneEach"
+                        : fieldItems.length === 1
+                        ? "grid.header.fieldsAndFilesOneField"
+                        : rows.length === 1
+                        ? "grid.header.fieldsAndFilesOneFile"
+                        : "grid.header.fieldsAndFiles",
+                      { fields: fieldItems.length, files: rows.length }
+                    )}
                   </span>
                 </div>
                 <div
@@ -6018,7 +6123,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 <th
                   className={`relative bg-[#242428] px-4 py-1.5 text-left ${fontCls} font-normal text-[#71717a] ${frozenBottomEdgeCls}`}
                 >
-                  无匹配文件
+                  {t("grid.header.noMatchingFiles")}
                 </th>
               ) : (
                 rows.map((row, rowIdx) => {
@@ -6056,7 +6161,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       style={{ width: colW, minWidth: colW, maxWidth: colW }}
                       data-tooltip={
                         rows.length > 1
-                          ? `${row.resPath}\n按住可左右拖拽调整顺序`
+                          ? `${row.resPath}\n${t("grid.hint.dragHorizontal")}`
                           : row.resPath
                       }
                       onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
@@ -6137,19 +6242,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 >
                   {fileSearchQuery.trim() ? (
                     <>
-                      未找到匹配「
+                      {t("grid.empty.noMatchingFilesBefore")}
                       <span className="font-mono text-[#d4d4d8]">
                         {fileSearchQuery.trim()}
                       </span>
-                      」的文件
+                      {t("grid.empty.noMatchingFilesAfter")}
                     </>
                   ) : (
                     <>
-                      当前目录未找到匹配{" "}
+                      {t("grid.empty.noTresForClassBefore")}{" "}
                       <span className="font-mono text-[#d4d4d8]">
                         {baseClass.className}
                       </span>{" "}
-                      的 `.tres` 文件
+                      {t("grid.empty.noTresForClassAfter")}
                     </>
                   )}
                 </td>
@@ -6161,15 +6266,25 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   className="py-16 text-center text-xs text-[#71717a]"
                 >
                   {parsedFieldSearch.isActive ? (
-                    <>
-                      未找到匹配「
-                      <span className="font-mono text-[#d4d4d8]">
-                        {parsedFieldSearch.displayTerm}
-                      </span>
-                      」的{parsedFieldSearch.mode === "group" ? "分组" : "属性"}
-                    </>
+                    parsedFieldSearch.mode === "group" ? (
+                      <>
+                        {t("grid.empty.noMatchingGroupBefore")}
+                        <span className="font-mono text-[#d4d4d8]">
+                          {parsedFieldSearch.displayTerm}
+                        </span>
+                        {t("grid.empty.noMatchingGroupAfter")}
+                      </>
+                    ) : (
+                      <>
+                        {t("grid.empty.noMatchingFieldBefore")}
+                        <span className="font-mono text-[#d4d4d8]">
+                          {parsedFieldSearch.displayTerm}
+                        </span>
+                        {t("grid.empty.noMatchingFieldAfter")}
+                      </>
+                    )
                   ) : (
-                    "当前配表暂无可显示的属性"
+                    t("grid.empty.noDisplayableFields")
                   )}
                 </td>
               </tr>
@@ -6330,8 +6445,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               type="button"
                               data-tooltip={
                                 group.parentArrayField || group.parentDictField
-                                  ? "收起平铺"
-                                  : "收起打平的子属性"
+                                  ? t("grid.action.collapseFlattened")
+                                  : t("grid.action.collapseFlattenedSub")
                               }
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -6964,7 +7079,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     blankVirtual={isBlank}
                                     blankReadOnlyTooltip={
                                       isNonInstNull
-                                        ? "该类型为抽象类，请在分组标题格创建实例"
+                                        ? t("grid.hint.abstractSub")
                                         : undefined
                                     }
                                     onBlankReadOnlyAttempt={
@@ -7108,7 +7223,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         >
                           <Plus className="w-3 h-3 text-[#7ea1e8] shrink-0" />
                           <span>
-                            {group.parentDictField ? "新增一行" : "新增一项"}
+                            {group.parentDictField
+                              ? t("grid.action.addEntry")
+                              : t("grid.action.addItem")}
                           </span>
                         </button>
                       </td>
@@ -7149,7 +7266,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     entries={entries}
                                     doc={row.doc}
                                     index={index}
-                                    tooltip="新键值对"
+                                    tooltip={t("dict.newEntry")}
                                     onAppendEntry={() =>
                                       appendDictEntryForRow(row, dictField)
                                     }
@@ -7330,10 +7447,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
               className={`sticky top-0 left-0 z-30 bg-[#242428] px-3 py-1.5 text-left align-bottom ${frozenCornerEdgeCls}`}
             >
               <div className={`${fontCls} font-semibold leading-snug text-[#e4e4e7]`}>
-                资源文件 (.tres)
+                {t("grid.header.resources")}
               </div>
               <div className="text-[0.83em] text-[#71717a] mt-0.5 tabular-nums font-normal">
-                {rows.length} 行
+                {tPlural(rows.length, "sidebar.rowCountOne", "sidebar.rowCount")}
               </div>
               <div
                 data-no-drag
@@ -7349,10 +7466,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 className={`relative bg-[#242428] px-4 py-1.5 text-left ${fontCls} font-normal text-[#71717a] ${frozenBottomEdgeCls}`}
               >
                 {parsedFieldSearch.isActive
-                  ? `未找到匹配「${parsedFieldSearch.displayTerm}」的${
-                      parsedFieldSearch.mode === "group" ? "分组" : "属性"
-                    }`
-                  : "暂无属性"}
+                  ? t(
+                      parsedFieldSearch.mode === "group"
+                        ? "grid.header.noMatchingGroup"
+                        : "grid.header.noMatchingField",
+                      { query: parsedFieldSearch.displayTerm }
+                    )
+                  : t("grid.header.noFields")}
               </th>
             ) : (
               fieldGroups.map((g, groupIdx) => {
@@ -7442,8 +7562,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       type="button"
                       data-tooltip={
                         g.parentArrayField || g.parentDictField
-                          ? "收起平铺"
-                          : "收起打平的子属性"
+                          ? t("grid.action.collapseFlattened")
+                          : t("grid.action.collapseFlattenedSub")
                       }
                       onClick={(e) => {
                         e.stopPropagation();
@@ -7482,9 +7602,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         e.stopPropagation();
                         onToggleGroup(entry.groupKey);
                       }}
-                      className="hover:text-[#e4e4e7]"
+                      className="hover:text-[#e4e4e7] whitespace-nowrap"
                     >
-                      +{entry.count}列
+                      {tPlural(
+                        entry.count,
+                        "grid.header.collapsedColsOne",
+                        "grid.header.collapsedCols"
+                      )}
                     </button>
                   </th>
                 );
@@ -7501,10 +7625,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   >
                     <span className="truncate block text-[0.9em]">
                       {entry.group.parentDictField
-                        ? "字典摘要"
+                        ? t("grid.header.dictSummary")
                         : entry.group.parentArrayField
-                        ? "数组摘要"
-                        : "引用 / 来源"}
+                        ? t("grid.header.arraySummary")
+                        : t("grid.header.refSource")}
                     </span>
                     <div
                       data-no-drag
@@ -7528,10 +7652,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       data-no-cell-select="true"
                       data-tooltip={
                         isDictAdd
-                          ? "新增一行（追加空白条目槽位）"
-                          : "新增一项（追加空白索引槽位）"
+                          ? t("grid.action.addEntryTooltip")
+                          : t("grid.action.addItemTooltip")
                       }
-                      aria-label={isDictAdd ? "新增一行" : "新增一项"}
+                      aria-label={
+                        isDictAdd
+                          ? t("grid.action.addEntry")
+                          : t("grid.action.addItem")
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
                         addVirtualArraySlot(
@@ -7692,19 +7820,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
               >
                 {fileSearchQuery.trim() ? (
                   <>
-                    未找到匹配「
+                    {t("grid.empty.noMatchingFilesBefore")}
                     <span className="font-mono text-[#d4d4d8]">
                       {fileSearchQuery.trim()}
                     </span>
-                    」的文件
+                    {t("grid.empty.noMatchingFilesAfter")}
                   </>
                 ) : (
                   <>
-                    当前目录未找到匹配{" "}
+                    {t("grid.empty.noTresForClassBefore")}{" "}
                     <span className="font-mono text-[#d4d4d8]">
                       {baseClass.className}
                     </span>{" "}
-                    的 `.tres` 文件
+                    {t("grid.empty.noTresForClassAfter")}
                   </>
                 )}
               </td>
@@ -7716,15 +7844,25 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 className="py-16 px-4 text-center text-[#71717a] text-xs"
               >
                 {parsedFieldSearch.isActive ? (
-                  <>
-                    未找到匹配「
-                    <span className="font-mono text-[#d4d4d8]">
-                      {parsedFieldSearch.displayTerm}
-                    </span>
-                    」的{parsedFieldSearch.mode === "group" ? "分组" : "属性"}
-                  </>
+                  parsedFieldSearch.mode === "group" ? (
+                    <>
+                      {t("grid.empty.noMatchingGroupBefore")}
+                      <span className="font-mono text-[#d4d4d8]">
+                        {parsedFieldSearch.displayTerm}
+                      </span>
+                      {t("grid.empty.noMatchingGroupAfter")}
+                    </>
+                  ) : (
+                    <>
+                      {t("grid.empty.noMatchingFieldBefore")}
+                      <span className="font-mono text-[#d4d4d8]">
+                        {parsedFieldSearch.displayTerm}
+                      </span>
+                      {t("grid.empty.noMatchingFieldAfter")}
+                    </>
+                  )
                 ) : (
-                  "当前配表暂无可显示的属性"
+                  t("grid.empty.noDisplayableFields")
                 )}
               </td>
             </tr>
@@ -7800,7 +7938,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                     data-tooltip={
                       rows.length > 1
-                        ? `${row.resPath}\n按住可上下拖拽调整顺序`
+                        ? `${row.resPath}\n${t("grid.hint.dragVertical")}`
                         : row.resPath
                     }
                     onPointerDown={(e) => fileReorder.startDrag(rowIdx, e)}
@@ -8009,7 +8147,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 entries={dictEntries}
                                 doc={row.doc}
                                 index={index}
-                                tooltip="新键值对"
+                                tooltip={t("dict.newEntry")}
                                 onAppendEntry={() =>
                                   appendDictEntryForRow(row, entry.parentField)
                                 }
@@ -8236,7 +8374,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             blankVirtual={isBlank}
                             blankReadOnlyTooltip={
                               isNonInstNull
-                                ? "该类型为抽象类，请在分组标题格创建实例"
+                                ? t("grid.hint.abstractSub")
                                 : undefined
                             }
                             onBlankReadOnlyAttempt={

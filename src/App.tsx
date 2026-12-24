@@ -98,6 +98,15 @@ import { AddSheetModal } from "./components/AddSheetModal";
 import { CloneRowModal } from "./components/CloneRowModal";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
 import { GlobalTooltipHost } from "./components/GlobalTooltipHost";
+import { UiLanguageSwitcher } from "./components/UiLanguageSwitcher";
+import {
+  isUiLocale,
+  localizeBackendError,
+  t as i18nT,
+  tPlural as i18nTPlural,
+  UiLocale,
+  useI18n,
+} from "./i18n";
 
 function parseScriptClassFromHeaderLine(firstLine: string): string | undefined {
   const m = /script_class="([^"]+)"/.exec(firstLine);
@@ -110,6 +119,7 @@ function parseResourceTypeFromHeaderLine(firstLine: string): string | undefined 
 }
 
 export const App: React.FC = () => {
+  const { setLocale: setUiLocale, t } = useI18n();
   const [config, setConfig] = useState<WorkspaceConfig>({
     projectRoot: null,
     sheets: [],
@@ -231,6 +241,16 @@ export const App: React.FC = () => {
     saveWorkspaceConfig(config).catch(() => {});
   }, [config, configLoaded]);
 
+  const handleUiLanguageChange = useCallback(
+    (next: UiLocale) => {
+      setUiLocale(next);
+      setConfig((prev) =>
+        prev.uiLanguage === next ? prev : { ...prev, uiLanguage: next }
+      );
+    },
+    [setUiLocale]
+  );
+
   // Apply native Tauri v2 WebView zoom
   useEffect(() => {
     const scale = config.uiScale || 1.0;
@@ -291,7 +311,13 @@ export const App: React.FC = () => {
         ) {
           return;
         }
-        notify(`加载配表「${sheet.name}」失败：${String(err)}`, true);
+        notify(
+          i18nT("app.toast.loadSheetFailed", {
+            name: sheet.name,
+            error: localizeBackendError(err),
+          }),
+          true
+        );
       }
     },
     [notify]
@@ -453,14 +479,25 @@ export const App: React.FC = () => {
         );
         if (projectSessionRef.current !== session) return;
 
+        const resourceCount = Object.values(gdIndex.classes).filter(
+          (c) => c.isResource
+        ).length;
         notify(
-          `已索引 ${scan.projectName} · ${
-            Object.values(gdIndex.classes).filter((c) => c.isResource).length
-          } 类`
+          i18nTPlural(
+            resourceCount,
+            "app.toast.projectIndexedOne",
+            "app.toast.projectIndexed",
+            { name: scan.projectName }
+          )
         );
       } catch (err) {
         if (projectSessionRef.current !== session) return;
-        notify(`扫描项目失败：${String(err)}`, true);
+        notify(
+          i18nT("app.toast.scanProjectFailed", {
+            error: localizeBackendError(err),
+          }),
+          true
+        );
       } finally {
         if (projectSessionRef.current === session) {
           setScanning(false);
@@ -492,6 +529,12 @@ export const App: React.FC = () => {
               ),
             };
           }
+          const savedUiLang = isUiLocale(saved.uiLanguage)
+            ? saved.uiLanguage
+            : undefined;
+          if (savedUiLang) {
+            setUiLocale(savedUiLang);
+          }
           setConfig({
             projectRoot: saved.projectRoot ?? null,
             sheets: saved.sheets ?? [],
@@ -520,6 +563,7 @@ export const App: React.FC = () => {
             ),
             projectSnapshots: sanitizedSnapshots,
             activeLocaleByProject: saved.activeLocaleByProject ?? {},
+            ...(savedUiLang ? { uiLanguage: savedUiLang } : {}),
           });
           setConfigLoaded(true);
           if (saved.projectRoot) {
@@ -532,7 +576,7 @@ export const App: React.FC = () => {
       }
       setConfigLoaded(true);
     })();
-  }, [scanAndIndexProject]);
+  }, [scanAndIndexProject, setUiLocale]);
 
   const executeSwitchProject = useCallback(
     async (dir: string) => {
@@ -623,7 +667,7 @@ export const App: React.FC = () => {
 
   const handlePickProject = async () => {
     const dir = await pickDirectoryDialog(
-      "选择 Godot 4 项目根目录（含 project.godot）",
+      i18nT("app.pickProjectTitle"),
       config.projectRoot ?? undefined
     );
     if (!dir) return;
@@ -1167,7 +1211,7 @@ export const App: React.FC = () => {
       localizationCsvsRef.current = nextMap;
       setLocalizationCsvs(nextMap);
       lastAppendCsvResPathRef.current = csvResPath;
-      notify(`已录入 ${key} 到 ${target.fileName}`);
+      notify(i18nT("app.toast.csvKeyAdded", { key, fileName: target.fileName }));
     },
     [notify]
   );
@@ -1484,7 +1528,7 @@ export const App: React.FC = () => {
       if (isMod && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) {
         e.preventDefault();
         setConfig((prev) => ({ ...prev, uiScale: 1.0 }));
-        notify("界面缩放已重置为 100%");
+        notify(i18nT("app.toast.zoomReset"));
         return;
       }
 
@@ -1498,7 +1542,7 @@ export const App: React.FC = () => {
           const next =
             ZOOM_STEPS.find((s) => s > cur + 0.001) ??
             ZOOM_STEPS[ZOOM_STEPS.length - 1];
-          notify(`界面缩放：${Math.round(next * 100)}%`);
+          notify(i18nT("app.toast.zoomChanged", { percent: Math.round(next * 100) }));
           return { ...prev, uiScale: next };
         });
         return;
@@ -1513,7 +1557,7 @@ export const App: React.FC = () => {
           const cur = prev.uiScale || 1.0;
           const lower = [...ZOOM_STEPS].reverse().find((s) => s < cur - 0.001);
           const next = lower ?? ZOOM_STEPS[0];
-          notify(`界面缩放：${Math.round(next * 100)}%`);
+          notify(i18nT("app.toast.zoomChanged", { percent: Math.round(next * 100) }));
           return { ...prev, uiScale: next };
         });
         return;
@@ -1704,7 +1748,9 @@ export const App: React.FC = () => {
           }
 
           notify(
-            `检测到外部修改，已重新加载 ${reloadedNames.join("、")}`
+            i18nT("app.toast.externalReload", {
+              files: reloadedNames.join(i18nT("app.toast.listSeparator")),
+            })
           );
         })
         .catch(() => {})
@@ -1861,16 +1907,21 @@ export const App: React.FC = () => {
       [activeSheet.id]: [...(prev[activeSheet.id] ?? []), newRow],
     }));
     setCloneSourceRow(null);
-    notify(`已克隆新建 ${shortFileName}（uid: ${clonedDoc.header.uid}）`);
+    notify(
+      i18nT("app.toast.clonedNew", {
+        fileName: shortFileName,
+        uid: clonedDoc.header.uid ?? "",
+      })
+    );
   };
 
   const handleCopyFullTres = async (row: LoadedTresRow) => {
     try {
       const text = serializeTres(row.doc);
       await navigator.clipboard.writeText(text);
-      notify(`已复制 ${row.fileName} 全文`);
+      notify(i18nT("app.toast.copiedFullTres", { fileName: row.fileName }));
     } catch {
-      notify("复制剪贴板失败", true);
+      notify(i18nT("app.toast.copyClipboardFailed"), true);
     }
   };
 
@@ -1898,7 +1949,7 @@ export const App: React.FC = () => {
           : r
       ),
     }));
-    notify(`已还原 ${row.fileName}`);
+    notify(i18nT("app.toast.revertedFile", { fileName: row.fileName }));
   };
 
   const handleConfirmBatchSave = useCallback(
@@ -1918,12 +1969,24 @@ export const App: React.FC = () => {
           config.projectRoot
         );
       } catch (err) {
-        notify(`写入失败：${String(err)}`, true);
+        notify(
+          i18nT("app.toast.writeFailedDetail", {
+            error: localizeBackendError(err),
+          }),
+          true
+        );
         return false;
       }
 
       if (!res.ok) {
-        notify(res.error ?? "写入失败", true);
+        notify(
+          res.conflicts.length > 0
+            ? i18nT("backend.externalConflict")
+            : res.error
+            ? localizeBackendError(res.error)
+            : i18nT("app.toast.writeFailed"),
+          true
+        );
         if (res.conflicts.length > 0) {
           setDiffModalOpen(true);
         }
@@ -2029,14 +2092,29 @@ export const App: React.FC = () => {
       setDiffModalOpen(false);
       if (tresFiles.length > 0 && csvFilesSaved.length > 0) {
         notify(
-          `已保存 ${tresFiles.length} 个 .tres、${csvFilesSaved.length} 个 .csv`
+          i18nT("app.toast.savedTresAndCsv", {
+            tresCount: tresFiles.length,
+            csvCount: csvFilesSaved.length,
+          })
         );
       } else if (csvFilesSaved.length > 0) {
-        notify(`已保存 ${csvFilesSaved.length} 个 .csv`);
+        notify(
+          i18nTPlural(
+            csvFilesSaved.length,
+            "app.toast.savedCsvOne",
+            "app.toast.savedCsv"
+          )
+        );
       } else if (tresFiles.length > 0) {
-        notify(`已保存 ${tresFiles.length} 个 .tres`);
+        notify(
+          i18nTPlural(
+            tresFiles.length,
+            "app.toast.savedTresOne",
+            "app.toast.savedTres"
+          )
+        );
       } else {
-        notify("已保存");
+        notify(i18nT("app.toast.saved"));
       }
       return true;
     },
@@ -2568,6 +2646,7 @@ export const App: React.FC = () => {
               availableLocales={localizationIndex.availableLocales}
               activeLocale={effectiveActiveLocale}
               onActiveLocaleChange={handleActiveLocaleChange}
+              onUiLanguageChange={handleUiLanguageChange}
             />
 
             {/* Main Split: Non-overlay Flex Table + Resizable Right Drawer */}
@@ -2721,13 +2800,16 @@ export const App: React.FC = () => {
                 onClick={() =>
                   setConfig((prev) => ({ ...prev, sidebarCollapsed: false }))
                 }
-                data-tooltip="展开侧边栏"
-                aria-label="展开侧边栏"
+                data-tooltip={t("app.expandSidebar")}
+                aria-label={t("app.expandSidebar")}
                 className="absolute top-[7px] left-[7px] h-7 w-7 rounded-md bg-[#242428] hover:bg-[#2c2c34] active:bg-[#32323b] border border-[#34343c] hover:border-[#3c3c46] text-[#9a9aa6] hover:text-[#f4f4f5] flex items-center justify-center transition-colors"
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
             )}
+            <div className="absolute top-[10px] right-[12px]">
+              <UiLanguageSwitcher onChange={handleUiLanguageChange} />
+            </div>
             <AppLogo className="w-12 h-12 mb-3.5 drop-shadow-md" />
             <h1 className="text-sm font-semibold text-[#e4e4e7]">
               TresSheet
@@ -2737,10 +2819,10 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handlePickProject}
-                  className="px-4 py-2 rounded-md bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-2 transition-colors"
+                  className="px-4 py-2 rounded-md bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
-                  选择 Godot 项目目录
+                  {t("app.openProjectBtn")}
                 </button>
               ) : (
                 <button
@@ -2749,10 +2831,10 @@ export const App: React.FC = () => {
                   onClick={() =>
                     setAddSheetModalState({ open: true, editing: null })
                   }
-                  className="px-4 py-2 rounded-md bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-2 disabled:opacity-40 transition-colors"
+                  className="px-4 py-2 rounded-md bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-2 disabled:opacity-40 transition-colors whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  新建配表
+                  {t("app.newSheetBtn")}
                 </button>
               )}
             </div>

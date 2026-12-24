@@ -48,6 +48,7 @@ import {
   getArrayElementDefaultValue,
   isFlattenableSimpleArrayField,
 } from "../godot/flattenedArrayOps";
+import { t as i18nT, useI18n } from "../i18n";
 import { usePointerListReorder } from "../hooks/usePointerListReorder";
 import { RowDensity } from "../types/workspace";
 import {
@@ -366,6 +367,7 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   onOpenChange,
   disabledValues,
 }) => {
+  const { t } = useI18n();
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
   useEffect(() => {
@@ -586,14 +588,14 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
                 >
                   <span className="truncate">{opt.name}</span>
                   <span className="text-[10px] font-mono tabular-nums text-[#71717a] shrink-0">
-                    {isDisabled ? "已用" : `(${opt.value})`}
+                    {isDisabled ? t("cell.enumUsed") : `(${opt.value})`}
                   </span>
                 </button>
               );
             })}
             {!currentOpt && (
               <div className="px-2.5 py-1.5 text-xs text-[#e58585] flex items-center justify-between">
-                <span>未知</span>
+                <span>{t("common.unknown")}</span>
                 <span className="text-[10px] font-mono tabular-nums">({value})</span>
               </div>
             )}
@@ -666,6 +668,7 @@ const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
   onSelectCell,
   deferSubEdit = false,
 }) => {
+  const { t } = useI18n();
   const rootRef = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState(false);
   const [flipTop, setFlipTop] = useState(false);
@@ -675,7 +678,7 @@ const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
       <div className={`w-full flex items-center justify-end gap-0.5 ${controlH} px-1`}>
         <button
           type="button"
-          data-tooltip="添加"
+          data-tooltip={t("common.add")}
           onClick={(e) => {
             e.stopPropagation();
             onSelectCell?.();
@@ -697,7 +700,7 @@ const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
         </button>
         <button
           type="button"
-          data-tooltip="在右侧抽屉查看详情"
+          data-tooltip={t("cell.inspectInDrawer")}
           onClick={(e) => {
             e.stopPropagation();
             onSelectCell?.();
@@ -775,7 +778,7 @@ const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
 
       <button
         type="button"
-        data-tooltip="清空"
+        data-tooltip={t("common.clear")}
         onClick={(e) => {
           e.stopPropagation();
           onSelectCell?.();
@@ -800,7 +803,7 @@ const SingleTwoFieldInlineEditor: React.FC<SingleTwoFieldInlineEditorProps> = ({
         >
           <button
             type="button"
-            data-tooltip="在右侧抽屉查看详情"
+            data-tooltip={t("cell.inspectInDrawer")}
             onClick={(e) => {
               e.stopPropagation();
               onSelectCell?.();
@@ -848,6 +851,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
   onSelectCell,
   deferSubEdit = false,
 }) => {
+  const { t } = useI18n();
   const rootRef = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState(false);
   const [flipTop, setFlipTop] = useState(false);
@@ -913,7 +917,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
       <div className={`w-full flex items-center justify-end gap-0.5 ${controlH} px-1`}>
         <button
           type="button"
-          data-tooltip="添加"
+          data-tooltip={t("common.add")}
           onClick={handleQuickAppend}
           className="p-0.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
         >
@@ -921,7 +925,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
         </button>
         <button
           type="button"
-          data-tooltip="在右侧抽屉查看详情"
+          data-tooltip={t("cell.inspectInDrawer")}
           onClick={(e) => {
             e.stopPropagation();
             onSelectCell?.();
@@ -991,7 +995,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
               <span
                 data-no-cell-select="true"
                 onPointerDown={(e) => reorder.startDrag(idx, e)}
-                data-tooltip="拖拽排序"
+                data-tooltip={t("common.dragToReorder")}
                 className={`absolute -left-[6px] top-0 bottom-0 w-[10px] z-[4] flex items-center justify-center rounded-l bg-[#1e1e23]/95 text-[#7a7a88] hover:text-[#e4e4e7] cursor-grab active:cursor-grabbing touch-none transition-opacity ${
                   isDragging
                     ? "opacity-100 pointer-events-auto"
@@ -1043,7 +1047,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
 
             <button
               type="button"
-              data-tooltip="删除"
+              data-tooltip={t("common.delete")}
               onClick={(e) => handleQuickDelete(e, idx)}
               className="absolute right-0.5 top-1/2 -translate-y-1/2 z-[5] w-4 h-4 rounded flex items-center justify-center bg-[#23232a]/90 text-[#8a8a96] hover:text-[#f08c8c] hover:bg-[#35262a] opacity-0 pointer-events-none group-hover/item:opacity-100 group-hover/item:pointer-events-auto transition-opacity"
             >
@@ -1062,7 +1066,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
         >
           <button
             type="button"
-            data-tooltip="添加"
+            data-tooltip={t("common.add")}
             onClick={handleQuickAppend}
             className="h-[20px] px-1.5 flex items-center justify-center text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#2d2d36] transition-colors"
           >
@@ -1071,7 +1075,7 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
           <div className="w-px h-3 bg-[#33333c]" />
           <button
             type="button"
-            data-tooltip="在右侧抽屉查看详情"
+            data-tooltip={t("cell.inspectInDrawer")}
             onClick={(e) => {
               e.stopPropagation();
               onSelectCell?.();
@@ -1135,6 +1139,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
   autoOpenOnMount = false,
   onOpenChange,
 }) => {
+  const { t } = useI18n();
   const popoverId = useId();
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
@@ -1464,8 +1469,8 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
             type="button"
             tabIndex={-1}
             data-no-cell-select="true"
-            data-tooltip="编辑数组（增删与排序）"
-            aria-label="编辑数组（增删与排序）"
+            data-tooltip={t("cell.editArray")}
+            aria-label={t("cell.editArray")}
             onClick={(e) => {
               e.stopPropagation();
               e.currentTarget.blur();
@@ -1598,7 +1603,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                       {items.length > 1 && (
                         <span
                           onPointerDown={(e) => reorder.startDrag(idx, e)}
-                          data-tooltip="拖拽排序"
+                          data-tooltip={t("common.dragToReorder")}
                           className="text-[#63636e] hover:text-[#b4b4be] cursor-grab active:cursor-grabbing shrink-0 touch-none px-0.5"
                         >
                           <GripVertical className="w-3.5 h-3.5" />
@@ -1641,12 +1646,12 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                             <span className="truncate">
                               {it.kind === "string" && it.value
                                 ? it.value.split("/").pop() ?? it.value
-                                : "选择文件…"}
+                                : t("cell.chooseFileEllipsis")}
                             </span>
                           </button>
                           <button
                             type="button"
-                            data-tooltip="手动编辑文本"
+                            data-tooltip={t("cell.manualEditText")}
                             onClick={() =>
                               setManualTextRows((p) => ({ ...p, [idx]: true }))
                             }
@@ -1912,7 +1917,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
 
                       <button
                         type="button"
-                        data-tooltip="删除"
+                        data-tooltip={t("common.delete")}
                         onClick={() =>
                           onUpdateItems(items.filter((_, i) => i !== idx))
                         }
@@ -1935,7 +1940,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                     ref={searchInputRef}
                     value={fileQuery}
                     onChange={(e) => setFileQuery(e.target.value)}
-                    placeholder="搜索项目文件…"
+                    placeholder={t("cell.searchProjectFiles")}
                     className="w-full bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
                   />
                   {preferredExts.size > 0 && (
@@ -1949,7 +1954,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                       }`}
                     >
                       {showAllProjectFiles
-                        ? "全部"
+                        ? t("common.all")
                         : Array.from(preferredExts).join(",")}
                     </button>
                   )}
@@ -1957,7 +1962,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                 <div className="max-h-44 overflow-y-auto py-1">
                   {fileCandidates.length === 0 ? (
                     <div className="px-3 py-3 text-center text-xs text-[#71717a]">
-                      无匹配文件
+                      {t("cell.noMatchingFiles")}
                     </div>
                   ) : (
                     fileCandidates.map((resPath) => {
@@ -1997,22 +2002,22 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                     setPickingForIdx(pickingForIdx === "new" ? null : "new");
                     setFileQuery("");
                   }}
-                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#e4e4e7] hover:bg-[#32323a] text-xs font-medium"
+                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#e4e4e7] hover:bg-[#32323a] text-xs font-medium whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  选择文件添加
+                  {t("cell.pickFileToAdd")}
                 </button>
                 <button
                   type="button"
-                  data-tooltip="手动输入路径"
+                  data-tooltip={t("cell.manualPathTooltip")}
                   onClick={() => {
                     const nextIdx = items.length;
                     setManualTextRows((p) => ({ ...p, [nextIdx]: true }));
                     onUpdateItems([...items, { kind: "string", value: "" }]);
                   }}
-                  className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs"
+                  className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs whitespace-nowrap"
                 >
-                  手动
+                  {t("cell.manualShort")}
                 </button>
               </div>
             ) : (
@@ -2023,23 +2028,23 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                     const newItem = getArrayElementDefaultValue(field, index);
                     onUpdateItems([...items, newItem]);
                   }}
-                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#d4d4d8] hover:bg-[#32323a] text-xs font-medium"
+                  className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#d4d4d8] hover:bg-[#32323a] text-xs font-medium whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  添加
+                  {t("common.add")}
                 </button>
                 {field.elementKind === "String" && (
                   <button
                     type="button"
-                    data-tooltip="从项目文件选择"
+                    data-tooltip={t("cell.pickFromProjectTooltip")}
                     onClick={() => {
                       setPickingForIdx(pickingForIdx === "new" ? null : "new");
                       setFileQuery("");
                     }}
-                    className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs flex items-center gap-1"
+                    className="h-7 px-2 rounded bg-[#242429] border border-[#34343c] text-[#a1a1aa] hover:text-[#e4e4e7] text-xs flex items-center gap-1 whitespace-nowrap"
                   >
                     <FileCode2 className="w-3 h-3" />
-                    文件
+                    {t("cell.fileShort")}
                   </button>
                 )}
               </div>
@@ -2251,7 +2256,12 @@ const MissingLocaleEditGuard: React.FC<{
   onEditComplete?: (action: CellEditCompleteAction) => void;
 }> = ({ csvFileName, activeLocale, onNotify, onEditComplete }) => {
   useEffect(() => {
-    onNotify?.(`${csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`);
+    onNotify?.(
+      i18nT("cell.missingLocaleCol", {
+        fileName: csvFileName,
+        locale: activeLocale,
+      })
+    );
     onEditComplete?.("escape");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2291,6 +2301,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   suppressSubResourceDrawerOnCreate = false,
   localization,
 }) => {
+  const { t } = useI18n();
   const effective = blankVirtual ? undefined : value ?? field.defaultValue;
   const isDefaultValue = blankVirtual
     ? true
@@ -2516,8 +2527,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               type="button"
               tabIndex={-1}
               data-no-cell-select="true"
-              data-tooltip={field.kind === "file" ? "选择文件" : "选择资源"}
-              aria-label={field.kind === "file" ? "选择文件" : "选择资源"}
+              data-tooltip={field.kind === "file" ? t("cell.chooseFile") : t("cell.chooseResource")}
+              aria-label={field.kind === "file" ? t("cell.chooseFile") : t("cell.chooseResource")}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -2644,7 +2655,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       (numVal < field.range.min || numVal > field.range.max);
     const rangeTitle = field.range
       ? `${field.range.min} ~ ${field.range.max}${
-          field.range.step ? ` (步长 ${field.range.step})` : ""
+          field.range.step ? t("cell.rangeStep", { step: field.range.step }) : ""
         }`
       : undefined;
     const colorCls = outOfRange
@@ -2773,7 +2784,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           type="button"
           tabIndex={-1}
           data-no-cell-select="true"
-          aria-label="编辑多语译文"
+          aria-label={t("cell.editTranslations")}
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
@@ -2943,7 +2954,10 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                 if (isSelected) {
                   if (!hasActiveLocaleCol) {
                     localization.onNotify?.(
-                      `${locEntry.csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`
+                      t("cell.missingLocaleCol", {
+                        fileName: locEntry.csvFileName,
+                        locale: activeLocale,
+                      })
                     );
                     return;
                   }
@@ -2984,7 +2998,10 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               if (isSelected) {
                 if (!hasActiveLocaleCol) {
                   localization.onNotify?.(
-                    `${locEntry.csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`
+                    t("cell.missingLocaleCol", {
+                      fileName: locEntry.csvFileName,
+                      locale: activeLocale,
+                    })
                   );
                   return;
                 }
@@ -3662,7 +3679,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           isEqual={(a, b) =>
             rgbaToHex(a[0], a[1], a[2]) === rgbaToHex(b[0], b[1], b[2])
           }
-          tooltip="Hex 色号（如 #FFFFFF）"
+          tooltip={t("cell.hexColorTooltip")}
           autoFocus={Boolean(blankVirtual && isEditing)}
           caretAtEnd={Boolean(blankVirtual && isEditing)}
           commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
@@ -4444,7 +4461,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     return <div className={controlH} />;
   }
 
-  let readonlyLabel = field.rawType || "只读";
+  let readonlyLabel = field.rawType || t("common.readonly");
   if (effective.kind === "sub_resource") {
     const sub = doc.subResources.find((s) => s.id === effective.id);
     readonlyLabel = sub ? sub.type : `SubResource(${effective.id})`;

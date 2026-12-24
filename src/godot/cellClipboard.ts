@@ -17,6 +17,7 @@ import {
   getEffectiveDictEntries,
   upsertFlattenedDictEntry,
 } from "./typedDictOps";
+import { t } from "../i18n";
 import {
   GdEnumOption,
   GdFieldDef,
@@ -417,13 +418,13 @@ export function checkCellPasteCompatibility(
   if (src.isDictEntry && !targetIsDictEntry) {
     return {
       compatible: false,
-      reason: "单条字典键值对仅可粘贴到按条平铺的字典槽位",
+      reason: t("clipboard.dictEntryOnlyToSlot"),
     };
   }
   if (!src.isDictEntry && targetIsDictEntry) {
     return {
       compatible: false,
-      reason: "无法将该单元格粘贴到字典条目槽位",
+      reason: t("clipboard.cannotPasteToDictSlot"),
     };
   }
 
@@ -435,7 +436,10 @@ export function checkCellPasteCompatibility(
       }
       return {
         compatible: false,
-        reason: `字典类型不匹配（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.dictTypeMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
 
@@ -456,7 +460,10 @@ export function checkCellPasteCompatibility(
 
     return {
       compatible: false,
-      reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      reason: t("clipboard.typeMismatch", {
+        src: src.rawType,
+        target: targetField.rawType,
+      }),
     };
   }
 
@@ -470,13 +477,19 @@ export function checkCellPasteCompatibility(
     if (src.fieldKind !== "enum" || targetKind !== "enum") {
       return {
         compatible: false,
-        reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.typeMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     if (!isSameEnumType(src, targetField)) {
       return {
         compatible: false,
-        reason: `枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.enumMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     return { compatible: true };
@@ -486,13 +499,16 @@ export function checkCellPasteCompatibility(
     if (src.fieldKind !== "flags" || targetKind !== "flags") {
       return {
         compatible: false,
-        reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.typeMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     if (!isSameEnumType(src, targetField)) {
       return {
         compatible: false,
-        reason: `位标志类型不一致，无法粘贴`,
+        reason: t("clipboard.flagsMismatch"),
       };
     }
     return { compatible: true };
@@ -503,7 +519,10 @@ export function checkCellPasteCompatibility(
     if (src.fieldKind !== "array" || targetKind !== "array") {
       return {
         compatible: false,
-        reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.typeMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
 
@@ -515,7 +534,10 @@ export function checkCellPasteCompatibility(
     if (src.elementKind !== targetField.elementKind) {
       return {
         compatible: false,
-        reason: `数组元素类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.arrayElemMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
 
@@ -523,7 +545,10 @@ export function checkCellPasteCompatibility(
       if (!isSameEnumType(src, targetField)) {
         return {
           compatible: false,
-          reason: `数组枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.arrayEnumMismatch", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
       return { compatible: true };
@@ -540,7 +565,10 @@ export function checkCellPasteCompatibility(
         if (!allOk) {
           return {
             compatible: false,
-            reason: `数组资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+            reason: t("clipboard.arrayResourceIncompatible", {
+              src: src.rawType,
+              target: targetField.rawType,
+            }),
           };
         }
         return { compatible: true };
@@ -555,7 +583,10 @@ export function checkCellPasteCompatibility(
       ) {
         return {
           compatible: false,
-          reason: `数组资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.arrayResourceIncompatible", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
       return { compatible: true };
@@ -569,7 +600,10 @@ export function checkCellPasteCompatibility(
     if (src.fieldKind !== "dictionary" || targetKind !== "dictionary") {
       return {
         compatible: false,
-        reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.typeMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
 
@@ -577,14 +611,20 @@ export function checkCellPasteCompatibility(
     if (src.keyKind !== targetField.keyKind) {
       return {
         compatible: false,
-        reason: `字典键类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.dictKeyMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     if (src.keyKind === "enum") {
       if (!src.keyEnumRef || src.keyEnumRef !== targetField.keyEnumRef) {
         return {
           compatible: false,
-          reason: `字典键枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.dictKeyEnumMismatch", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
     } else if (src.keyKind === "sub_resource" || src.keyKind === "ext_resource") {
@@ -596,7 +636,10 @@ export function checkCellPasteCompatibility(
         if (!allOk) {
           return {
             compatible: false,
-            reason: `字典键资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+            reason: t("clipboard.dictKeyResourceIncompatible", {
+              src: src.rawType,
+              target: targetField.rawType,
+            }),
           };
         }
       } else if (
@@ -608,7 +651,10 @@ export function checkCellPasteCompatibility(
       ) {
         return {
           compatible: false,
-          reason: `字典键资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.dictKeyResourceIncompatible", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
     }
@@ -619,14 +665,20 @@ export function checkCellPasteCompatibility(
     if (!promoteDictValueIntToFloat && src.valueKind !== targetField.valueKind) {
       return {
         compatible: false,
-        reason: `字典值类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.dictValMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     if (src.valueKind === "enum") {
       if (!src.valueEnumRef || src.valueEnumRef !== targetField.valueEnumRef) {
         return {
           compatible: false,
-          reason: `字典值枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.dictValEnumMismatch", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
     } else if (
@@ -640,7 +692,10 @@ export function checkCellPasteCompatibility(
         if (!allOk) {
           return {
             compatible: false,
-            reason: `字典值资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+            reason: t("clipboard.dictValResourceIncompatible", {
+              src: src.rawType,
+              target: targetField.rawType,
+            }),
           };
         }
       } else if (
@@ -652,7 +707,10 @@ export function checkCellPasteCompatibility(
       ) {
         return {
           compatible: false,
-          reason: `字典值资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          reason: t("clipboard.dictValResourceIncompatible", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
         };
       }
     } else if (
@@ -662,7 +720,10 @@ export function checkCellPasteCompatibility(
     ) {
       return {
         compatible: false,
-        reason: `字典值类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.dictValMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
 
@@ -686,7 +747,10 @@ export function checkCellPasteCompatibility(
     ) {
       return {
         compatible: false,
-        reason: `资源类型不兼容，无法粘贴（${candidateClasses[0]} → ${targetField.resourceType ?? targetField.rawType}）`,
+        reason: t("clipboard.resourceIncompatible", {
+          src: candidateClasses[0],
+          target: targetField.resourceType ?? targetField.rawType,
+        }),
       };
     }
     return { compatible: true };
@@ -697,7 +761,10 @@ export function checkCellPasteCompatibility(
     if (!isResourceTypeCompatible(candidate, targetField.resourceType, index)) {
       return {
         compatible: false,
-        reason: `外部资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        reason: t("clipboard.extResourceIncompatible", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
       };
     }
     return { compatible: true };
@@ -714,7 +781,10 @@ export function checkCellPasteCompatibility(
     }
     return {
       compatible: false,
-      reason: `资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      reason: t("clipboard.resourceIncompatible", {
+        src: src.rawType,
+        target: targetField.rawType,
+      }),
     };
   }
 
@@ -725,7 +795,10 @@ export function checkCellPasteCompatibility(
 
   return {
     compatible: false,
-    reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+    reason: t("clipboard.typeMismatch", {
+      src: src.rawType,
+      target: targetField.rawType,
+    }),
   };
 }
 
@@ -930,7 +1003,7 @@ function applyEntryIntoDraftDoc(
       ) {
         return {
           ok: false,
-          reason: "该 SubResource 类型不可直接实例化，请从分组标题格创建",
+          reason: t("grid.toast.abstractSub"),
         };
       }
       needCreateParentSub = true;
@@ -962,7 +1035,7 @@ function applyEntryIntoDraftDoc(
       (importedVal.kind !== "dict" && importedVal.kind !== "typed_dict") ||
       importedVal.entries.length === 0
     ) {
-      return { ok: false, reason: "剪贴板字典条目数据无效" };
+      return { ok: false, reason: t("clipboard.invalidDictEntryData") };
     }
     const pair = importedVal.entries[0];
     const finalVal =
@@ -1018,7 +1091,7 @@ function applyEntryIntoDraftDoc(
 
     const sub = draft.subResources.find((s) => s.id === subId);
     if (!sub) {
-      return { ok: false, reason: "无法定位目标子资源" };
+      return { ok: false, reason: t("clipboard.subResourceNotFound") };
     }
     setPropertyInList(sub.properties, targetField.name, importedVal);
     return { ok: true, dirtyFieldName: parentName };
@@ -1053,7 +1126,7 @@ export function pasteCellFromClipboard(
   if (!compat.compatible) {
     return {
       ok: false,
-      reason: compat.reason ?? "类型不匹配，无法粘贴",
+      reason: compat.reason ?? t("grid.toast.pasteTypeMismatch"),
     };
   }
 
@@ -1073,7 +1146,7 @@ export function pasteCellFromClipboard(
   if (!applied.ok || !applied.dirtyFieldName) {
     return {
       ok: false,
-      reason: applied.reason ?? "粘贴失败",
+      reason: applied.reason ?? t("clipboard.pasteFailed"),
     };
   }
 
@@ -1122,7 +1195,7 @@ export function executeBatchPaste(
     if (!compat.compatible) {
       skippedCount++;
       if (!firstErrorReason) {
-        firstErrorReason = compat.reason ?? "类型不匹配，无法粘贴";
+        firstErrorReason = compat.reason ?? t("grid.toast.pasteTypeMismatch");
       }
       continue;
     }
@@ -1148,7 +1221,7 @@ export function executeBatchPaste(
     if (!applied.ok || !applied.dirtyFieldName) {
       skippedCount++;
       if (!firstErrorReason) {
-        firstErrorReason = applied.reason ?? "粘贴失败";
+        firstErrorReason = applied.reason ?? t("clipboard.pasteFailed");
       }
       continue;
     }

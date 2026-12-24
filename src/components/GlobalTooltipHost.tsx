@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { computeTooltipPosition } from "../utils/tooltipAttrs";
+import { useI18n } from "../i18n";
 
 const TOOLTIP_DELAY_MS = 270;
 const TRIGGER_SELECTOR = "[data-tooltip], [data-tooltip-kind]";
@@ -135,6 +136,7 @@ function readTooltipPayload(trigger: HTMLElement): TooltipPayload | null {
  * Mount once at application root. Zero per-cell listeners or layout wrapper DOM.
  */
 export const GlobalTooltipHost: React.FC = () => {
+  const { t } = useI18n();
   const [active, setActive] = useState<ActiveTooltip | null>(null);
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(
     null
@@ -302,7 +304,7 @@ export const GlobalTooltipHost: React.FC = () => {
           ))}
           {payload.total > payload.rows.length && (
             <div className="text-[10.5px] text-[#71717a] pt-0.5 border-t border-[#2d2d35] mt-0.5">
-              … 共 {payload.total} 项
+              {t("tooltip.dictMore", { total: payload.total })}
             </div>
           )}
         </div>
@@ -344,14 +346,14 @@ export const GlobalTooltipHost: React.FC = () => {
                         : "text-[#63636e] italic"
                     }`}
                   >
-                    {val || "(未翻译)"}
+                    {val || t("tooltip.untranslated")}
                   </span>
                 </div>
               );
             })}
             {payload.totalLocales > payload.rows.length && (
               <div className="text-[10px] text-[#71717a] pt-0.5 border-t border-[#2d2d35] mt-0.5">
-                … 共 {payload.totalLocales} 种语言
+                {t("tooltip.locMore", { total: payload.totalLocales })}
               </div>
             )}
           </div>

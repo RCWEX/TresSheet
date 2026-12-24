@@ -5,6 +5,7 @@ import { isSubclassOrSame } from "../godot/gdParser";
 import { pickDirectoryDialog } from "../services/tauriApi";
 import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 import { SheetConfig } from "../types/workspace";
+import { useI18n } from "../i18n";
 
 interface AddSheetModalProps {
   projectRoot: string;
@@ -23,6 +24,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
   onSave,
   onClose,
 }) => {
+  const { t, tPlural } = useI18n();
   const [classQuery, setClassQuery] = useState("");
   const [selectedClass, setSelectedClass] = useState(
     initialSheet?.className ?? ""
@@ -140,7 +142,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
 
   const handleBrowseFolder = async () => {
     const picked = await pickDirectoryDialog(
-      "选择该表对应的 .tres 扫描目录",
+      t("modal.addSheet.pickDirTitle"),
       projectRoot
     );
     if (!picked) return;
@@ -178,7 +180,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
       >
         <div className="px-5 py-3 border-b border-[#303036] bg-[#242428] flex items-center justify-between">
           <h3 className="text-sm font-semibold text-[#e4e4e7]">
-            {initialSheet ? "编辑配表映射" : "新建配表映射"}
+            {initialSheet ? t("modal.addSheet.editTitle") : t("modal.addSheet.newTitle")}
           </h3>
           <button
             type="button"
@@ -206,7 +208,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
           >
             <div className="flex items-center justify-between">
               <label className="text-xs font-medium text-[#d4d4d8]">
-                Resource 类
+                {t("modal.addSheet.resourceClass")}
               </label>
               {selectedClass && (
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#272a34] text-[#c5d4f5] border border-[#5c85d6]/40">
@@ -220,7 +222,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
               <input
                 value={classQuery}
                 onChange={(e) => setClassQuery(e.target.value)}
-                placeholder="搜索类名或脚本路径（如 BuildingData, UnitTypeData）…"
+                placeholder={t("modal.addSheet.searchClassPlaceholder")}
                 className="w-full bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left"
               />
             </div>
@@ -229,8 +231,8 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
               {resourceClasses.length === 0 ? (
                 <div className="px-3 py-3 text-center text-xs text-[#71717a] select-none">
                   {allResourceClasses.length === 0
-                    ? "未扫描到继承 Resource 且声明了 class_name 的脚本"
-                    : "未找到匹配的 Resource 类，请从扫描列表中点选"}
+                    ? t("modal.addSheet.noResourceScripts")
+                    : t("modal.addSheet.noMatchingClass")}
                 </div>
               ) : (
                 resourceClasses.map(({ cls, tresCount }) => {
@@ -264,7 +266,13 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono tabular-nums text-[#8a8a96]">
-                        <span>{cls.allFields.length} 字段</span>
+                        <span>
+                          {tPlural(
+                            cls.allFields.length,
+                            "modal.addSheet.fieldCountOne",
+                            "modal.addSheet.fieldCount"
+                          )}
+                        </span>
                         {tresCount > 0 && (
                           <span className="text-[#a8c0ee]">{tresCount} .tres</span>
                         )}
@@ -279,7 +287,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
           {/* 2. Scan Dir */}
           <div className="flex flex-col gap-1.5">
             <label className="text-xs font-medium text-[#d4d4d8]">
-              扫描目录
+              {t("modal.addSheet.scanDir")}
             </label>
             <div className="flex items-center gap-2">
               <div className="flex-1 flex items-center h-8 bg-[#2a2a2f] border border-[#36363e] rounded overflow-hidden focus-within:border-[#5c85d6]">
@@ -291,7 +299,7 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
                   list="project-subdirs-list"
                   value={dirRelPath}
                   onChange={(e) => setDirRelPath(e.target.value)}
-                  placeholder="如 data/buildings"
+                  placeholder={t("modal.addSheet.scanDirPlaceholder")}
                   className="flex-1 bg-transparent px-2.5 text-xs font-mono text-[#e4e4e7] text-left"
                 />
                 <datalist id="project-subdirs-list">
@@ -303,10 +311,10 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
               <button
                 type="button"
                 onClick={handleBrowseFolder}
-                className="h-8 px-2.5 rounded bg-[#2a2a2f] hover:bg-[#32323a] border border-[#383842] text-xs text-[#d4d4d8] flex items-center gap-1 shrink-0"
+                className="h-8 px-2.5 rounded bg-[#2a2a2f] hover:bg-[#32323a] border border-[#383842] text-xs text-[#d4d4d8] flex items-center gap-1 shrink-0 whitespace-nowrap"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
-                浏览
+                {t("modal.addSheet.browse")}
               </button>
             </div>
           </div>
@@ -314,14 +322,14 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
           {/* 3. Sheet Name */}
           <div className="flex flex-col gap-1.5">
             <label className="text-xs font-medium text-[#d4d4d8]">
-              显示名称
+              {t("modal.addSheet.displayName")}
             </label>
             <div className="flex items-center h-8 bg-[#2a2a2f] border border-[#36363e] rounded px-2.5 gap-1.5 focus-within:border-[#5c85d6] transition-colors">
               <input
                 ref={sheetNameInputRef}
                 value={sheetName}
                 onChange={(e) => setSheetName(e.target.value)}
-                placeholder={selectedClass || "请先选择 Resource 类"}
+                placeholder={selectedClass || t("modal.addSheet.selectClassFirst")}
                 className="flex-1 min-w-0 bg-transparent text-xs text-[#e4e4e7] placeholder-[#71717a] text-left outline-none"
               />
               {sheetName && (
@@ -331,8 +339,8 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
                     setSheetName("");
                     sheetNameInputRef.current?.focus();
                   }}
-                  data-tooltip="清空"
-                  aria-label="清空显示名称"
+                  data-tooltip={t("common.clear")}
+                  aria-label={t("modal.addSheet.clearDisplayName")}
                   className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#35353d] shrink-0 transition-colors"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -346,16 +354,16 @@ export const AddSheetModal: React.FC<AddSheetModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-3.5 py-1.5 rounded bg-[#2a2a2f] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8]"
+            className="px-3.5 py-1.5 rounded bg-[#2a2a2f] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8] whitespace-nowrap"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
             disabled={!selectedClass}
-            className="px-4 py-1.5 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white disabled:opacity-40"
+            className="px-4 py-1.5 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white disabled:opacity-40 whitespace-nowrap"
           >
-            {initialSheet ? "保存配置" : "添加配表"}
+            {initialSheet ? t("modal.addSheet.saveConfig") : t("modal.addSheet.addSheet")}
           </button>
         </div>
       </form>

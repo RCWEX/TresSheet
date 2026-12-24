@@ -18,6 +18,7 @@ import {
   LoadedLocalizationCsv,
   LoadedTresRow,
 } from "../types/workspace";
+import { useI18n } from "../i18n";
 
 export interface BatchSaveFilePayload {
   kind: "tres" | "csv";
@@ -45,6 +46,7 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
   onConfirmSave,
   onNotify,
 }) => {
+  const { t } = useI18n();
   const [selectedPath, setSelectedPath] = useState<string>(
     dirtyRows[0]?.resPath ?? dirtyCsvs[0]?.resPath ?? ""
   );
@@ -132,10 +134,10 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedPath(resPath);
-      onNotify(kind === "csv" ? "已复制 .csv 完整文本" : "已复制 .tres 完整文本");
+      onNotify(kind === "csv" ? t("modal.diff.copiedCsv") : t("modal.diff.copiedTres"));
       setTimeout(() => setCopiedPath(null), 1600);
     } catch {
-      onNotify("复制失败：请检查剪贴板权限");
+      onNotify(t("modal.diff.copyFailed"));
     }
   };
 
@@ -163,7 +165,7 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
         {/* Header */}
         <div className="px-5 py-3 border-b border-[#303036] bg-[#242428] flex items-center justify-between">
           <h2 className="text-sm font-semibold text-[#e4e4e7]">
-            预览改动 ({fileDiffs.length})
+            {t("modal.diff.title", { count: fileDiffs.length })}
           </h2>
           <button
             type="button"
@@ -179,7 +181,11 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
           <div className="px-5 py-2 bg-[#2c251c] border-b border-[#5e4a2d] flex items-center gap-2.5 text-xs text-[#e3c28d]">
             <AlertTriangle className="w-4 h-4 text-[#d99b43] shrink-0" />
             <div className="flex-1">
-              检测到 <span className="font-semibold">{conflicts.length}</span> 个文件在磁盘上已被外部程序修改，可先复制全文手动合并或点击右下角「强制覆盖写入」。
+              {t("modal.diff.conflictBannerBefore")}{" "}
+              <span className="font-semibold">{conflicts.length}</span>{" "}
+              {conflicts.length === 1
+                ? t("modal.diff.conflictBannerAfterOne")
+                : t("modal.diff.conflictBannerAfter")}
             </div>
           </div>
         )}
@@ -222,7 +228,7 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
                       </span>
                     )}
                     {hasConflict && (
-                      <span data-tooltip="磁盘文件存在外部修改冲突" className="shrink-0">
+                      <span data-tooltip={t("modal.diff.conflictTooltip")} className="shrink-0">
                         <AlertTriangle className="w-3.5 h-3.5 text-[#d99b43]" />
                       </span>
                     )}
@@ -263,14 +269,14 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
                     {copiedPath === active.resPath ? (
                       <>
                         <Check className="w-3.5 h-3.5 text-[#6ba587]" />
-                        已复制
+                        {t("common.copied")}
                       </>
                     ) : (
                       <>
                         <ClipboardCopy className="w-3.5 h-3.5" />
                         {active.kind === "csv"
-                          ? "复制该 .csv 全文"
-                          : "复制该 .tres 全文"}
+                          ? t("modal.diff.copyFullCsv")
+                          : t("modal.diff.copyFullTres")}
                       </>
                     )}
                   </button>
@@ -308,7 +314,7 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
               </>
             ) : (
               <div className="flex-1 flex items-center justify-center text-[#71717a] text-xs">
-                没有可预览的改动
+                {t("modal.diff.empty")}
               </div>
             )}
           </div>
@@ -320,29 +326,31 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
               type="button"
               onClick={onClose}
               disabled={saving}
-              className="px-3.5 py-1.5 rounded bg-[#2a2a2f] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8]"
+              className="px-3.5 py-1.5 rounded bg-[#2a2a2f] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8] whitespace-nowrap"
             >
-              取消
+              {t("common.cancel")}
             </button>
             {conflicts.length > 0 ? (
               <button
                 type="button"
                 disabled={saving}
                 onClick={() => handleSave(true)}
-                className="px-3.5 py-1.5 rounded bg-[#b88235] hover:bg-[#c99040] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50"
+                className="px-3.5 py-1.5 rounded bg-[#b88235] hover:bg-[#c99040] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
-                {saving ? "写入中…" : "忽略冲突，强制覆盖写入"}
+                {saving ? t("modal.diff.writing") : t("modal.diff.forceOverwrite")}
               </button>
             ) : (
               <button
                 type="button"
                 disabled={saving || fileDiffs.length === 0}
                 onClick={() => handleSave(false)}
-                className="px-3.5 py-1.5 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50"
+                className="px-3.5 py-1.5 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
               >
                 <Save className="w-3.5 h-3.5" />
-                {saving ? "保存中…" : `保存 (${fileDiffs.length})`}
+                {saving
+                  ? t("common.saving")
+                  : t("modal.diff.saveCount", { count: fileDiffs.length })}
               </button>
             )}
         </div>

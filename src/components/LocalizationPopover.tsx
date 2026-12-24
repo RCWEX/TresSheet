@@ -8,6 +8,7 @@ import {
   CoalescedEditFinishMode,
 } from "../utils/editHistory";
 import { computeAnchoredPopoverLayout } from "../utils/pickerLayout";
+import { useI18n } from "../i18n";
 
 export interface LocalizationPopoverAnchorRect {
   top: number;
@@ -62,6 +63,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
   onClose,
   onNotify,
 }) => {
+  const { t } = useI18n();
   const popRef = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
 
@@ -188,10 +190,10 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
     try {
       await navigator.clipboard.writeText(target.rawKey);
       setCopied(true);
-      onNotify?.(`已复制 Key：${target.rawKey}`);
+      onNotify?.(t("loc.copiedKey", { key: target.rawKey }));
       window.setTimeout(() => setCopied(false), 1400);
     } catch {
-      onNotify?.("复制 Key 失败");
+      onNotify?.(t("loc.copyKeyFailed"));
     }
   };
 
@@ -218,7 +220,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
     <div
       ref={popRef}
       role="dialog"
-      aria-label="本地化译文"
+      aria-label={t("loc.dialogLabel")}
       data-popover-open="true"
       style={{
         top: pos.top,
@@ -245,8 +247,8 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
             <button
               type="button"
               onClick={handleCopyKey}
-              data-tooltip="复制原始 Key"
-              aria-label="复制原始 Key"
+              data-tooltip={t("loc.copyRawKey")}
+              aria-label={t("loc.copyRawKey")}
               className="p-0.5 rounded text-[#8a8a96] hover:text-[#f4f4f5] hover:bg-[#32323a] shrink-0 transition-colors"
             >
               {copied ? (
@@ -256,15 +258,15 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
               )}
             </button>
             {!entry && (
-              <span className="px-1.5 py-[1px] rounded bg-[#2c2720] border border-[#5a4a2e] text-[10px] text-[#d9b372] shrink-0">
-                未录入
+              <span className="px-1.5 py-[1px] rounded bg-[#2c2720] border border-[#5a4a2e] text-[10px] text-[#d9b372] shrink-0 whitespace-nowrap">
+                {t("loc.notAdded")}
               </span>
             )}
           </div>
           <div className="text-[10.5px] font-mono text-[#71717a] truncate pl-5">
             {entry
               ? entry.csvResPath.replace(/^res:\/\//, "")
-              : "当前 Key 尚未录入本地化 CSV"}
+              : t("loc.notAddedHint")}
           </div>
         </div>
         <button
@@ -273,7 +275,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
             finalizeActiveSession();
             onClose();
           }}
-          aria-label="关闭"
+          aria-label={t("common.close")}
           className="p-1 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#32323a] shrink-0 transition-colors"
         >
           <X className="w-3.5 h-3.5" />
@@ -338,14 +340,14 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                     </span>
                     {isLocDirty && (
                       <span
-                        data-tooltip="存在未保存修改"
+                        data-tooltip={t("loc.unsavedChanges")}
                         className="w-1.5 h-1.5 rounded-full bg-[#d99b43]"
                       />
                     )}
                   </div>
                   {!val && (
                     <span className="text-[10px] text-[#63636e] italic">
-                      未翻译
+                      {t("loc.untranslated")}
                     </span>
                   )}
                 </div>
@@ -354,7 +356,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                     value={val}
                     rows={Math.min(5, Math.max(2, val.split(/\r?\n/).length))}
                     autoFocus={isActive}
-                    placeholder={`输入 ${loc} 译文…`}
+                    placeholder={t("loc.enterTranslationPlaceholder", { locale: loc })}
                     onFocus={handleFocus}
                     onBlur={handleBlur}
                     onChange={(e) => handleChange(e.target.value)}
@@ -365,7 +367,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                     type="text"
                     value={val}
                     autoFocus={isActive}
-                    placeholder={`输入 ${loc} 译文…`}
+                    placeholder={t("loc.enterTranslationPlaceholder", { locale: loc })}
                     onFocus={handleFocus}
                     onBlur={handleBlur}
                     onChange={(e) => handleChange(e.target.value)}
@@ -381,7 +383,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
           <div className="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col gap-2.5 ts-thin-scrollbar">
             {/* Target CSV picker */}
             <div className="flex flex-col gap-1">
-              <span className="text-[11px] text-[#a1a1aa]">目标本地化 CSV</span>
+              <span className="text-[11px] text-[#a1a1aa]">{t("loc.targetCsv")}</span>
               {csvList.length > 1 ? (
                 <select
                   value={selectedCsvObj?.resPath ?? ""}
@@ -400,7 +402,7 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                 </select>
               ) : (
                 <div className="h-7 px-2 rounded bg-[#24242a] border border-[#303038] flex items-center text-xs font-mono text-[#c4c4cc] truncate">
-                  {selectedCsvObj?.resPath.replace(/^res:\/\//, "") ?? "无可用 CSV"}
+                  {selectedCsvObj?.resPath.replace(/^res:\/\//, "") ?? t("loc.noCsvAvailable")}
                 </div>
               )}
             </div>
@@ -433,7 +435,9 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                           value={val}
                           rows={2}
                           autoFocus={shouldAutoFocus}
-                          placeholder={`输入 ${col.locale} 初始译文（可留空）…`}
+                          placeholder={t("loc.enterInitialTranslationPlaceholder", {
+                            locale: col.locale,
+                          })}
                           onChange={(e) =>
                             setNewDrafts((prev) => ({
                               ...prev,
@@ -447,7 +451,9 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
                           type="text"
                           value={val}
                           autoFocus={shouldAutoFocus}
-                          placeholder={`输入 ${col.locale} 初始译文（可留空）…`}
+                          placeholder={t("loc.enterInitialTranslationPlaceholder", {
+                            locale: col.locale,
+                          })}
                           onChange={(e) =>
                             setNewDrafts((prev) => ({
                               ...prev,
@@ -475,18 +481,18 @@ export const LocalizationPopover: React.FC<LocalizationPopoverProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="h-7 px-2.5 rounded bg-[#2a2a30] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8] transition-colors"
+              className="h-7 px-2.5 rounded bg-[#2a2a30] border border-[#383842] hover:bg-[#32323a] text-xs text-[#d4d4d8] transition-colors whitespace-nowrap"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="button"
               disabled={!selectedCsvObj}
               onClick={handleSubmitNewRow}
-              className="h-7 px-3 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-1 disabled:opacity-40 transition-colors"
+              className="h-7 px-3 rounded bg-[#5c85d6] hover:bg-[#6b91dd] text-xs font-medium text-white flex items-center gap-1 disabled:opacity-40 transition-colors whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
-              录入到 CSV
+              {t("loc.addToCsv")}
             </button>
           </div>
         </>

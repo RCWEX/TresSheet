@@ -49,6 +49,7 @@ import {
 } from "../utils/pickerLayout";
 import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
+import { useI18n } from "../i18n";
 import {
   CellEditor,
   CellEditRequest,
@@ -217,6 +218,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   onCommitKey,
   onCommitKeyWithDraft,
 }) => {
+  const { t } = useI18n();
   const keyKind = field.keyKind;
   const [dupError, setDupError] = useState<string | null>(null);
   const hCls = compact ? controlH : "h-7";
@@ -419,8 +421,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         <div
           data-tooltip={
             otherUsed
-              ? `${curBool ? "true" : "false"}（另一布尔值已存在）`
-              : `${curBool ? "true" : "false"}（点击切换）`
+              ? t("dict.boolOtherExistsTooltip", { val: curBool ? "true" : "false" })
+              : t("dict.boolClickToggleTooltip", { val: curBool ? "true" : "false" })
           }
           onClick={(e) => {
             e.stopPropagation();
@@ -452,7 +454,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       <button
         type="button"
         disabled={otherUsed}
-        data-tooltip={otherUsed ? "另一布尔值已存在" : "点击切换 true / false"}
+        data-tooltip={otherUsed ? t("dict.boolOtherExists") : t("dict.boolToggleHint")}
         onMouseDown={handleDeferMouseDown}
         onClick={(e) => {
           e.stopPropagation();
@@ -467,7 +469,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         }`}
       >
         <span className="truncate">{curBool ? "true" : "false"}</span>
-        {otherUsed && <span className="text-[10px] text-[#63636e]">唯一</span>}
+        {otherUsed && <span className="text-[10px] text-[#63636e] shrink-0">{t("dict.uniqueBadge")}</span>}
       </button>
     );
   }
@@ -490,7 +492,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       }
       const candidate = makeKey(nextStr);
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-        setDupError("键已存在，不能重复");
+        setDupError(t("dict.dupKeyError"));
         return;
       }
       setDupError(null);
@@ -504,7 +506,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       setIsFilteringByInput(false);
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
         setTextDraft(chosen);
-        setDupError("键已存在，不能重复");
+        setDupError(t("dict.dupKeyError"));
         return;
       }
       setTextDraft(chosen);
@@ -529,7 +531,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           data-dict-key-input="true"
           data-draft-clean={isTextDraftClean ? "true" : undefined}
           value={textDraft}
-          placeholder={keyKind === "StringName" ? '&"key"' : "键名…"}
+          placeholder={keyKind === "StringName" ? '&"key"' : t("dict.keyPlaceholder")}
           data-tooltip={dupError || undefined}
           onMouseDown={handleDeferMouseDown}
           onClick={(e) => e.stopPropagation()}
@@ -761,7 +763,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         ? { kind: "float", value: parsed }
         : { kind: "int", value: parsed };
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-        setDupError("键已存在，不能重复");
+        setDupError(t("dict.dupKeyError"));
         if (commitNow) {
           setTextDraft(formatTextKey(currentKey));
           setDupError(null);
@@ -811,7 +813,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
                 ? { kind: "float", value: parsed }
                 : { kind: "int", value: parsed };
               if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-                setDupError("键已存在，不能重复");
+                setDupError(t("dict.dupKeyError"));
               } else {
                 setDupError(null);
               }
@@ -924,7 +926,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
                 value: resPath ?? "",
               };
               if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-                setDupError("键已存在，不能重复");
+                setDupError(t("dict.dupKeyError"));
                 return;
               }
               setDupError(null);
@@ -952,7 +954,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         : { className: `SubResource(${currentKey.id})`, summary: "" };
       return (
         <div
-          data-tooltip={`已有内联子资源键：${info.className}`}
+          data-tooltip={t("dict.inlineSubKeyTooltip", { className: info.className })}
           className={`w-full ${hCls} px-1.5 rounded bg-[#232328] border border-[#32323a] ${fCls} text-[#a1a1aa] flex items-center truncate select-none`}
         >
           <span className="truncate">
@@ -985,8 +987,10 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             fontCls={fCls}
             placeholder={
               compact
-                ? `${field.keyResourceType ?? "资源"}…`
-                : `选择 ${field.keyResourceType ?? "资源"} 键…`
+                ? `${field.keyResourceType ?? t("dict.resourceFallback")}…`
+                : t("dict.selectKeyPlaceholder", {
+                    type: field.keyResourceType ?? t("dict.resourceFallback"),
+                  })
             }
             leadingIndicator={keyKind === "sub_resource" ? "dot" : "icon"}
             ownerPopoverId={ownerPopoverId}
@@ -996,7 +1000,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               if (!resPath) {
                 const nullKey: TresValue = { kind: "null" };
                 if (hasDuplicateDictKey(entries, rowIdx, nullKey, doc)) {
-                  setDupError("已存在空键，不能重复");
+                  setDupError(t("dict.dupEmptyKeyError"));
                   return;
                 }
                 setDupError(null);
@@ -1005,7 +1009,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
               }
               // Pre-check res:// path uniqueness BEFORE registering ext_resource in draftDoc!
               if (hasDuplicateExtResourceDictKey(entries, rowIdx, resPath, doc)) {
-                setDupError("该资源键已存在，不能重复");
+                setDupError(t("dict.dupResourceKeyError"));
                 return;
               }
               setDupError(null);
@@ -1045,7 +1049,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         ? { kind: "vector2i", x: nx, y: ny }
         : { kind: "vector2", x: nx, y: ny };
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-        setDupError("键已存在，不能重复");
+        setDupError(t("dict.dupKeyError"));
         return;
       }
       setDupError(null);
@@ -1118,7 +1122,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     const commitCol = (r: number, g: number, b: number, a: number) => {
       const candidate: TresValue = { kind: "color", r, g, b, a };
       if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) {
-        setDupError("键已存在，不能重复");
+        setDupError(t("dict.dupKeyError"));
         return;
       }
       setDupError(null);
@@ -1505,6 +1509,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
   autoOpenOnMount = false,
   onOpenChange,
 }) => {
+  const { t, tPlural } = useI18n();
   const usesDrawer = isDrawerDictField(field);
   const popoverId = useId();
   const [open, setOpen] = useState(Boolean(autoOpenOnMount && !usesDrawer));
@@ -1780,9 +1785,9 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
         tabIndex={-1}
         data-no-cell-select="true"
         data-tooltip={
-          usesDrawer ? "在右侧抽屉编辑字典" : "编辑字典键值对"
+          usesDrawer ? t("dict.editInDrawer") : t("dict.editEntries")
         }
-        aria-label={usesDrawer ? "在右侧抽屉编辑字典" : "编辑字典键值对"}
+        aria-label={usesDrawer ? t("dict.editInDrawer") : t("dict.editEntries")}
         onClick={(e) => {
           e.stopPropagation();
           e.currentTarget.blur();
@@ -1845,7 +1850,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
             {/* Key-Value Entries List */}
             {entries.length === 0 ? (
               <div className="py-3 text-center text-xs text-[#71717a] font-mono">
-                {"{}"}（空字典）
+                {"{}"} {t("drawer.emptyDict")}
               </div>
             ) : (
               <div className="min-h-0 max-h-64 overflow-y-auto flex flex-col gap-1.5 pr-0.5 ts-thin-scrollbar">
@@ -1927,7 +1932,7 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
 
                     <button
                       type="button"
-                      data-tooltip="删除键值对"
+                      data-tooltip={t("drawer.deleteEntry")}
                       onClick={() => {
                         const next = entries
                           .filter((_, i) => i !== idx)
@@ -1964,19 +1969,23 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
                 <Plus className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">
                   {canAddEntry
-                    ? "添加键值对"
-                    : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
+                    ? t("drawer.addEntry")
+                    : nextKeyCandidate.exhaustedReason ?? t("common.cannotAddMore")}
                 </span>
               </button>
               {field.keyKind === "enum" && missingEnumOpts.length > 0 && (
                 <button
                   type="button"
-                  data-tooltip={`补齐剩余 ${missingEnumOpts.length} 个枚举键`}
+                  data-tooltip={tPlural(
+                    missingEnumOpts.length,
+                    "drawer.fillMissingEnumTooltipOne",
+                    "drawer.fillMissingEnumTooltip"
+                  )}
                   onClick={handleFillAllEnumKeys}
-                  className="shrink-0 h-7 px-2.5 rounded border border-[#3a3a42] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer"
+                  className="shrink-0 h-7 px-2.5 rounded border border-[#3a3a42] bg-[#24242a] hover:bg-[#2f2f38] text-xs font-medium text-[#b4b4c0] hover:text-[#e4e4e7] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <ListPlus className="w-3.5 h-3.5 shrink-0" />
-                  <span>补齐全部</span>
+                  <span>{t("drawer.fillAll")}</span>
                 </button>
               )}
             </div>
@@ -2050,9 +2059,11 @@ export const FlattenedDictAppendButton: React.FC<
   doc,
   index,
   alwaysVisible = false,
-  tooltip = "新键值对",
+  tooltip,
   onAppendEntry,
 }) => {
+  const { t } = useI18n();
+  const effectiveTooltip = tooltip ?? t("dict.newEntry");
   const nextCandidate = generateNextUniqueDictKey(
     parentDictField,
     entries,
@@ -2073,9 +2084,9 @@ export const FlattenedDictAppendButton: React.FC<
       disabled={!canAdd}
       data-no-cell-select="true"
       data-tooltip={
-        canAdd ? tooltip : nextCandidate.exhaustedReason ?? "无法继续添加"
+        canAdd ? effectiveTooltip : nextCandidate.exhaustedReason ?? t("common.cannotAddMore")
       }
-      aria-label="新键值对"
+      aria-label={t("dict.newEntry")}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => {
         e.stopPropagation();
@@ -2148,6 +2159,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   onOpenEntryDrawer,
   localization,
 }) => {
+  const { t, tPlural } = useI18n();
   const controlH = getEntryCellHeightClass(rowDensity);
   const fontCls = "text-[length:var(--ts-font-size,12px)]";
   const keyContainerRef = useRef<HTMLDivElement>(null);
@@ -2208,7 +2220,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           doc={doc}
           index={index}
           alwaysVisible={isSelected}
-          tooltip="新键值对"
+          tooltip={t("dict.newEntry")}
           onAppendEntry={onAppendEntry}
         />
       </div>
@@ -2256,8 +2268,8 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
             type="button"
             data-tooltip={
               info.summary
-                ? `${info.className} · ${info.summary}\n点击在右侧抽屉编辑`
-                : `${info.className}\n点击在右侧抽屉编辑`
+                ? `${info.className} · ${info.summary}\n${t("dict.clickToEditInDrawer")}`
+                : `${info.className}\n${t("dict.clickToEditInDrawer")}`
             }
             onClick={(e) => {
               e.stopPropagation();
@@ -2301,7 +2313,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           fontCls={fontCls}
           placeholder={
             missingExtPlaceholder ||
-            `${parentDictField.valueResourceType ?? "资源"}…`
+            `${parentDictField.valueResourceType ?? t("dict.resourceFallback")}…`
           }
           leadingIndicator="dot"
           inlineSubResourceChoices={subChoices}
@@ -2364,7 +2376,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
       return (
         <button
           type="button"
-          data-tooltip="点击在右侧抽屉编辑数组"
+          data-tooltip={t("dict.clickToEditArrayInDrawer")}
           onClick={(e) => {
             e.stopPropagation();
             onSelectCell();
@@ -2373,7 +2385,9 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} font-mono text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
         >
           <span className="truncate">
-            {count > 0 ? `[${count} 项]` : "[]"}
+            {count > 0
+              ? `[${tPlural(count, "dict.itemsCountOne", "dict.itemsCount")}]`
+              : "[]"}
           </span>
           <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
         </button>
@@ -2388,7 +2402,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
       return (
         <button
           type="button"
-          data-tooltip="点击在右侧抽屉编辑嵌套字典"
+          data-tooltip={t("dict.clickToEditNestedDictInDrawer")}
           onClick={(e) => {
             e.stopPropagation();
             onSelectCell();
@@ -2397,7 +2411,9 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} font-mono text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
         >
           <span className="truncate">
-            {count > 0 ? `{${count} 项}` : "{}"}
+            {count > 0
+              ? `{${tPlural(count, "dict.itemsCountOne", "dict.itemsCount")}}`
+              : "{}"}
           </span>
           <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
         </button>
@@ -2407,10 +2423,15 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
     // Readonly complex value (e.g. untyped Array / Dictionary / Vector3)
     let label = formatTresValue(entryVal);
     if (entryVal.kind === "array" || entryVal.kind === "typed_array") {
-      label = entryVal.items.length > 0 ? `[${entryVal.items.length} 项]` : "[]";
+      label =
+        entryVal.items.length > 0
+          ? `[${tPlural(entryVal.items.length, "dict.itemsCountOne", "dict.itemsCount")}]`
+          : "[]";
     } else if (entryVal.kind === "dict" || entryVal.kind === "typed_dict") {
       label =
-        entryVal.entries.length > 0 ? `{${entryVal.entries.length} 项}` : "{}";
+        entryVal.entries.length > 0
+          ? `{${tPlural(entryVal.entries.length, "dict.itemsCountOne", "dict.itemsCount")}}`
+          : "{}";
     }
     return (
       <div
