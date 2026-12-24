@@ -8,6 +8,7 @@ import {
   cloneTresDocument,
   resolveRootResourceClass,
 } from "./godot/subResourceOps";
+import { getEffectiveDictEntries } from "./godot/typedDictOps";
 import { computeRowDirtyState } from "./godot/dirtyState";
 import {
   BatchPasteRowUpdate,
@@ -1413,7 +1414,16 @@ export const App: React.FC = () => {
       rowCls.allFields.find((f) => f.name === drawerTarget.fieldName) ??
       activeBaseClass.allFields.find((f) => f.name === drawerTarget.fieldName);
     if (!field) return null;
-    return { row, field };
+    if (drawerTarget.dictEntryIndex !== undefined) {
+      const entries = getEffectiveDictEntries(row.doc, field);
+      if (
+        drawerTarget.dictEntryIndex < 0 ||
+        drawerTarget.dictEntryIndex >= entries.length
+      ) {
+        return null;
+      }
+    }
+    return { row, field, dictEntryIndex: drawerTarget.dictEntryIndex };
   }, [drawerTarget, activeRows, activeBaseClass, index]);
 
   const existingRowPaths = useMemo(
@@ -1839,8 +1849,12 @@ export const App: React.FC = () => {
                 onUpdateRowDoc={handleUpdateRowDoc}
                 onBatchUpdateRowDocs={handleBatchUpdateRowDocs}
                 onFinishCoalescedEdit={handleFinishCoalescedEdit}
-                onOpenSubResourceDrawer={(rowResPath, fieldName) =>
-                  setDrawerTarget({ rowResPath, fieldName })
+                onOpenSubResourceDrawer={(
+                  rowResPath,
+                  fieldName,
+                  dictEntryIndex
+                ) =>
+                  setDrawerTarget({ rowResPath, fieldName, dictEntryIndex })
                 }
                 onSelectNonSubResource={() => setDrawerTarget(null)}
                 onCloneRow={(row) => setCloneSourceRow(row)}
@@ -1863,6 +1877,7 @@ export const App: React.FC = () => {
                           fileName: drawerContext.row.fileName,
                           field: drawerContext.field,
                           doc: drawerContext.row.doc,
+                          dictEntryIndex: drawerContext.dictEntryIndex,
                         }
                       : null
                   }

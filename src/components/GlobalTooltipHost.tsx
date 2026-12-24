@@ -7,7 +7,8 @@ const TRIGGER_SELECTOR = "[data-tooltip], [data-tooltip-kind]";
 
 type TooltipPayload =
   | { kind: "text"; text: string }
-  | { kind: "field"; name: string; rawType: string; doc: string };
+  | { kind: "field"; name: string; rawType: string; doc: string }
+  | { kind: "dict"; rows: [string, string][]; total: number };
 
 interface ActiveTooltip {
   payload: TooltipPayload;
@@ -37,6 +38,35 @@ function readTooltipPayload(trigger: HTMLElement): TooltipPayload | null {
     const doc = trigger.getAttribute("data-tooltip-doc") ?? "";
     if (!name && !rawType && !doc) return null;
     return { kind: "field", name, rawType, doc };
+  }
+  if (kind === "dict") {
+    const rawJson = trigger.getAttribute("data-tooltip-dict");
+    if (!rawJson) return null;
+    try {
+      const parsed = JSON.parse(rawJson) as {
+        rows?: unknown;
+        total?: unknown;
+      };
+      if (!Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
+      const rows: [string, string][] = [];
+      for (const item of parsed.rows) {
+        if (
+          Array.isArray(item) &&
+          typeof item[0] === "string" &&
+          typeof item[1] === "string"
+        ) {
+          rows.push([item[0], item[1]]);
+        }
+      }
+      if (rows.length === 0) return null;
+      const total =
+        typeof parsed.total === "number" && parsed.total >= rows.length
+          ? parsed.total
+          : rows.length;
+      return { kind: "dict", rows, total };
+    } catch {
+      return null;
+    }
   }
 
   const text = trigger.getAttribute("data-tooltip") ?? "";
@@ -177,7 +207,9 @@ export const GlobalTooltipHost: React.FC = () => {
         top: coords ? coords.top : -9999,
         opacity: coords ? 1 : 0,
       }}
-      className="fixed z-[90] pointer-events-none select-none rounded-md border border-[#3a3a44] bg-[#1e1e22] shadow-xl shadow-black/65 px-2.5 py-1.5 text-[11px] leading-snug text-[#e4e4e7] max-w-[320px] transition-opacity duration-100"
+      className={`fixed z-[90] pointer-events-none select-none rounded-md border border-[#3a3a44] bg-[#1e1e22] shadow-xl shadow-black/65 px-2.5 py-1.5 text-[11px] leading-snug text-[#e4e4e7] transition-opacity duration-100 ${
+        payload.kind === "dict" ? "max-w-[360px]" : "max-w-[320px]"
+      }`}
     >
       {payload.kind === "field" ? (
         <div className="flex flex-col gap-1">
@@ -194,6 +226,28 @@ export const GlobalTooltipHost: React.FC = () => {
           {payload.doc && (
             <div className="text-[11px] leading-relaxed text-[#a1a1aa] whitespace-pre-wrap break-words">
               {payload.doc}
+            </div>
+          )}
+        </div>
+      ) : payload.kind === "dict" ? (
+        <div className="flex flex-col gap-0.5 min-w-0 max-w-[340px]">
+          {payload.rows.map(([k, v], idx) => (
+            <div
+              key={idx}
+              className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] leading-snug"
+            >
+              <span className="text-[#a1a1aa] truncate max-w-[140px] shrink-0">
+                {k}
+              </span>
+              <span className="text-[#63636e] shrink-0">:</span>
+              <span className="text-[#e4e4e7] truncate min-w-0 flex-1">
+                {v}
+              </span>
+            </div>
+          ))}
+          {payload.total > payload.rows.length && (
+            <div className="text-[10.5px] text-[#71717a] pt-0.5 border-t border-[#2d2d35] mt-0.5">
+              … 共 {payload.total} 项
             </div>
           )}
         </div>

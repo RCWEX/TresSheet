@@ -57,6 +57,72 @@ export function getDictValueEnumOptions(
 }
 
 /**
+ * Returns true for ANY strongly-typed `Dictionary[K, V]` field.
+ * Untyped `Dictionary` remains `kind === "readonly"` and is excluded.
+ */
+export function isFlattenableDictField(field: GdFieldDef): boolean {
+  return field.kind === "dictionary";
+}
+
+export type DictFlattenMode = "enum" | "entry" | null;
+
+/**
+ * Routes a `Dictionary[K, V]` field to either:
+ * - `"enum"`: Enum-key aligned flattening (`Dictionary[Enum, 12 Simple]`)
+ * - `"entry"`: Entry-by-entry slot flattening (all other `Dictionary[K, V]`)
+ * - `null`: Not a strongly-typed dictionary
+ */
+export function getDictFlattenMode(
+  field: GdFieldDef,
+  index?: GdProjectIndex | null
+): DictFlattenMode {
+  if (field.kind !== "dictionary") return null;
+  if (isFlattenableEnumDictField(field, index)) return "enum";
+  return "entry";
+}
+
+/**
+ * Computes the maximum number of entries across all loaded documents for a flattened `Dictionary[K, V]` field.
+ */
+export function computeFlattenedDictMaxLength(
+  docs: readonly TresDocument[],
+  parentDictField: GdFieldDef
+): number {
+  let maxLen = 0;
+  for (const doc of docs) {
+    const len = getEffectiveDictEntries(doc, parentDictField).length;
+    if (len > maxLen) maxLen = len;
+  }
+  return maxLen;
+}
+
+/**
+ * Synthesizes a `GdFieldDef` representing a 0-based entry slot (`#1`, `#2`, ...)
+ * in Mode B (entry-by-entry) flattened dictionaries.
+ */
+export function createDictEntryFieldDef(
+  dictField: GdFieldDef,
+  slotIndex: number
+): GdFieldDef {
+  return {
+    name: `#${slotIndex + 1}`,
+    rawType: `${dictField.keyRawType ?? "?"} : ${dictField.valueRawType ?? "?"}`,
+    kind: "dictionary",
+    keyKind: dictField.keyKind,
+    keyRawType: dictField.keyRawType,
+    keyEnumRef: dictField.keyEnumRef,
+    keyResourceType: dictField.keyResourceType,
+    valueKind: dictField.valueKind,
+    valueRawType: dictField.valueRawType,
+    valueEnumRef: dictField.valueEnumRef,
+    valueResourceType: dictField.valueResourceType,
+    valueElementKind: dictField.valueElementKind,
+    valueElementRawType: dictField.valueElementRawType,
+    definedIn: dictField.definedIn,
+  };
+}
+
+/**
  * Strictly returns true ONLY when `field` is `Dictionary[Enum, Simple]` where:
  * - `field.kind === "dictionary"`
  * - `field.keyKind === "enum"` and its enum definition has at least 1 member
@@ -575,4 +641,186 @@ export function deleteFlattenedDictEntry(
     draft.subResources = gcAndTopoSortSubResources(draft);
   }
   return true;
+}
+
+function gcDictRemovedValuesIfNeeded(
+  draft: TresDocument,
+  removedValues: readonly TresValue[]
+): void {
+  const removedRefs = new Set<string>();
+  for (const v of removedValues) {
+    collectSubResourceRefsInValue(v, removedRefs);
+  }
+  if (removedRefs.size > 0) {
+    draft.subResources = gcAndTopoSortSubResources(draft);
+  }
+}
+
+export interface AppendFlattenedDictEntryResult {
+  appended: boolean;
+  newIndex: number;
+  exhaustedReason?: string;
+}
+
+/**
+ * Appends a new non-conflicting default key-value entry to `parentDictField` inside a mutable `draft`.
+ */
+export function appendFlattenedDictEntry(
+  draft: TresDocument,
+  parentDictField: GdFieldDef,
+  index?: GdProjectIndex | null
+): AppendFlattenedDictEntryResult {
+  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+  const generated = generateNextUniqueDictKey(
+    parentDictField,
+    curEntries,
+    draft,
+    index
+  );
+  if (!generated.key) {
+    return {
+      appended: false,
+      newIndex: -1,
+      exhaustedReason: generated.exhaustedReason,
+    };
+  }
+
+  curEntries.push({
+    key: structuredClone(generated.key),
+    value: getDictEntryDefaultValue(parentDictField, index),
+  });
+  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
+  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
+  return {
+    appended: true,
+    newIndex: curEntries.length - 1,
+  };
+}
+
+/**
+ * Updates the Key of entry `entryIndex` in `parentDictField` inside a mutable `draft`.
+ * Rejects duplicate keys (returning `false` without mutating) and GCs orphaned SubResources if replaced.
+ */
+export function updateFlattenedDictEntryKey(
+  draft: TresDocument,
+  parentDictField: GdFieldDef,
+  entryIndex: number,
+  nextKey: TresValue,
+  index?: GdProjectIndex | null
+): boolean {
+  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+  if (entryIndex < 0 || entryIndex >= curEntries.length) return false;
+  if (hasDuplicateDictKey(curEntries, entryIndex, nextKey, draft)) return false;
+
+  const prevKey = curEntries[entryIndex].key;
+  curEntries[entryIndex].key = nextKey;
+  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
+  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
+  gcDictRemovedValuesIfNeeded(draft, [prevKey]);
+  return true;
+}
+
+/**
+ * Updates the Value of entry `entryIndex` in `parentDictField` inside a mutable `draft`,
+ * running orphan SubResource GC when replacing a value that referenced any SubResource.
+ */
+export function updateFlattenedDictEntryValue(
+  draft: TresDocument,
+  parentDictField: GdFieldDef,
+  entryIndex: number,
+  nextVal: TresValue,
+  index?: GdProjectIndex | null
+): boolean {
+  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+  if (entryIndex < 0 || entryIndex >= curEntries.length) return false;
+
+  const prevVal = curEntries[entryIndex].value;
+  curEntries[entryIndex].value = nextVal;
+  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
+  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
+  gcDictRemovedValuesIfNeeded(draft, [prevVal]);
+  return true;
+}
+
+/**
+ * Deletes the dictionary entry at 0-based `entryIndex` from `parentDictField` in a mutable `draft`.
+ * Runs orphan `SubResource` GC if the removed entry referenced any sub-resource.
+ */
+export function deleteFlattenedDictEntryAtIndex(
+  draft: TresDocument,
+  parentDictField: GdFieldDef,
+  entryIndex: number,
+  index?: GdProjectIndex | null
+): boolean {
+  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+  if (entryIndex < 0 || entryIndex >= curEntries.length) return false;
+
+  const [removed] = curEntries.splice(entryIndex, 1);
+  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
+  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
+  gcDictRemovedValuesIfNeeded(draft, [removed.key, removed.value]);
+  return true;
+}
+
+/**
+ * Upserts `{ key, value }` into `parentDictField` inside a mutable `draft`:
+ * - If `key` already exists (by `areDictKeysEqual`), updates its value in place and GCs any orphaned SubResources.
+ * - If `key` does not exist, appends `{ key, value }` as a new entry.
+ */
+export function upsertFlattenedDictEntry(
+  draft: TresDocument,
+  parentDictField: GdFieldDef,
+  key: TresValue,
+  value: TresValue,
+  index?: GdProjectIndex | null
+): "updated" | "inserted" {
+  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
+    key: structuredClone(e.key),
+    value: structuredClone(e.value),
+  }));
+  const existingIdx = findDictEntryIndex(curEntries, key, draft);
+  if (existingIdx !== -1) {
+    const prevVal = curEntries[existingIdx].value;
+    curEntries[existingIdx].value = value;
+    const typedVal = buildTypedDictValue(
+      draft,
+      parentDictField,
+      curEntries,
+      index
+    );
+    setPropertyInList(
+      draft.resource.properties,
+      parentDictField.name,
+      typedVal
+    );
+    gcDictRemovedValuesIfNeeded(draft, [prevVal]);
+    return "updated";
+  }
+
+  curEntries.push({ key, value });
+  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
+  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
+  return "inserted";
+}
+
+/**
+ * Truncates long key/value preview strings for hover tooltips so extremely long
+ * text cannot blow up floating preview width or height.
+ */
+export function truncateDictPreviewText(text: string, maxChars = 50): string {
+  const normalized = text.replace(/\r?\n/g, " ");
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
 }

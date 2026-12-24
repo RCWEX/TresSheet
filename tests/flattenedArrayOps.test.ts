@@ -5,6 +5,7 @@ import { serializeTres } from "../src/godot/tresSerializer";
 import {
   computeFlattenedArrayMaxLength,
   createArrayElementFieldDef,
+  executeBatchRemoveFlattenedArrayElements,
   getArrayElementDefaultValue,
   getEffectiveArrayItems,
   isFlattenableSimpleArrayField,
@@ -551,5 +552,66 @@ tex_arr = Array[Texture2D]([ExtResource("9_src")])
     expect(getEffectiveArrayItems(updates[1].nextDoc, intField)).toEqual([
       { kind: "int", value: 1 },
     ]);
+  });
+
+  it("Shift+Delete batch removes single, same-column multi-selected (descending splice), cross-file items atomically and ignores blank slots", () => {
+    const intField = getField("int_arr");
+    const strField = getField("str_arr");
+    const docA = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([10, 20, 30, 40, 50])\nstr_arr = Array[String](["a", "b"])\n`
+    );
+    const docB = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([100, 200])\n`
+    );
+
+    // 1. Same-column multi-select passed in ascending order + duplicates + cross-file + blank out-of-bounds slots
+    const res = executeBatchRemoveFlattenedArrayElements(
+      new Map([
+        ["res://a.tres", docA],
+        ["res://b.tres", docB],
+      ]),
+      [
+        { rowResPath: "res://a.tres", parentArrayField: intField, arrayIndex: 1 },
+        { rowResPath: "res://a.tres", parentArrayField: intField, arrayIndex: 3 },
+        { rowResPath: "res://a.tres", parentArrayField: intField, arrayIndex: 1 }, // duplicate ignored
+        { rowResPath: "res://a.tres", parentArrayField: intField, arrayIndex: 9 }, // blank slot
+        { rowResPath: "res://a.tres", parentArrayField: strField, arrayIndex: 0 },
+        { rowResPath: "res://b.tres", parentArrayField: intField, arrayIndex: 0 },
+        { rowResPath: "res://b.tres", parentArrayField: intField, arrayIndex: 5 }, // blank slot
+      ],
+      ARRAY_INDEX
+    );
+
+    expect(res.removedCount).toBe(4);
+    expect(res.skippedBlankCount).toBe(2);
+    // Single atomic update per file
+    expect(res.updates).toHaveLength(2);
+    const updA = res.updates.find((u) => u.rowResPath === "res://a.tres")!;
+    const updB = res.updates.find((u) => u.rowResPath === "res://b.tres")!;
+    expect(getEffectiveArrayItems(updA.nextDoc, intField)).toEqual([
+      { kind: "int", value: 10 },
+      { kind: "int", value: 30 },
+      { kind: "int", value: 50 },
+    ]);
+    expect(getEffectiveArrayItems(updA.nextDoc, strField)).toEqual([
+      { kind: "string", value: "b" },
+    ]);
+    expect(updA.dirtyFieldNames.sort()).toEqual(["int_arr", "str_arr"]);
+    expect(getEffectiveArrayItems(updB.nextDoc, intField)).toEqual([
+      { kind: "int", value: 200 },
+    ]);
+
+    // 2. Pure blank slots produce zero updates and zero mutations
+    const blankOnly = executeBatchRemoveFlattenedArrayElements(
+      new Map([["res://b.tres", docB]]),
+      [
+        { rowResPath: "res://b.tres", parentArrayField: intField, arrayIndex: 2 },
+        { rowResPath: "res://b.tres", parentArrayField: intField, arrayIndex: 4 },
+      ],
+      ARRAY_INDEX
+    );
+    expect(blankOnly.removedCount).toBe(0);
+    expect(blankOnly.skippedBlankCount).toBe(2);
+    expect(blankOnly.updates).toHaveLength(0);
   });
 });

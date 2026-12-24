@@ -15,7 +15,9 @@ import {
   ensureExtResource,
   inferExtResourceType,
 } from "../godot/subResourceOps";
+import { isFlattenableSimpleArrayField } from "../godot/flattenedArrayOps";
 import {
+  createDictValueFieldDef,
   generateNextUniqueDictKey,
   getDictEntryDefaultValue,
   getDictKeyEnumOptions,
@@ -23,7 +25,10 @@ import {
   hasDuplicateDictKey,
   hasDuplicateExtResourceDictKey,
   isDrawerDictField,
+  isSimpleDictValueKind,
+  truncateDictPreviewText,
 } from "../godot/typedDictOps";
+import { RowDensity } from "../types/workspace";
 import {
   parseStrictClampedFloat,
   parseStrictFloat,
@@ -34,9 +39,11 @@ import {
   computeAnchoredPopoverLayout,
   isInsideOwnedPopover,
 } from "../utils/pickerLayout";
-import { DraftParsedInput } from "./DraftParsedInput";
+import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
 import {
+  CellEditor,
+  CellEditRequest,
   CellValueUpdater,
   CompactEnumSelect,
   hexToRgb,
@@ -51,14 +58,15 @@ const CELL_AUX_FONT_CLS =
   "text-[length:max(10px,calc(var(--ts-font-size,12px)*0.85))]";
 
 /**
- * Formats a dictionary key or value atom for compact chip previews in table cells.
+ * Formats a dictionary key or value atom for compact previews in table cells & tooltips.
  */
 export function formatDictAtomChip(
   val: TresValue,
   kind: GdFieldKind | undefined,
   enumOpts: GdEnumOption[],
   doc: TresDocument,
-  index: GdProjectIndex
+  index: GdProjectIndex,
+  options?: { shortSubResourceOnly?: boolean }
 ): string {
   if (kind === "enum" && (val.kind === "int" || val.kind === "float")) {
     const iv = Math.trunc(val.value);
@@ -94,6 +102,7 @@ export function formatDictAtomChip(
     if (!sub) return `Sub(${val.id})`;
     const info = summarizeSubResource(doc, sub, index);
     const shortCls = shortenClassNameForChip(info.className);
+    if (options?.shortSubResourceOnly) return shortCls;
     return info.summary ? `${shortCls}(${info.summary})` : shortCls;
   }
   if (val.kind === "array" || val.kind === "typed_array") {
@@ -104,6 +113,50 @@ export function formatDictAtomChip(
   }
   if (val.kind === "null") return "null";
   return formatTresValue(val);
+}
+
+export interface DictPreviewPayload {
+  rows: [string, string][];
+  total: number;
+}
+
+/**
+ * Builds structured hover preview data (up to `maxRows` entries, each key/value
+ * truncated to `maxAtomChars` so long strings never overflow the floating tooltip).
+ */
+export function buildDictPreviewData(
+  field: GdFieldDef,
+  entries: readonly { key: TresValue; value: TresValue }[],
+  doc: TresDocument,
+  index: GdProjectIndex,
+  maxRows = 10,
+  maxAtomChars = 50
+): DictPreviewPayload {
+  const keyEnumOpts = getDictKeyEnumOptions(field, index);
+  const valEnumOpts = getDictValueEnumOptions(field, index);
+  const rows: [string, string][] = entries.slice(0, maxRows).map((entry) => {
+    const rawK = formatDictAtomChip(
+      entry.key,
+      field.keyKind,
+      keyEnumOpts,
+      doc,
+      index,
+      { shortSubResourceOnly: true }
+    );
+    const rawV = formatDictAtomChip(
+      entry.value,
+      field.valueKind,
+      valEnumOpts,
+      doc,
+      index,
+      { shortSubResourceOnly: true }
+    );
+    return [
+      truncateDictPreviewText(rawK, maxAtomChars),
+      truncateDictPreviewText(rawV, maxAtomChars),
+    ];
+  });
+  return { rows, total: entries.length };
 }
 
 // =========================================================================
@@ -119,6 +172,15 @@ export interface TypedDictKeyControlProps {
   doc: TresDocument;
   index: GdProjectIndex;
   ownerPopoverId?: string;
+  /** Compact inline mode for Mode B flattened dictionary table cells */
+  compact?: boolean;
+  controlH?: string;
+  fontCls?: string;
+  deferFocusUntilSelected?: boolean;
+  onSelectCell?: () => void;
+  onFocusEdit?: () => void;
+  onTabNext?: () => void;
+  onEditComplete?: (action: CellEditCompleteAction) => void;
   onCommitKey: (nextKey: TresValue) => void;
   onCommitKeyWithDraft: (updater: (draftDoc: TresDocument) => TresValue) => void;
 }
@@ -132,11 +194,24 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   doc,
   index,
   ownerPopoverId,
+  compact = false,
+  controlH = "h-7",
+  fontCls = "text-xs",
+  deferFocusUntilSelected = false,
+  onSelectCell,
+  onFocusEdit,
+  onTabNext,
+  onEditComplete,
   onCommitKey,
   onCommitKeyWithDraft,
 }) => {
   const keyKind = field.keyKind;
   const [dupError, setDupError] = useState<string | null>(null);
+  const hCls = compact ? controlH : "h-7";
+  const fCls = compact ? fontCls : "text-xs";
+  const compactBoxCls = compact
+    ? `${hCls} px-1 bg-[#232328]/70 border hover:border-[#44444e] focus:bg-[#2a2a2f] ${fCls}`
+    : `${hCls} px-2 bg-[#2a2a2f] border ${fCls}`;
 
   // Local text draft for String / StringName / int / float / flags keys
   const formatTextKey = (k: TresValue): string => {
@@ -148,6 +223,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     formatTextKey(currentKey)
   );
   const [isTextFocused, setIsTextFocused] = useState(false);
+  const skipNextBlurRef = useRef(false);
 
   // Sync external key updates when not actively editing text
   useEffect(() => {
@@ -161,6 +237,17 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   useEffect(() => {
     setDupError(null);
   }, [entries.length, rowIdx]);
+
+  const handleDeferMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (deferFocusUntilSelected && e.button === 0 && e.detail === 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      onSelectCell?.();
+    }
+  };
 
   // 1. ENUM KEY — disables already-used enum values
   if (keyKind === "enum") {
@@ -183,11 +270,14 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           options={opts}
           value={curInt}
           isImplicitDefault={false}
-          compact={false}
-          controlH="h-7"
-          fontCls="text-xs"
+          compact={compact}
+          minimalChevron={compact}
+          controlH={hCls}
+          fontCls={fCls}
           ownerPopoverId={ownerPopoverId}
           disabledValues={disabledValues}
+          deferOpenUntilSelected={deferFocusUntilSelected}
+          onTriggerClick={onSelectCell}
           onChange={(nextVal) => {
             const candidate: TresValue = { kind: "int", value: nextVal };
             if (hasDuplicateDictKey(entries, rowIdx, candidate, doc)) return;
@@ -212,25 +302,30 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
         type="button"
         disabled={otherUsed}
         data-tooltip={otherUsed ? "另一布尔值已存在" : "点击切换 true / false"}
-        onClick={() => {
+        onMouseDown={handleDeferMouseDown}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell?.();
           if (otherUsed) return;
           onCommitKey({ kind: "bool", value: !curBool });
         }}
-        className={`w-full h-7 px-2 rounded border text-xs font-mono text-left flex items-center justify-between transition-colors ${
+        className={`w-full ${hCls} ${
+          compact ? "px-1.5" : "px-2"
+        } rounded border ${fCls} font-mono text-left flex items-center justify-between transition-colors ${
           otherUsed
             ? "bg-[#232328] border-[#303038] text-[#8a8a96] cursor-not-allowed"
             : "bg-[#2a2a2f] border-[#36363e] hover:border-[#4b4b56] text-[#e4e4e7] cursor-pointer"
         }`}
       >
-        <span>{curBool ? "true" : "false"}</span>
-        {otherUsed && (
+        <span className="truncate">{curBool ? "true" : "false"}</span>
+        {otherUsed && !compact && (
           <span className="text-[10px] text-[#63636e]">唯一</span>
         )}
       </button>
     );
   }
 
-  // 3. STRING / STRINGNAME KEY — real-time uniqueness validation
+  // 3. STRING / STRINGNAME KEY — real-time uniqueness validation + clean Esc/blur revert on duplicate
   if (keyKind === "String" || keyKind === "StringName") {
     const makeKey = (s: string): TresValue =>
       keyKind === "StringName"
@@ -248,37 +343,90 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       onCommitKey(candidate);
     };
 
+    const revertDraft = () => {
+      setTextDraft(formatTextKey(currentKey));
+      setDupError(null);
+    };
+
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
         <input
           type="text"
+          data-dict-key-input="true"
           value={textDraft}
           placeholder={keyKind === "StringName" ? '&"key"' : "键名…"}
           data-tooltip={dupError || undefined}
-          onFocus={() => setIsTextFocused(true)}
+          onMouseDown={handleDeferMouseDown}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (document.activeElement !== e.currentTarget) {
+              e.currentTarget.focus({ preventScroll: true });
+            }
+          }}
+          onFocus={() => {
+            skipNextBlurRef.current = false;
+            setIsTextFocused(true);
+            onFocusEdit?.();
+          }}
           onChange={(e) => handleChange(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Escape") {
+              e.preventDefault();
               e.stopPropagation();
-              setTextDraft(formatTextKey(currentKey));
-              setDupError(null);
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
+              revertDraft();
+              setIsTextFocused(false);
               e.currentTarget.blur();
+              onEditComplete?.("escape");
+            } else if (e.key === "Enter" && compact) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
+              if (dupError) revertDraft();
+              setIsTextFocused(false);
+              e.currentTarget.blur();
+              onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
+            } else if (e.key === "Tab" && compact) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
+              if (dupError) revertDraft();
+              setIsTextFocused(false);
+              if (!e.shiftKey && onTabNext) {
+                onTabNext();
+              } else {
+                e.currentTarget.blur();
+                onEditComplete?.(e.shiftKey ? "shift-tab" : "tab");
+              }
             }
           }}
           onBlur={() => {
             setIsTextFocused(false);
+            if (skipNextBlurRef.current) {
+              skipNextBlurRef.current = false;
+              return;
+            }
             if (dupError) {
-              setTextDraft(formatTextKey(currentKey));
-              setDupError(null);
+              revertDraft();
+            }
+            if (compact) {
+              onEditComplete?.("blur");
             }
           }}
-          className={`w-full h-7 bg-[#2a2a2f] border rounded px-2 text-xs font-mono text-left text-[#e4e4e7] placeholder-[#63636e] transition-colors ${
+          className={`w-full ${compactBoxCls} rounded font-mono text-left text-[#e4e4e7] placeholder-[#63636e] transition-colors ${
             dupError
               ? "border-[#e58585] focus:border-[#e58585] bg-[#302022]"
+              : compact
+              ? "border-[#303038] focus:border-[#5c85d6]"
               : "border-[#36363e] focus:border-[#5c85d6]"
           }`}
         />
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -287,7 +435,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     );
   }
 
-  // 4. INT / FLAGS / FLOAT KEY — real-time numeric parsing & uniqueness validation
+  // 4. INT / FLAGS / FLOAT KEY — real-time numeric parsing & uniqueness validation + clean Esc/blur revert
   if (keyKind === "int" || keyKind === "flags" || keyKind === "float") {
     const isFloat = keyKind === "float";
     const parseNum = isFloat ? parseStrictFloat : parseStrictInt;
@@ -322,10 +470,23 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       <div className="w-full min-w-0 flex flex-col gap-0.5">
         <input
           type="text"
+          data-dict-key-input="true"
           inputMode={isFloat ? "decimal" : "numeric"}
           value={textDraft}
           data-tooltip={dupError || undefined}
-          onFocus={() => setIsTextFocused(true)}
+          onMouseDown={handleDeferMouseDown}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (document.activeElement !== e.currentTarget) {
+              e.currentTarget.focus({ preventScroll: true });
+            }
+          }}
+          onFocus={() => {
+            skipNextBlurRef.current = false;
+            setIsTextFocused(true);
+            onFocusEdit?.();
+          }}
           onChange={(e) => {
             const v = e.target.value;
             setTextDraft(v);
@@ -344,31 +505,63 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             }
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter") {
               e.preventDefault();
               e.stopPropagation();
-              if (!dupError) {
-                validateAndMaybeCommit(textDraft, true);
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
+              validateAndMaybeCommit(textDraft, true);
+              setIsTextFocused(false);
+              e.currentTarget.blur();
+              if (compact) {
+                onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
+              }
+            } else if (e.key === "Tab" && compact) {
+              e.preventDefault();
+              e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
+              validateAndMaybeCommit(textDraft, true);
+              setIsTextFocused(false);
+              if (!e.shiftKey && onTabNext) {
+                onTabNext();
+              } else {
                 e.currentTarget.blur();
+                onEditComplete?.(e.shiftKey ? "shift-tab" : "tab");
               }
             } else if (e.key === "Escape") {
+              e.preventDefault();
               e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
+              skipNextBlurRef.current = true;
               setTextDraft(formatTextKey(currentKey));
               setDupError(null);
+              setIsTextFocused(false);
               e.currentTarget.blur();
+              onEditComplete?.("escape");
             }
           }}
           onBlur={() => {
             setIsTextFocused(false);
+            if (skipNextBlurRef.current) {
+              skipNextBlurRef.current = false;
+              return;
+            }
             validateAndMaybeCommit(textDraft, true);
+            if (compact) {
+              onEditComplete?.("blur");
+            }
           }}
-          className={`w-full h-7 bg-[#2a2a2f] border rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7] transition-colors ${
+          className={`w-full ${compactBoxCls} rounded font-mono tabular-nums text-left text-[#e4e4e7] transition-colors ${
             dupError
               ? "border-[#e58585] focus:border-[#e58585] bg-[#302022]"
+              : compact
+              ? "border-[#303038] focus:border-[#5c85d6]"
               : "border-[#36363e] focus:border-[#5c85d6]"
           }`}
         />
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -382,13 +575,20 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     const curPath = currentKey.kind === "string" ? currentKey.value : "";
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
-        <div className={dupError ? "rounded ring-1 ring-[#e58585]" : undefined}>
+        <div
+          data-tooltip={dupError || undefined}
+          className={dupError ? "rounded ring-1 ring-[#e58585]" : undefined}
+        >
           <ExtResourcePicker
             projectRoot={projectRoot}
             currentPath={curPath}
             index={index}
-            compact={false}
+            compact={compact}
+            controlHeightClass={hCls}
+            fontCls={fCls}
             ownerPopoverId={ownerPopoverId}
+            selectOnlyOnClick={deferFocusUntilSelected}
+            onTriggerClick={onSelectCell}
             onSelect={(resPath) => {
               const candidate: TresValue = {
                 kind: "string",
@@ -403,7 +603,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             }}
           />
         </div>
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -412,7 +612,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     );
   }
 
-  // 6. EXT_RESOURCE / CUSTOM RESOURCE KEY (Edge Case #2: strict ExtResourcePicker only, NO inline SubResource creation,
+  // 6. EXT_RESOURCE / CUSTOM RESOURCE KEY (strict ExtResourcePicker only, NO inline SubResource creation,
   //    validate res:// path uniqueness BEFORE mutating doc or registering ext_resource!)
   if (keyKind === "ext_resource" || keyKind === "sub_resource") {
     // Preserve any existing inline sub_resource key loaded from external .tres losslessly
@@ -424,7 +624,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       return (
         <div
           data-tooltip={`已有内联子资源键：${info.className}`}
-          className="w-full h-7 px-2 rounded bg-[#232328] border border-[#32323a] text-xs text-[#a1a1aa] flex items-center truncate select-none"
+          className={`w-full ${hCls} px-1.5 rounded bg-[#232328] border border-[#32323a] ${fCls} text-[#a1a1aa] flex items-center truncate select-none`}
         >
           <span className="truncate">
             {info.summary ? `${info.className}: ${info.summary}` : info.className}
@@ -440,16 +640,27 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
 
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
-        <div className={dupError ? "rounded ring-1 ring-[#e58585]" : undefined}>
+        <div
+          data-tooltip={dupError || undefined}
+          className={dupError ? "rounded ring-1 ring-[#e58585]" : undefined}
+        >
           <ExtResourcePicker
             projectRoot={projectRoot}
             currentPath={curPath}
             resourceType={field.keyResourceType}
             index={index}
-            compact={false}
-            placeholder={`选择 ${field.keyResourceType ?? "资源"} 键…`}
+            compact={compact}
+            controlHeightClass={hCls}
+            fontCls={fCls}
+            placeholder={
+              compact
+                ? `${field.keyResourceType ?? "资源"}…`
+                : `选择 ${field.keyResourceType ?? "资源"} 键…`
+            }
             leadingIndicator={keyKind === "sub_resource" ? "dot" : "icon"}
             ownerPopoverId={ownerPopoverId}
+            selectOnlyOnClick={deferFocusUntilSelected}
+            onTriggerClick={onSelectCell}
             onSelect={(resPath) => {
               if (!resPath) {
                 const nullKey: TresValue = { kind: "null" };
@@ -478,7 +689,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             }}
           />
         </div>
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -509,19 +720,27 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       setDupError(null);
       onCommitKey(candidate);
     };
-    const cls = `w-1/2 h-7 bg-[#2a2a2f] border rounded px-1.5 text-xs font-mono tabular-nums text-left text-[#e4e4e7] ${
+    const cls = `w-1/2 ${hCls} ${
+      compact ? "px-1 bg-[#232328]/70" : "px-1.5 bg-[#2a2a2f]"
+    } border rounded ${fCls} font-mono tabular-nums text-left text-[#e4e4e7] ${
       dupError
         ? "border-[#e58585] focus:border-[#e58585]"
         : "border-[#36363e] focus:border-[#5c85d6]"
     }`;
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
-        <div className="flex items-center gap-1">
+        <div
+          data-tooltip={dupError || undefined}
+          className="flex items-center gap-0.5"
+        >
           <DraftParsedInput
             value={x}
             format={String}
             parse={isInt ? parseStrictInt : parseStrictFloat}
             inputMode={isInt ? "numeric" : "decimal"}
+            deferFocusUntilSelected={deferFocusUntilSelected}
+            onDeferSelectCell={onSelectCell}
+            onFocusEdit={onFocusEdit}
             onCommit={(nx) => commitVec(nx, y)}
             className={cls}
           />
@@ -530,11 +749,26 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             format={String}
             parse={isInt ? parseStrictInt : parseStrictFloat}
             inputMode={isInt ? "numeric" : "decimal"}
+            deferFocusUntilSelected={deferFocusUntilSelected}
+            onDeferSelectCell={onSelectCell}
+            onFocusEdit={onFocusEdit}
+            interceptTab={compact}
+            onEditComplete={
+              compact
+                ? (action) => {
+                    if (action === "tab" && onTabNext) {
+                      onTabNext();
+                      return;
+                    }
+                    onEditComplete?.(action);
+                  }
+                : undefined
+            }
             onCommit={(ny) => commitVec(x, ny)}
             className={cls}
           />
         </div>
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -561,8 +795,19 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
     };
     return (
       <div className="w-full min-w-0 flex flex-col gap-0.5">
-        <div className="flex items-center gap-1">
-          <label className="relative w-5 h-5 rounded border border-[#45454f] shrink-0 cursor-pointer overflow-hidden">
+        <div
+          data-tooltip={dupError || undefined}
+          className="flex items-center gap-1"
+        >
+          <label
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+            }}
+            className={`relative ${
+              compact ? "w-4 h-4" : "w-5 h-5"
+            } rounded border border-[#45454f] shrink-0 cursor-pointer overflow-hidden`}
+          >
             <span
               className="block w-full h-full"
               style={{
@@ -588,15 +833,32 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             isEqual={(a, b) =>
               rgbaToHex(a[0], a[1], a[2]) === rgbaToHex(b[0], b[1], b[2])
             }
+            deferFocusUntilSelected={deferFocusUntilSelected}
+            onDeferSelectCell={onSelectCell}
+            onFocusEdit={onFocusEdit}
+            interceptTab={compact}
+            onEditComplete={
+              compact
+                ? (action) => {
+                    if (action === "tab" && onTabNext) {
+                      onTabNext();
+                      return;
+                    }
+                    onEditComplete?.(action);
+                  }
+                : undefined
+            }
             onCommit={([r, g, b]) => commitCol(r, g, b, col.a)}
-            className={`flex-1 min-w-0 h-7 bg-[#2a2a2f] border rounded px-1.5 text-xs font-mono tabular-nums text-left text-[#e4e4e7] ${
+            className={`flex-1 min-w-0 ${hCls} ${
+              compact ? "px-1 bg-[#232328]/70" : "px-1.5 bg-[#2a2a2f]"
+            } border rounded ${fCls} font-mono tabular-nums text-left text-[#e4e4e7] ${
               dupError
                 ? "border-[#e58585]"
                 : "border-[#36363e] focus:border-[#5c85d6]"
             }`}
           />
         </div>
-        {dupError && (
+        {dupError && !compact && (
           <span className="text-[10px] text-[#e58585] leading-tight px-0.5">
             {dupError}
           </span>
@@ -607,7 +869,9 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
 
   // Fallback read-only key display
   return (
-    <div className="w-full h-7 px-2 rounded bg-[#232328] border border-[#32323a] text-xs font-mono text-[#8a8a96] flex items-center truncate">
+    <div
+      className={`w-full ${hCls} px-1.5 rounded bg-[#232328] border border-[#32323a] ${fCls} font-mono text-[#8a8a96] flex items-center truncate`}
+    >
       <span className="truncate">{formatTresValue(currentKey)}</span>
     </div>
   );
@@ -1052,6 +1316,17 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
     ]);
   };
 
+  const dictPreviewTooltipAttrs =
+    entries.length > 0
+      ? {
+          "data-tooltip-kind": "dict" as const,
+          "data-tooltip-dict": JSON.stringify(
+            buildDictPreviewData(field, entries, doc, index, 10, 50)
+          ),
+        }
+      : {};
+
+  const inlinePreviewEntries = entries.slice(0, 8);
   const summaryContent =
     entries.length === 0 ? (
       <span
@@ -1060,48 +1335,50 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
         {"{}"}
       </span>
     ) : (
-      <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+      <div
+        {...dictPreviewTooltipAttrs}
+        className="flex items-center gap-1.5 overflow-hidden flex-1 min-w-0"
+      >
         <span
-          className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+          className={`px-1 py-[1px] rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
         >
           {entries.length}
         </span>
-        {entries.slice(0, 2).map((entry, idx) => {
-          const kText = formatDictAtomChip(
-            entry.key,
-            field.keyKind,
-            keyEnumOpts,
-            doc,
-            index
-          );
-          const vText = formatDictAtomChip(
-            entry.value,
-            field.valueKind,
-            valEnumOpts,
-            doc,
-            index
-          );
-          return (
-            <span
-              key={idx}
-              data-tooltip={`${kText}: ${vText}`}
-              className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] ${
-                isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
-              } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[140px]`}
-            >
-              <span className="text-[#a1a1aa]">{kText}</span>
-              <span className="text-[#63636e] mx-0.5">:</span>
-              <span>{vText}</span>
-            </span>
-          );
-        })}
-        {entries.length > 2 && (
-          <span
-            className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
-          >
-            +{entries.length - 2}
-          </span>
-        )}
+        <span
+          className={`${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 flex-1 ${
+            isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
+          }`}
+        >
+          {inlinePreviewEntries.map((entry, idx) => {
+            const kText = formatDictAtomChip(
+              entry.key,
+              field.keyKind,
+              keyEnumOpts,
+              doc,
+              index,
+              { shortSubResourceOnly: true }
+            );
+            const vText = formatDictAtomChip(
+              entry.value,
+              field.valueKind,
+              valEnumOpts,
+              doc,
+              index,
+              { shortSubResourceOnly: true }
+            );
+            return (
+              <React.Fragment key={idx}>
+                {idx > 0 && <span className="text-[#63636e]">, </span>}
+                <span className="text-[#9f9fad]">{kText}</span>
+                <span className="text-[#63636e]">: </span>
+                <span>{vText}</span>
+              </React.Fragment>
+            );
+          })}
+          {entries.length > inlinePreviewEntries.length && (
+            <span className="text-[#63636e]">, …</span>
+          )}
+        </span>
       </div>
     );
 
@@ -1341,6 +1618,501 @@ export const TypedDictCell: React.FC<TypedDictCellProps> = ({
           </div>,
           document.body
         )}
+    </div>
+  );
+};
+
+// =========================================================================
+// Mode B Flattened Dictionary Entry Cell: `[Key Control] : [Value Control]`
+// =========================================================================
+
+function getEntryCellHeightClass(rowDensity: RowDensity): string {
+  switch (rowDensity) {
+    case "compact":
+      return "h-[22px]";
+    case "relaxed":
+      return "h-[30px]";
+    default:
+      return "h-[26px]";
+  }
+}
+
+function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'input:not([type="hidden"]):not([disabled]), button:not([disabled]), select:not([disabled])'
+    )
+  );
+}
+
+function focusElementCleanly(
+  el: HTMLElement | undefined,
+  selectText = false
+): boolean {
+  if (!el) return false;
+  el.focus({ preventScroll: true });
+  if (el instanceof HTMLInputElement && el.type === "text") {
+    try {
+      if (selectText) {
+        el.select();
+      } else {
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    } catch {
+      // Ignore selection errors on unsupported input types
+    }
+  }
+  return true;
+}
+
+export interface FlattenedDictEntryCellProps {
+  projectRoot: string | null;
+  parentDictField: GdFieldDef;
+  entries: readonly { key: TresValue; value: TresValue }[];
+  slotIndex: number;
+  doc: TresDocument;
+  index: GdProjectIndex;
+  rowDensity: RowDensity;
+  isSelected: boolean;
+  isEditing: boolean;
+  editRequest: CellEditRequest | null;
+  pendingKeyFocusToken?: number;
+  onPendingKeyFocusConsumed?: () => void;
+  onSelectCell: () => void;
+  onRequestEdit: (mode?: "edit" | "replace" | "trigger") => void;
+  onEditComplete: (action: CellEditCompleteAction) => void;
+  onCommitKey: (nextKey: TresValue) => void;
+  onCommitKeyWithDraft: (updater: (draftDoc: TresDocument) => TresValue) => void;
+  onCommitValue: (updater: CellValueUpdater) => void;
+  onAppendEntry: () => void;
+  onOpenEntryDrawer: () => void;
+}
+
+export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
+  projectRoot,
+  parentDictField,
+  entries,
+  slotIndex,
+  doc,
+  index,
+  rowDensity,
+  isSelected,
+  editRequest,
+  pendingKeyFocusToken = 0,
+  onPendingKeyFocusConsumed,
+  onSelectCell,
+  onRequestEdit,
+  onEditComplete,
+  onCommitKey,
+  onCommitKeyWithDraft,
+  onCommitValue,
+  onAppendEntry,
+  onOpenEntryDrawer,
+}) => {
+  const controlH = getEntryCellHeightClass(rowDensity);
+  const fontCls = "text-[length:var(--ts-font-size,12px)]";
+  const keyContainerRef = useRef<HTMLDivElement>(null);
+  const valContainerRef = useRef<HTMLDivElement>(null);
+  const lastHandledEditTokenRef = useRef(0);
+  const lastHandledPendingFocusTokenRef = useRef(0);
+
+  const entry = slotIndex < entries.length ? entries[slotIndex] : undefined;
+  const isAppendSlot = slotIndex === entries.length;
+  const compositeDefer = !isSelected;
+
+  // Relay focus precisely to the newly created entry's Key control after append render settles
+  useEffect(() => {
+    if (
+      !entry ||
+      pendingKeyFocusToken <= 0 ||
+      pendingKeyFocusToken === lastHandledPendingFocusTokenRef.current
+    ) {
+      return;
+    }
+    lastHandledPendingFocusTokenRef.current = pendingKeyFocusToken;
+    const raf = window.requestAnimationFrame(() => {
+      const focusables = getFocusableElements(keyContainerRef.current);
+      focusElementCleanly(focusables[0], true);
+      onPendingKeyFocusConsumed?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [entry, pendingKeyFocusToken, onPendingKeyFocusConsumed]);
+
+  // Focus Key control when F2 / edit mode is explicitly requested on a populated slot
+  useEffect(() => {
+    if (!entry || !editRequest || editRequest.mode !== "edit") return;
+    if (editRequest.token === lastHandledEditTokenRef.current) return;
+    lastHandledEditTokenRef.current = editRequest.token;
+    const focusables = getFocusableElements(keyContainerRef.current);
+    focusElementCleanly(focusables[0], false);
+  }, [entry, editRequest]);
+
+  // 1. Appendable blank slot (`slotIndex === entries.length`): lightweight `+` on hover or single-selected
+  if (isAppendSlot) {
+    const nextCandidate = generateNextUniqueDictKey(
+      parentDictField,
+      entries,
+      doc,
+      index
+    );
+    const canAdd = nextCandidate.key !== null;
+    return (
+      <div
+        className={`w-full ${controlH} flex items-center justify-center`}
+      >
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={!canAdd}
+          data-no-cell-select="true"
+          data-tooltip={
+            canAdd
+              ? "追加新键值对（或双击 / 按 Enter）"
+              : nextCandidate.exhaustedReason ?? "无法继续添加"
+          }
+          aria-label="追加新键值对"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!canAdd) return;
+            onAppendEntry();
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className={`inline-flex items-center justify-center w-6 h-[18px] rounded border transition-opacity ${
+            canAdd
+              ? "border-[#363640] bg-[#24242b] text-[#8a8a96] hover:text-[#e4e4e7] hover:border-[#4c556a] hover:bg-[#2a2e3b] cursor-pointer"
+              : "border-[#2c2c34] bg-[#202026] text-[#52525c] cursor-not-allowed"
+          } ${
+            isSelected
+              ? "opacity-100"
+              : "opacity-0 group-hover/cell:opacity-100 focus:opacity-100"
+          }`}
+        >
+          <Plus className="w-3 h-3" />
+        </button>
+      </div>
+    );
+  }
+
+  // 2. Deeper blank slot (`slotIndex > entries.length`): strictly empty, safe no-op
+  if (!entry) {
+    return <div className={controlH} />;
+  }
+
+  // 3. Populated entry slot (`slotIndex < entries.length`): `[Key Control] : [Value Control]` (~40% / 60%)
+  const valueField = createDictValueFieldDef(
+    parentDictField,
+    `${parentDictField.name}#${slotIndex + 1}`
+  );
+  const isSimpleVal = isSimpleDictValueKind(parentDictField.valueKind);
+  const isSimpleNestedArray =
+    parentDictField.valueKind === "array" &&
+    isFlattenableSimpleArrayField(valueField);
+
+  const focusValueFirst = () => {
+    const focusables = getFocusableElements(valContainerRef.current);
+    focusElementCleanly(focusables[0], false);
+  };
+
+  const focusKeyLast = () => {
+    const focusables = getFocusableElements(keyContainerRef.current);
+    focusElementCleanly(focusables[focusables.length - 1], false);
+  };
+
+  const renderComplexValueControl = () => {
+    const entryVal = entry.value;
+    const vk = parentDictField.valueKind;
+
+    if (vk === "sub_resource") {
+      if (entryVal.kind === "sub_resource") {
+        const sub = doc.subResources.find((s) => s.id === entryVal.id);
+        const info = sub
+          ? summarizeSubResource(doc, sub, index)
+          : { className: `Sub(${entryVal.id})`, summary: "" };
+        const shortCls = shortenClassNameForChip(info.className);
+        return (
+          <button
+            type="button"
+            data-tooltip={
+              info.summary
+                ? `${info.className} · ${info.summary}\n点击在右侧抽屉编辑`
+                : `${info.className}\n点击在右侧抽屉编辑`
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell();
+              onOpenEntryDrawer();
+            }}
+            className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} text-[#e4e4e7] flex items-center gap-1.5 text-left transition-colors cursor-pointer`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[#9a86c8] shrink-0" />
+            <span className="truncate flex-1 min-w-0">{shortCls}</span>
+            <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
+          </button>
+        );
+      }
+
+      if (entryVal.kind === "ext_resource") {
+        const ext = doc.extResources.find((e) => e.id === entryVal.id);
+        const fileName = ext
+          ? ext.path.split("/").pop() || ext.path
+          : `Ext(${entryVal.id})`;
+        return (
+          <button
+            type="button"
+            data-tooltip={`${ext?.path ?? fileName}\n点击在右侧抽屉编辑`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell();
+              onOpenEntryDrawer();
+            }}
+            className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} text-[#d4d4d8] flex items-center gap-1.5 text-left transition-colors cursor-pointer`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[#6ba587] shrink-0" />
+            <span className="truncate flex-1 min-w-0">{fileName}</span>
+            <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
+          </button>
+        );
+      }
+
+      return (
+        <button
+          type="button"
+          data-tooltip="点击在右侧抽屉新建或选择资源"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell();
+            onOpenEntryDrawer();
+          }}
+          className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#212127] hover:bg-[#2a2a33] border border-dashed border-[#363642] hover:border-[#525264] ${CELL_CHIP_FONT_CLS} text-[#71717a] hover:text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
+        >
+          <span className="truncate font-mono">null</span>
+          <Plus className="w-3 h-3 shrink-0" />
+        </button>
+      );
+    }
+
+    if (isSimpleNestedArray) {
+      return (
+        <CellEditor
+          projectRoot={projectRoot}
+          field={valueField}
+          value={entryVal}
+          doc={doc}
+          index={index}
+          compact
+          inlinePair
+          rowDensity={rowDensity}
+          onSelectCell={onSelectCell}
+          onChange={onCommitValue}
+        />
+      );
+    }
+
+    if (vk === "array") {
+      const count =
+        entryVal.kind === "array" || entryVal.kind === "typed_array"
+          ? entryVal.items.length
+          : 0;
+      return (
+        <button
+          type="button"
+          data-tooltip="点击在右侧抽屉编辑数组"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell();
+            onOpenEntryDrawer();
+          }}
+          className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} font-mono text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
+        >
+          <span className="truncate">
+            {count > 0 ? `[${count} 项]` : "[]"}
+          </span>
+          <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
+        </button>
+      );
+    }
+
+    if (vk === "dictionary") {
+      const count =
+        entryVal.kind === "dict" || entryVal.kind === "typed_dict"
+          ? entryVal.entries.length
+          : 0;
+      return (
+        <button
+          type="button"
+          data-tooltip="点击在右侧抽屉编辑嵌套字典"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell();
+            onOpenEntryDrawer();
+          }}
+          className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} font-mono text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
+        >
+          <span className="truncate">
+            {count > 0 ? `{${count} 项}` : "{}"}
+          </span>
+          <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
+        </button>
+      );
+    }
+
+    // Readonly complex value (e.g. untyped Array / Dictionary / Vector3)
+    let label = formatTresValue(entryVal);
+    if (entryVal.kind === "array" || entryVal.kind === "typed_array") {
+      label = entryVal.items.length > 0 ? `[${entryVal.items.length} 项]` : "[]";
+    } else if (entryVal.kind === "dict" || entryVal.kind === "typed_dict") {
+      label =
+        entryVal.entries.length > 0 ? `{${entryVal.entries.length} 项}` : "{}";
+    }
+    return (
+      <div
+        data-tooltip={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelectCell();
+        }}
+        className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#222228] border border-[#2f2f37] ${CELL_CHIP_FONT_CLS} font-mono text-[#8a8a96] flex items-center truncate select-none`}
+      >
+        <span className="truncate">{label}</span>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className="grid grid-cols-[minmax(0,2fr)_auto_minmax(0,3fr)] items-center gap-1 w-full min-w-0"
+    >
+      {/* Left 40%: Key Control */}
+      <div
+        ref={keyContainerRef}
+        className="min-w-0 w-full"
+        onKeyDownCapture={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Tab") {
+            const active = document.activeElement as HTMLElement | null;
+            // Text inputs & DraftParsedInput handle Tab directly via onTabNext / onEditComplete
+            if (
+              active?.dataset?.dictKeyInput === "true" ||
+              active?.dataset?.draftInput === "true"
+            ) {
+              return;
+            }
+            const focusables = getFocusableElements(keyContainerRef.current);
+            if (
+              !e.shiftKey &&
+              (focusables.length === 0 ||
+                active === focusables[focusables.length - 1])
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              focusValueFirst();
+            } else if (
+              e.shiftKey &&
+              (focusables.length === 0 || active === focusables[0])
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              active?.blur();
+              onEditComplete("shift-tab");
+            }
+          }
+        }}
+      >
+        <TypedDictKeyControl
+          projectRoot={projectRoot}
+          field={parentDictField}
+          entries={entries}
+          rowIdx={slotIndex}
+          currentKey={entry.key}
+          doc={doc}
+          index={index}
+          compact
+          controlH={controlH}
+          fontCls={fontCls}
+          deferFocusUntilSelected={compositeDefer}
+          onSelectCell={onSelectCell}
+          onFocusEdit={() => {
+            onSelectCell();
+            onRequestEdit("edit");
+          }}
+          onTabNext={focusValueFirst}
+          onEditComplete={onEditComplete}
+          onCommitKey={onCommitKey}
+          onCommitKeyWithDraft={onCommitKeyWithDraft}
+        />
+      </div>
+
+      {/* Middle Separator */}
+      <span className="text-[#63636e] font-mono text-[0.9em] shrink-0 select-none">
+        :
+      </span>
+
+      {/* Right 60%: Value Control */}
+      <div
+        ref={valContainerRef}
+        className="min-w-0 w-full"
+        onKeyDownCapture={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Tab") {
+            const active = document.activeElement as HTMLElement | null;
+            const focusables = getFocusableElements(valContainerRef.current);
+            if (
+              e.shiftKey &&
+              (focusables.length === 0 || active === focusables[0])
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              focusKeyLast();
+            } else if (
+              !e.shiftKey &&
+              (focusables.length === 0 ||
+                active === focusables[focusables.length - 1])
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              active?.blur();
+              onEditComplete("tab");
+            }
+          } else if (e.key === "Escape") {
+            if (
+              document.querySelector(
+                '[role="listbox"], [role="menu"], [data-popover-open="true"]'
+              )
+            ) {
+              return;
+            }
+            const active = document.activeElement as HTMLElement | null;
+            if (active && active.dataset?.draftInput !== "true") {
+              e.preventDefault();
+              e.stopPropagation();
+              active.blur();
+              onEditComplete("escape");
+            }
+          }
+        }}
+      >
+        {isSimpleVal ? (
+          <CellEditor
+            projectRoot={projectRoot}
+            field={valueField}
+            value={entry.value}
+            doc={doc}
+            index={index}
+            compact
+            inlinePair
+            rowDensity={rowDensity}
+            deferSubEdit={compositeDefer}
+            isSelected={isSelected}
+            onSelectCell={onSelectCell}
+            onChange={onCommitValue}
+          />
+        ) : (
+          renderComplexValueControl()
+        )}
+      </div>
     </div>
   );
 };

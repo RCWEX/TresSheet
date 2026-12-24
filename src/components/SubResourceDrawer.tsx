@@ -45,10 +45,13 @@ import {
   createDictValueFieldDef,
   generateNextUniqueDictKey,
   getDictEntryDefaultValue,
+  getDictKeyEnumOptions,
+  getEffectiveDictEntries,
+  updateFlattenedDictEntryValue,
 } from "../godot/typedDictOps";
 import { CellEditor, CellValueUpdater, summarizeSubResource } from "./CellEditor";
 import { ExtResourcePicker } from "./ExtResourcePicker";
-import { TypedDictKeyControl } from "./TypedDictEditor";
+import { formatDictAtomChip, TypedDictKeyControl } from "./TypedDictEditor";
 
 import { AliasDisplayMode } from "../types/workspace";
 
@@ -58,6 +61,8 @@ interface SubResourceDrawerProps {
     fileName: string;
     field: GdFieldDef;
     doc: TresDocument;
+    /** When set on a `Dictionary[K, V]` field, edits ONLY this single 0-based entry's value directly */
+    dictEntryIndex?: number;
   } | null;
   index: GdProjectIndex;
   fieldAliases: Record<string, Record<string, string>>;
@@ -1277,6 +1282,305 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
   );
 };
 
+interface SingleDictEntryDrawerBodyProps {
+  projectRoot: string | null;
+  parentDictField: GdFieldDef;
+  entryIndex: number;
+  doc: TresDocument;
+  index: GdProjectIndex;
+  fieldAliases: Record<string, Record<string, string>>;
+  aliasDisplayMode: AliasDisplayMode;
+  onMutateDoc: (mutator: (draft: TresDocument) => void) => void;
+}
+
+const SingleDictEntryDrawerBody: React.FC<SingleDictEntryDrawerBodyProps> = ({
+  projectRoot,
+  parentDictField,
+  entryIndex,
+  doc,
+  index,
+  fieldAliases,
+  aliasDisplayMode,
+  onMutateDoc,
+}) => {
+  const entries = getEffectiveDictEntries(doc, parentDictField);
+  const entry = entries[entryIndex];
+  if (!entry) {
+    return (
+      <div className="rounded-md border border-[#303036] bg-[#1a1a1e] py-5 text-center text-xs text-[#71717a]">
+        该字典条目已不存在
+      </div>
+    );
+  }
+
+  const valueField = createDictValueFieldDef(
+    parentDictField,
+    `${parentDictField.name}[#${entryIndex + 1}]`
+  );
+
+  // Case 1: Dictionary[K, SubResource] — direct single SubResource editor
+  if (parentDictField.valueKind === "sub_resource") {
+    const valSubChoices = getSubResourceClassChoices(
+      parentDictField.valueResourceType,
+      index
+    );
+    const entryVal = entry.value;
+    const sub =
+      entryVal.kind === "sub_resource"
+        ? doc.subResources.find((s) => s.id === entryVal.id)
+        : undefined;
+    const ext =
+      entryVal.kind === "ext_resource"
+        ? doc.extResources.find((e) => e.id === entryVal.id)
+        : undefined;
+
+    if (sub) {
+      return (
+        <div className="rounded-md border border-[#32323a] bg-[#212126] overflow-hidden">
+          <div className="px-3 py-2 bg-[#26262c] border-b border-[#32323a] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-xs font-medium text-[#e4e4e7] truncate">
+                {summarizeSubResource(doc, sub, index).className}
+              </span>
+              <span className="text-[10px] font-mono text-[#71717a] truncate">
+                {sub.id}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-tooltip="清空为 null"
+              onClick={() =>
+                onMutateDoc((draft) => {
+                  updateFlattenedDictEntryValue(
+                    draft,
+                    parentDictField,
+                    entryIndex,
+                    { kind: "null" },
+                    index
+                  );
+                })
+              }
+              className="p-1 text-[#8a8a96] hover:text-[#e58585] rounded hover:bg-[#303038] shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="p-3">
+            <SubResourceCardEditor
+              projectRoot={projectRoot}
+              sub={sub}
+              doc={doc}
+              index={index}
+              fieldAliases={fieldAliases}
+              aliasDisplayMode={aliasDisplayMode}
+              depth={0}
+              onMutateDoc={onMutateDoc}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    if (ext) {
+      return (
+        <div className="rounded-md border border-[#32323a] bg-[#212126] p-3 flex flex-col gap-2">
+          <div className="text-xs text-[#a1a1aa] font-medium flex items-center gap-1.5">
+            <FileCode2 className="w-3.5 h-3.5" />
+            外部资源引用 (ExtResource)
+          </div>
+          <ExtResourcePicker
+            projectRoot={projectRoot}
+            currentPath={ext.path}
+            resourceType={parentDictField.valueResourceType}
+            index={index}
+            compact={false}
+            onSelect={(resPath) =>
+              onMutateDoc((draft) => {
+                if (!resPath) {
+                  updateFlattenedDictEntryValue(
+                    draft,
+                    parentDictField,
+                    entryIndex,
+                    { kind: "null" },
+                    index
+                  );
+                  return;
+                }
+                const extId = ensureExtResource(
+                  draft,
+                  resPath,
+                  inferExtResourceType(resPath, "Resource"),
+                  index
+                );
+                updateFlattenedDictEntryValue(
+                  draft,
+                  parentDictField,
+                  entryIndex,
+                  { kind: "ext_resource", id: extId },
+                  index
+                );
+              })
+            }
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="rounded-md border border-[#303036] bg-[#1a1a1e] p-3 flex flex-col gap-2.5">
+        <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto">
+          {valSubChoices.map((clsName) => (
+            <button
+              key={clsName}
+              type="button"
+              onClick={() =>
+                onMutateDoc((draft) => {
+                  const created = createSubResourceForClass(
+                    draft,
+                    clsName,
+                    index
+                  );
+                  updateFlattenedDictEntryValue(
+                    draft,
+                    parentDictField,
+                    entryIndex,
+                    { kind: "sub_resource", id: created.id },
+                    index
+                  );
+                })
+              }
+              className="px-2.5 py-1 rounded bg-[#2a2a2f] border border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] text-xs flex items-center gap-1"
+            >
+              <Plus className="w-3 h-3" />
+              {clsName}
+            </button>
+          ))}
+        </div>
+        <div className="w-full pt-2 border-t border-[#303036]">
+          <ExtResourcePicker
+            projectRoot={projectRoot}
+            currentPath=""
+            resourceType={parentDictField.valueResourceType}
+            index={index}
+            compact={false}
+            placeholder="外部 .tres 引用…"
+            onSelect={(resPath) => {
+              if (!resPath) return;
+              onMutateDoc((draft) => {
+                const extId = ensureExtResource(
+                  draft,
+                  resPath,
+                  inferExtResourceType(resPath, "Resource"),
+                  index
+                );
+                updateFlattenedDictEntryValue(
+                  draft,
+                  parentDictField,
+                  entryIndex,
+                  { kind: "ext_resource", id: extId },
+                  index
+                );
+              });
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // Case 2: Dictionary[K, Array[SubResource]] ONLY — reuse SubResourceFieldBody list editor
+  if (
+    parentDictField.valueKind === "array" &&
+    parentDictField.valueElementKind === "sub_resource"
+  ) {
+    const virtualPropKey = "__dict_entry_array__";
+    const virtualArrayField: GdFieldDef = {
+      ...valueField,
+      name: virtualPropKey,
+    };
+    const virtualOwnerProps: TresProperty[] = [
+      { key: virtualPropKey, value: entry.value },
+    ];
+    return (
+      <SubResourceFieldBody
+        projectRoot={projectRoot}
+        field={virtualArrayField}
+        ownerProps={virtualOwnerProps}
+        doc={doc}
+        index={index}
+        fieldAliases={fieldAliases}
+        aliasDisplayMode={aliasDisplayMode}
+        depth={0}
+        onMutateDoc={(innerMutator) => {
+          onMutateDoc((draft) => {
+            const curEntries = getEffectiveDictEntries(draft, parentDictField);
+            const curEntry = curEntries[entryIndex];
+            if (!curEntry) return;
+            // Temporarily mount entry value on draft.resource.properties under synthetic key
+            const prevPropCount = draft.resource.properties.length;
+            draft.resource.properties.push({
+              key: virtualPropKey,
+              value: structuredClone(curEntry.value),
+            });
+            try {
+              innerMutator(draft);
+              const updatedProp = draft.resource.properties.find(
+                (p) => p.key === virtualPropKey
+              );
+              draft.resource.properties = draft.resource.properties.filter(
+                (p) => p.key !== virtualPropKey
+              );
+              if (updatedProp) {
+                updateFlattenedDictEntryValue(
+                  draft,
+                  parentDictField,
+                  entryIndex,
+                  updatedProp.value,
+                  index
+                );
+              }
+            } catch (err) {
+              if (draft.resource.properties.length > prevPropCount) {
+                draft.resource.properties = draft.resource.properties.filter(
+                  (p) => p.key !== virtualPropKey
+                );
+              }
+              throw err;
+            }
+          });
+        }}
+      />
+    );
+  }
+
+  // Case 3: Simple nested arrays (e.g. Dictionary[String, Array[int]]) or any other value kind -> CellEditor
+  return (
+    <div className="rounded-md border border-[#32323a] bg-[#212126] p-3">
+      <CellEditor
+        projectRoot={projectRoot}
+        field={valueField}
+        value={entry.value}
+        doc={doc}
+        index={index}
+        compact={false}
+        onChange={(updater) =>
+          onMutateDoc((draft) => {
+            const nextVal =
+              typeof updater === "function" ? updater(draft) : updater;
+            updateFlattenedDictEntryValue(
+              draft,
+              parentDictField,
+              entryIndex,
+              nextVal,
+              index
+            );
+          })
+        }
+      />
+    </div>
+  );
+};
+
 export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
   projectRoot,
   context,
@@ -1316,6 +1620,30 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
     onUpdateDoc(draft, context.field.name);
   };
 
+  const singleDictEntryInfo =
+    context &&
+    context.field.kind === "dictionary" &&
+    context.dictEntryIndex !== undefined
+      ? (() => {
+          const entries = getEffectiveDictEntries(context.doc, context.field);
+          const entry = entries[context.dictEntryIndex];
+          if (!entry) return null;
+          const keyOpts = getDictKeyEnumOptions(context.field, index);
+          const keyText = formatDictAtomChip(
+            entry.key,
+            context.field.keyKind,
+            keyOpts,
+            context.doc,
+            index,
+            { shortSubResourceOnly: true }
+          );
+          return {
+            entryIndex: context.dictEntryIndex,
+            keyText,
+          };
+        })()
+      : null;
+
   return (
     <aside
       style={{
@@ -1340,14 +1668,20 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Layers className="w-3.5 h-3.5 text-[#a1a1aa] shrink-0" />
                 <h3 className="text-xs font-semibold text-[#e4e4e7] font-mono truncate">
-                  {context.field.name}
+                  {singleDictEntryInfo
+                    ? `${context.field.name} › ${singleDictEntryInfo.keyText}`
+                    : context.field.name}
                 </h3>
                 <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-[#2c2c33] text-[#a1a1aa] border border-[#383840] shrink-0">
-                  {context.field.rawType}
+                  {singleDictEntryInfo
+                    ? context.field.valueRawType ?? context.field.rawType
+                    : context.field.rawType}
                 </span>
               </div>
               <div className="text-[11px] text-[#71717a] truncate mt-0.5">
-                {context.fileName}
+                {singleDictEntryInfo
+                  ? `${context.fileName} · #${singleDictEntryInfo.entryIndex + 1}`
+                  : context.fileName}
               </div>
             </>
           )}
@@ -1384,19 +1718,31 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
 
       {/* Drawer Body — completely clean blank when unselected */}
       <div className="flex-1 overflow-y-auto p-3.5">
-        {context && (
-          <SubResourceFieldBody
-            projectRoot={projectRoot}
-            field={context.field}
-            ownerProps={context.doc.resource.properties}
-            doc={context.doc}
-            index={index}
-            fieldAliases={fieldAliases}
-            aliasDisplayMode={aliasDisplayMode}
-            depth={0}
-            onMutateDoc={handleMutate}
-          />
-        )}
+        {context &&
+          (singleDictEntryInfo ? (
+            <SingleDictEntryDrawerBody
+              projectRoot={projectRoot}
+              parentDictField={context.field}
+              entryIndex={singleDictEntryInfo.entryIndex}
+              doc={context.doc}
+              index={index}
+              fieldAliases={fieldAliases}
+              aliasDisplayMode={aliasDisplayMode}
+              onMutateDoc={handleMutate}
+            />
+          ) : (
+            <SubResourceFieldBody
+              projectRoot={projectRoot}
+              field={context.field}
+              ownerProps={context.doc.resource.properties}
+              doc={context.doc}
+              index={index}
+              fieldAliases={fieldAliases}
+              aliasDisplayMode={aliasDisplayMode}
+              depth={0}
+              onMutateDoc={handleMutate}
+            />
+          ))}
       </div>
     </aside>
   );

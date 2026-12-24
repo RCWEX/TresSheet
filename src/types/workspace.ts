@@ -174,4 +174,6 @@ export interface LoadedTresRow {
 export interface SubResourceDrawerTarget {
   rowResPath: string;
   fieldName: string;
+  /** Optional 0-based entry index when opening a single entry of a flattened `Dictionary[K, V]` directly */
+  dictEntryIndex?: number;
 }

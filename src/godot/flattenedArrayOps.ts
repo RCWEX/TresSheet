@@ -5,6 +5,7 @@ import {
   TresDocument,
   TresValue,
 } from "./types";
+import type { BatchPasteRowUpdate } from "./cellClipboard";
 import {
   buildTypedArrayValue,
   cloneTresDocument,
@@ -251,4 +252,108 @@ export function computeFlattenedArrayMaxLength(
     if (len > maxLen) maxLen = len;
   }
   return maxLen;
+}
+
+export interface BatchRemoveArrayItemTarget {
+  rowResPath: string;
+  parentArrayField: GdFieldDef;
+  arrayIndex: number;
+}
+
+export interface BatchRemoveArrayItemsResult {
+  updates: BatchPasteRowUpdate[];
+  removedCount: number;
+  skippedBlankCount: number;
+}
+
+/**
+ * Removes one or more flattened `Array[T]` element slots (supporting single cell,
+ * same-column multi-selection, and cross-file multi-selection).
+ * Indices within each `(rowResPath, parentArrayField)` group are deduplicated and
+ * spliced strictly from highest index to lowest so index shifts never corrupt targets.
+ * Multiple removals within the same `.tres` file merge into a single cloned document
+ * for atomic Undo/Redo. Out-of-bounds blank slots are safely ignored with zero side effects.
+ */
+export function executeBatchRemoveFlattenedArrayElements(
+  docsByResPath: Map<string, TresDocument>,
+  targets: readonly BatchRemoveArrayItemTarget[],
+  index: GdProjectIndex
+): BatchRemoveArrayItemsResult {
+  const workingDrafts = new Map<string, TresDocument>();
+  const dirtyFieldsByRow = new Map<string, Set<string>>();
+  const grouped = new Map<
+    string,
+    { rowResPath: string; parentArrayField: GdFieldDef; indices: Set<number> }
+  >();
+  const groupOrder: string[] = [];
+
+  for (const t of targets) {
+    const key = `${t.rowResPath}::${t.parentArrayField.name}`;
+    let grp = grouped.get(key);
+    if (!grp) {
+      grp = {
+        rowResPath: t.rowResPath,
+        parentArrayField: t.parentArrayField,
+        indices: new Set<number>(),
+      };
+      grouped.set(key, grp);
+      groupOrder.push(key);
+    }
+    grp.indices.add(t.arrayIndex);
+  }
+
+  let removedCount = 0;
+  let skippedBlankCount = 0;
+
+  for (const key of groupOrder) {
+    const grp = grouped.get(key)!;
+    const baseDoc = docsByResPath.get(grp.rowResPath);
+    if (!baseDoc) continue;
+
+    const sortedDesc = Array.from(grp.indices).sort((a, b) => b - a);
+    for (const idxPos of sortedDesc) {
+      const existingDraft = workingDrafts.get(grp.rowResPath);
+      const probeDoc = existingDraft ?? baseDoc;
+      const curItems = getEffectiveArrayItems(probeDoc, grp.parentArrayField);
+      if (idxPos < 0 || idxPos >= curItems.length) {
+        skippedBlankCount++;
+        continue;
+      }
+
+      const draft = existingDraft ?? cloneTresDocument(baseDoc);
+      if (!existingDraft) {
+        workingDrafts.set(grp.rowResPath, draft);
+      }
+
+      if (
+        removeFlattenedArrayElement(draft, grp.parentArrayField, idxPos, index)
+      ) {
+        removedCount++;
+        let dirtySet = dirtyFieldsByRow.get(grp.rowResPath);
+        if (!dirtySet) {
+          dirtySet = new Set<string>();
+          dirtyFieldsByRow.set(grp.rowResPath, dirtySet);
+        }
+        dirtySet.add(grp.parentArrayField.name);
+      }
+    }
+  }
+
+  const updates: BatchPasteRowUpdate[] = [];
+  for (const [rowResPath, nextDoc] of workingDrafts.entries()) {
+    const dirtySet = dirtyFieldsByRow.get(rowResPath);
+    if (dirtySet && dirtySet.size > 0) {
+      updates.push({
+        rowResPath,
+        nextDoc,
+        dirtyFieldNames: Array.from(dirtySet),
+      });
+    }
+  }
+
+  return {
+    updates,
+    removedCount,
+    skippedBlankCount,
+  };
 }

@@ -52,25 +52,34 @@ import {
 import {
   computeFlattenedArrayMaxLength,
   createArrayElementFieldDef,
+  executeBatchRemoveFlattenedArrayElements,
   getEffectiveArrayItems,
   isFlattenableSimpleArrayField,
-  removeFlattenedArrayElement,
   removeFlattenedArrayIndexAcrossDocs,
   setFlattenedArrayElement,
 } from "../godot/flattenedArrayOps";
 import {
+  appendFlattenedDictEntry,
+  computeFlattenedDictMaxLength,
+  createDictEntryFieldDef,
   createDictValueFieldDef,
+  getDictFlattenMode,
   getDictKeyEnumOptions,
+  getEffectiveDictEntries,
   getFlattenedDictEntryValue,
   hasFlattenedDictKey,
   isDrawerDictField,
+  isFlattenableDictField,
   isFlattenableEnumDictField,
   isSimpleDictValueKind,
   setFlattenedDictEntry,
+  updateFlattenedDictEntryKey,
+  updateFlattenedDictEntryValue,
 } from "../godot/typedDictOps";
 import {
   isFlattenedArrayElementDirty,
   isFlattenedDictEntryDirty,
+  isFlattenedDictSlotDirty,
   isFlattenedDictValueEqualToScriptDefault,
   isFlattenedSubFieldDirty,
   isFlattenedSubResourceHeaderDirty,
@@ -81,6 +90,7 @@ import {
   BatchPasteTargetCell,
   CellClipboardEntry,
   copyCellToClipboard,
+  copyDictEntryToClipboard,
   executeBatchPaste,
   GridClipboardPayload,
   planBlockPasteCells,
@@ -117,6 +127,7 @@ import {
   LoadedTresRow,
   RowDensity,
   SheetConfig,
+  SubResourceDrawerTarget,
   TableViewMode,
 } from "../types/workspace";
 import { findMatchingSheetForTres } from "../utils/sheetNavigation";
@@ -127,6 +138,7 @@ import {
   CellValueUpdater,
 } from "./CellEditor";
 import { ExtResourcePicker } from "./ExtResourcePicker";
+import { FlattenedDictEntryCell } from "./TypedDictEditor";
 import { usePointerAxisReorder } from "../hooks/usePointerListReorder";
 import {
   ContextMenu,
@@ -165,7 +177,7 @@ interface DataGridProps {
   index: GdProjectIndex;
   columnWidths: Record<string, number>;
   collapsedGroups: Record<string, boolean>;
-  selectedDrawerCell: { rowResPath: string; fieldName: string } | null;
+  selectedDrawerCell: SubResourceDrawerTarget | null;
   disableKeyboardScroll?: boolean;
   onColumnWidthChange: (colKey: string, width: number) => void;
   onReorderRows: (fromResPath: string, toResPath: string) => void;
@@ -195,7 +207,11 @@ interface DataGridProps {
     mergeKey: string,
     mode: CoalescedEditFinishMode
   ) => void;
-  onOpenSubResourceDrawer: (rowResPath: string, fieldName: string) => void;
+  onOpenSubResourceDrawer: (
+    rowResPath: string,
+    fieldName: string,
+    dictEntryIndex?: number
+  ) => void;
   onSelectNonSubResource: () => void;
   onCloneRow: (row: LoadedTresRow) => void;
   onCopyFullTres: (row: LoadedTresRow) => void;
@@ -228,7 +244,8 @@ interface FieldItem {
   arrayIndex?: number;
   parentDictField?: GdFieldDef;
   dictEnumKey?: number;
-  /** Selectable per-file header cell of a flattened SubResource, Array[T], or Dictionary[Enum, Simple] group */
+  dictEntryIndex?: number;
+  /** Selectable per-file header cell of a flattened SubResource, Array[T], or Dictionary[K, V] group */
   isFlattenedHeader?: boolean;
   defaultWidth: number;
 }
@@ -241,9 +258,12 @@ interface FieldGroup {
   parentSubField?: GdFieldDef;
   parentArrayField?: GdFieldDef;
   parentDictField?: GdFieldDef;
+  dictFlattenMode?: "enum" | "entry";
   headerItem?: FieldItem;
   arrayDisplayLength?: number;
   arrayMaxDataLength?: number;
+  dictDisplayLength?: number;
+  dictMaxDataLength?: number;
 }
 
 interface CellEditSession extends CellCoord, CellEditRequest {}
@@ -451,6 +471,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
     () => new Set()
   );
   const [editingCell, setEditingCell] = useState<CellEditSession | null>(null);
+  const [pendingDictKeyFocus, setPendingDictKeyFocus] = useState<{
+    rowResPath: string;
+    fieldKey: string;
+    token: number;
+  } | null>(null);
   const [locatedFile, setLocatedFile] = useState<{
     resPath: string;
     token: number;
@@ -517,8 +542,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const [arrayRowContextMenu, setArrayRowContextMenu] = useState<{
     x: number;
     y: number;
-    parentArrayField: GdFieldDef;
-    arrayIndex: number;
+    slotKind: "array" | "dict_entry";
+    parentField: GdFieldDef;
+    slotIndex: number;
     isPureEmptyTrailing: boolean;
     currentDisplayLength: number;
     currentMaxDataLength: number;
@@ -1231,7 +1257,74 @@ export const DataGrid: React.FC<DataGridProps> = ({
             ? false
             : !!collapsedGroups[groupKey],
           parentDictField: f,
+          dictFlattenMode: "enum",
           headerItem,
+        });
+        continue;
+      }
+
+      if (getDictFlattenMode(f, index) === "entry" && flattenedFields[f.name]) {
+        const flattenedGroupName = baseGroupName
+          ? `${baseGroupName} › ${f.name}`
+          : f.name;
+        const groupKey = `${sheetId}::${flattenedGroupName}`;
+
+        if (parsedFieldSearch.isActive) {
+          const matchesDict = matchesFieldSearchItem(
+            {
+              key: f.name,
+              fieldName: f.name,
+              fieldAlias: getAlias(f),
+              groupName: flattenedGroupName,
+              groupAlias:
+                getGroupCustomName(flattenedGroupName) || getAlias(f),
+            },
+            parsedFieldSearch
+          );
+          if (!matchesDict) continue;
+        }
+
+        const maxDataLen = computeFlattenedDictMaxLength(rowDocs, f);
+        const virtualMin =
+          virtualArrayDisplayLengths[`${sheetId}::${f.name}`] ?? 0;
+        const displayLength = Math.max(maxDataLen, virtualMin);
+        const entryDefaultWidth = Math.max(
+          204,
+          Math.round(256 * getColPresetMultiplier(displaySettings.defaultColWidth))
+        );
+        const dictEntryItems: FieldItem[] = [];
+        for (let i = 0; i < displayLength; i++) {
+          const entryField = createDictEntryFieldDef(f, i);
+          dictEntryItems.push({
+            key: `${f.name}[entry:${i}]`,
+            groupName: flattenedGroupName,
+            field: entryField,
+            parentDictField: f,
+            dictEntryIndex: i,
+            defaultWidth: entryDefaultWidth,
+          });
+        }
+
+        const headerItem: FieldItem = {
+          key: `__hdr__:${f.name}`,
+          groupName: flattenedGroupName,
+          field: f,
+          isFlattenedHeader: true,
+          defaultWidth: getDefaultFieldWidth(f, displaySettings.defaultColWidth),
+        };
+
+        groups.push({
+          groupKey,
+          label: flattenedGroupName,
+          items: dictEntryItems,
+          collapsed: parsedFieldSearch.isActive
+            ? false
+            : !!collapsedGroups[groupKey],
+          parentDictField: f,
+          dictFlattenMode: "entry",
+          headerItem,
+          dictDisplayLength: displayLength,
+          dictMaxDataLength: maxDataLen,
         });
         continue;
       }
@@ -1474,6 +1567,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     setSelectionCursor(null);
     setSelectedCellKeys(new Set());
     setEditingCell(null);
+    setPendingDictKeyFocus(null);
     setCopiedSource(null);
     clearHoldExpandedTarget();
     cancelLocatedHighlight();
@@ -1932,12 +2026,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
   const isBlankFlattenedDictCell = useCallback(
     (row: LoadedTresRow, item: FieldItem): boolean => {
-      if (!item.parentDictField || item.dictEnumKey === undefined) return false;
-      return !hasFlattenedDictKey(
-        row.doc,
-        item.parentDictField,
-        item.dictEnumKey
-      );
+      if (!item.parentDictField) return false;
+      if (item.dictEnumKey !== undefined) {
+        return !hasFlattenedDictKey(
+          row.doc,
+          item.parentDictField,
+          item.dictEnumKey
+        );
+      }
+      if (item.dictEntryIndex !== undefined) {
+        const entries = getEffectiveDictEntries(row.doc, item.parentDictField);
+        return item.dictEntryIndex >= entries.length;
+      }
+      return false;
     },
     []
   );
@@ -2049,6 +2150,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
           index
         );
       }
+      if (item.parentDictField && item.dictEntryIndex !== undefined) {
+        if (!row.dirtyFields.includes(item.parentDictField.name)) return false;
+        return isFlattenedDictSlotDirty(
+          row.baselineDoc,
+          row.doc,
+          item.parentDictField,
+          item.dictEntryIndex,
+          index
+        );
+      }
       if (item.parentArrayField && item.arrayIndex !== undefined) {
         if (!row.dirtyFields.includes(item.parentArrayField.name)) return false;
         return isFlattenedArrayElementDirty(
@@ -2136,7 +2247,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
   const isDrawerSubResourceCell = useCallback(
     (row: LoadedTresRow, item: FieldItem): boolean => {
-      if (item.parentSubField) return false;
+      if (item.parentSubField || item.parentDictField) return false;
       if (item.field.kind === "sub_resource") {
         return (
           resolveSingleSubResourceCellMode(
@@ -2404,6 +2515,32 @@ export const DataGrid: React.FC<DataGridProps> = ({
     [moveSelection]
   );
 
+  const closeDrawerIfDictEntryAffected = useCallback(
+    (
+      affected: readonly {
+        rowResPath: string;
+        fieldName: string;
+        deletedIndex: number | "whole";
+      }[]
+    ) => {
+      if (!selectedDrawerCell || selectedDrawerCell.dictEntryIndex === undefined) {
+        return;
+      }
+      for (const hit of affected) {
+        if (
+          hit.rowResPath === selectedDrawerCell.rowResPath &&
+          hit.fieldName === selectedDrawerCell.fieldName &&
+          (hit.deletedIndex === "whole" ||
+            hit.deletedIndex <= selectedDrawerCell.dictEntryIndex)
+        ) {
+          onSelectNonSubResource();
+          return;
+        }
+      }
+    },
+    [onSelectNonSubResource, selectedDrawerCell]
+  );
+
   const handleCellChange = useCallback(
     (
       row: LoadedTresRow,
@@ -2488,10 +2625,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
         const nextVal =
           typeof updater === "function" ? updater(draft) : updater;
         setPropertyInList(draft.resource.properties, item.field.name, nextVal);
+        if (item.field.kind === "dictionary") {
+          closeDrawerIfDictEntryAffected([
+            {
+              rowResPath: row.resPath,
+              fieldName: item.field.name,
+              deletedIndex: "whole",
+            },
+          ]);
+        }
         onUpdateRowDoc(row.resPath, draft, item.field.name, options);
       }
     },
     [
+      closeDrawerIfDictEntryAffected,
       index,
       isLockedExtSubCell,
       isNonInstantiableNullSubCell,
@@ -2529,6 +2676,100 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
+  const handleAppendDictEntryCell = useCallback(
+    (row: LoadedTresRow, item: FieldItem) => {
+      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
+      const dictField = item.parentDictField;
+      const curEntries = getEffectiveDictEntries(row.doc, dictField);
+      if (item.dictEntryIndex !== curEntries.length) return;
+
+      const draft = cloneTresDocument(row.doc);
+      const res = appendFlattenedDictEntry(draft, dictField, index);
+      if (!res.appended) {
+        onNotify(res.exhaustedReason ?? "无法继续添加", true);
+        return;
+      }
+      setCopiedSource(null);
+      onUpdateRowDoc(row.resPath, draft, dictField.name);
+      selectCell(row, item);
+      setPendingDictKeyFocus({
+        rowResPath: row.resPath,
+        fieldKey: item.key,
+        token: ++editTokenRef.current,
+      });
+    },
+    [index, onNotify, onUpdateRowDoc, selectCell]
+  );
+
+  const handleDictEntryCommitKey = useCallback(
+    (row: LoadedTresRow, item: FieldItem, nextKey: TresValue) => {
+      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
+      setCopiedSource(null);
+      const draft = cloneTresDocument(row.doc);
+      if (
+        !updateFlattenedDictEntryKey(
+          draft,
+          item.parentDictField,
+          item.dictEntryIndex,
+          nextKey,
+          index
+        )
+      ) {
+        return;
+      }
+      onUpdateRowDoc(row.resPath, draft, item.parentDictField.name);
+    },
+    [index, onUpdateRowDoc]
+  );
+
+  const handleDictEntryCommitKeyWithDraft = useCallback(
+    (
+      row: LoadedTresRow,
+      item: FieldItem,
+      updater: (draftDoc: TresDocument) => TresValue
+    ) => {
+      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
+      setCopiedSource(null);
+      const draft = cloneTresDocument(row.doc);
+      const nextKey = updater(draft);
+      if (
+        !updateFlattenedDictEntryKey(
+          draft,
+          item.parentDictField,
+          item.dictEntryIndex,
+          nextKey,
+          index
+        )
+      ) {
+        return;
+      }
+      onUpdateRowDoc(row.resPath, draft, item.parentDictField.name);
+    },
+    [index, onUpdateRowDoc]
+  );
+
+  const handleDictEntryCommitValue = useCallback(
+    (row: LoadedTresRow, item: FieldItem, updater: CellValueUpdater) => {
+      if (!item.parentDictField || item.dictEntryIndex === undefined) return;
+      setCopiedSource(null);
+      const draft = cloneTresDocument(row.doc);
+      const nextVal = typeof updater === "function" ? updater(draft) : updater;
+      if (
+        !updateFlattenedDictEntryValue(
+          draft,
+          item.parentDictField,
+          item.dictEntryIndex,
+          nextVal,
+          index
+        )
+      ) {
+        return;
+      }
+      onUpdateRowDoc(row.resPath, draft, item.parentDictField.name);
+    },
+    [index, onUpdateRowDoc]
+  );
+
   // Shared cell actions used by both keyboard shortcuts and data cell context menu
   const performEditCell = useCallback(
     (row: LoadedTresRow, item: FieldItem) => {
@@ -2537,6 +2778,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
         return;
       }
       if (isCellReadOnly(row, item)) return;
+      if (item.parentDictField && item.dictEntryIndex !== undefined) {
+        const curEntries = getEffectiveDictEntries(
+          row.doc,
+          item.parentDictField
+        );
+        if (item.dictEntryIndex === curEntries.length) {
+          handleAppendDictEntryCell(row, item);
+        } else if (item.dictEntryIndex < curEntries.length) {
+          requestEditCell(row, item, "edit");
+        }
+        return;
+      }
       if (item.field.kind === "bool") {
         if (isBlankVirtualCell(row, item)) {
           handleCellChange(row, item, { kind: "bool", value: true });
@@ -2566,6 +2819,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     },
     [
       getCellValue,
+      handleAppendDictEntryCell,
       handleCellChange,
       isBlankVirtualCell,
       isCellReadOnly,
@@ -2655,14 +2909,22 @@ export const DataGrid: React.FC<DataGridProps> = ({
             rowEntries.push(null);
             continue;
           }
-          const val = getCellValue(srcRow, srcItem);
-          const entry = copyCellToClipboard(
-            getCellDoc(srcRow, srcItem),
-            srcItem.field,
-            val,
-            index,
-            srcRow.fileName
-          );
+          const entry =
+            srcItem.parentDictField && srcItem.dictEntryIndex !== undefined
+              ? copyDictEntryToClipboard(
+                  srcRow.doc,
+                  srcItem.parentDictField,
+                  srcItem.dictEntryIndex,
+                  index,
+                  srcRow.fileName
+                )
+              : copyCellToClipboard(
+                  getCellDoc(srcRow, srcItem),
+                  srcItem.field,
+                  getCellValue(srcRow, srcItem),
+                  index,
+                  srcRow.fileName
+                );
           rowEntries.push(entry);
           if (entry) {
             validCopied++;
@@ -2804,6 +3066,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             arrayIndex: targetItem.arrayIndex,
             parentDictField: targetItem.parentDictField,
             dictEnumKey: targetItem.dictEnumKey,
+            dictEntryIndex: targetItem.dictEntryIndex,
             entry: clip.singleEntry,
           });
           pastedKeys.add(key);
@@ -2864,6 +3127,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             arrayIndex: targetItem.arrayIndex,
             parentDictField: targetItem.parentDictField,
             dictEnumKey: targetItem.dictEnumKey,
+            dictEntryIndex: targetItem.dictEntryIndex,
             entry,
           });
           pastedKeys.add(cellKeyOf(targetRow.resPath, targetItem.key));
@@ -2978,6 +3242,12 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       const targets: BatchResetTargetCell[] = [];
       const affectedArrayFields = new Set<string>();
+      const affectedDictEntryFields = new Set<string>();
+      const deletedDictHits: {
+        rowResPath: string;
+        fieldName: string;
+        deletedIndex: number | "whole";
+      }[] = [];
       let lockedSkippedCount = 0;
       for (const key of effectiveSelectedKeys) {
         const parsed = parseCellKey(key);
@@ -2992,6 +3262,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (targetItem.parentArrayField) {
           affectedArrayFields.add(targetItem.parentArrayField.name);
         }
+        if (targetItem.parentDictField && targetItem.dictEntryIndex !== undefined) {
+          affectedDictEntryFields.add(targetItem.parentDictField.name);
+          const curEntries = getEffectiveDictEntries(
+            targetRow.doc,
+            targetItem.parentDictField
+          );
+          if (targetItem.dictEntryIndex < curEntries.length) {
+            deletedDictHits.push({
+              rowResPath: targetRow.resPath,
+              fieldName: targetItem.parentDictField.name,
+              deletedIndex: targetItem.dictEntryIndex,
+            });
+          }
+        } else if (
+          !targetItem.parentDictField &&
+          targetItem.field.kind === "dictionary"
+        ) {
+          deletedDictHits.push({
+            rowResPath: targetRow.resPath,
+            fieldName: targetItem.field.name,
+            deletedIndex: "whole",
+          });
+        }
         targets.push({
           rowResPath: parsed.rowResPath,
           field: targetItem.field,
@@ -3000,6 +3293,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           arrayIndex: targetItem.arrayIndex,
           parentDictField: targetItem.parentDictField,
           dictEnumKey: targetItem.dictEnumKey,
+          dictEntryIndex: targetItem.dictEntryIndex,
         });
       }
 
@@ -3012,7 +3306,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
       const result = executeBatchClear(docsByResPath, targets, index);
       if (result.updates.length > 0) {
-        // Keep current flattened array row count stable while editing after tail pop so focus does not jump
+        // Keep current flattened array/dict row counts stable while editing after deletion so focus does not jump
         for (const arrFieldName of affectedArrayFields) {
           const grp = fieldGroups.find(
             (g) => g.parentArrayField?.name === arrFieldName
@@ -3024,6 +3318,20 @@ export const DataGrid: React.FC<DataGridProps> = ({
             );
           }
         }
+        for (const dictFieldName of affectedDictEntryFields) {
+          const grp = fieldGroups.find(
+            (g) =>
+              g.parentDictField?.name === dictFieldName &&
+              g.dictFlattenMode === "entry"
+          );
+          if (grp) {
+            pinVirtualArrayDisplayLength(
+              dictFieldName,
+              grp.dictDisplayLength ?? grp.items.length
+            );
+          }
+        }
+        closeDrawerIfDictEntryAffected(deletedDictHits);
         if (onBatchUpdateRowDocs) {
           onBatchUpdateRowDocs(result.updates);
         } else {
@@ -3046,14 +3354,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
       }
 
       if (!opts?.silent) {
-        if (result.clearedCount > 0) {
-          onNotify(
-            result.clearedCount === 1
-              ? "已清空单元格"
-              : `已清空 ${result.clearedCount} 个单元格`
+        const allDictEntries =
+          targets.length > 0 &&
+          targets.every(
+            (t) => t.parentDictField && t.dictEntryIndex !== undefined
           );
+        if (result.clearedCount > 0) {
+          if (allDictEntries) {
+            onNotify(
+              result.clearedCount === 1
+                ? "已删除键值对"
+                : `已删除 ${result.clearedCount} 个键值对`
+            );
+          } else {
+            onNotify(
+              result.clearedCount === 1
+                ? "已清空单元格"
+                : `已清空 ${result.clearedCount} 个单元格`
+            );
+          }
         } else if (result.alreadyClearedCount > 0 && result.skippedCount === 0) {
-          onNotify("所选单元格已是空值或默认值");
+          if (!allDictEntries) {
+            onNotify("所选单元格已是空值或默认值");
+          }
         } else if (result.skippedCount > 0 && result.alreadyClearedCount === 0) {
           onNotify("所选单元格不支持清空", true);
         } else if (result.alreadyClearedCount > 0 && result.skippedCount > 0) {
@@ -3064,6 +3387,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       return result;
     },
     [
+      closeDrawerIfDictEntryAffected,
       copiedSource,
       index,
       isLockedExtSubCell,
@@ -3077,34 +3401,96 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ]
   );
 
-  const handleRemoveSingleArrayCellItem = useCallback(
-    (row: LoadedTresRow, item: FieldItem) => {
-      if (!item.parentArrayField || item.arrayIndex === undefined) return;
-      const arrField = item.parentArrayField;
-      const idxPos = item.arrayIndex;
-      const grp = fieldGroups.find(
-        (g) => g.parentArrayField?.name === arrField.name
-      );
-      if (grp) {
-        pinVirtualArrayDisplayLength(
-          arrField.name,
-          grp.arrayDisplayLength ?? grp.items.length
-        );
+  const performShiftDeleteArrayItems = useCallback(
+    (effectiveSelectedKeys: Set<string>) => {
+      const docsByResPath = new Map<string, TresDocument>();
+      const rowByResPath = new Map<string, LoadedTresRow>();
+      for (const r of rows) {
+        docsByResPath.set(r.resPath, r.doc);
+        rowByResPath.set(r.resPath, r);
       }
-      const draft = cloneTresDocument(row.doc);
-      if (!removeFlattenedArrayElement(draft, arrField, idxPos, index)) {
+      const fieldByKey = new Map<string, FieldItem>();
+      for (const f of visibleFieldItems) fieldByKey.set(f.key, f);
+
+      const targets: {
+        rowResPath: string;
+        parentArrayField: GdFieldDef;
+        arrayIndex: number;
+      }[] = [];
+      const affectedArrayFields = new Set<string>();
+
+      for (const key of effectiveSelectedKeys) {
+        const parsed = parseCellKey(key);
+        if (!parsed) continue;
+        const targetRow = rowByResPath.get(parsed.rowResPath);
+        const targetItem = fieldByKey.get(parsed.fieldKey);
+        if (
+          !targetRow ||
+          !targetItem ||
+          !targetItem.parentArrayField ||
+          targetItem.arrayIndex === undefined
+        ) {
+          continue;
+        }
+        affectedArrayFields.add(targetItem.parentArrayField.name);
+        targets.push({
+          rowResPath: targetRow.resPath,
+          parentArrayField: targetItem.parentArrayField,
+          arrayIndex: targetItem.arrayIndex,
+        });
+      }
+
+      if (targets.length === 0) return;
+
+      const result = executeBatchRemoveFlattenedArrayElements(
+        docsByResPath,
+        targets,
+        index
+      );
+      if (result.updates.length === 0) {
+        // Safe no-op on blank slots
         return;
       }
+
+      for (const arrFieldName of affectedArrayFields) {
+        const grp = fieldGroups.find(
+          (g) => g.parentArrayField?.name === arrFieldName
+        );
+        if (grp) {
+          pinVirtualArrayDisplayLength(
+            arrFieldName,
+            grp.arrayDisplayLength ?? grp.items.length
+          );
+        }
+      }
+
+      if (onBatchUpdateRowDocs) {
+        onBatchUpdateRowDocs(result.updates);
+      } else {
+        for (const upd of result.updates) {
+          onUpdateRowDoc(
+            upd.rowResPath,
+            upd.nextDoc,
+            upd.dirtyFieldNames[0] ?? ""
+          );
+        }
+      }
       setCopiedSource(null);
-      onUpdateRowDoc(row.resPath, draft, arrField.name);
-      onNotify(`已移除 ${arrField.name}[${idxPos}]`);
+      onNotify(
+        result.removedCount === 1
+          ? "已移除数组项"
+          : `已移除 ${result.removedCount} 个数组项`
+      );
     },
     [
       fieldGroups,
       index,
+      onBatchUpdateRowDocs,
       onNotify,
       onUpdateRowDoc,
       pinVirtualArrayDisplayLength,
+      rows,
+      visibleFieldItems,
     ]
   );
 
@@ -3242,6 +3628,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           arrayIndex: targetItem.arrayIndex,
           parentDictField: targetItem.parentDictField,
           dictEnumKey: targetItem.dictEnumKey,
+          dictEntryIndex: targetItem.dictEntryIndex,
         });
       }
 
@@ -3627,6 +4014,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
           notifyAbstractSubGuidance();
           return;
         }
+        if (
+          !e.shiftKey &&
+          !isLocked &&
+          effectiveSelectedKeys.size <= 1 &&
+          item.parentDictField &&
+          item.dictEntryIndex !== undefined
+        ) {
+          const curEntries = getEffectiveDictEntries(
+            row.doc,
+            item.parentDictField
+          );
+          if (item.dictEntryIndex === curEntries.length) {
+            handleAppendDictEntryCell(row, item);
+            return;
+          }
+          moveSelection(effectiveFocus, "down", false);
+          return;
+        }
         if (!e.shiftKey && !isLocked && item.field.kind === "bool") {
           if (isBlank) {
             handleCellChange(row, item, { kind: "bool", value: true });
@@ -3675,10 +4080,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
         return;
       }
 
-      // 5b. Delete: type-safe clear / reset across selected cells (single or multi-selection, atomic Undo/Redo)
+      // 5b. Delete / Shift+Delete:
+      // - Shift+Delete: directly splice flattened Array[T] element slot(s) (atomic Undo/Redo, pins row count)
+      // - Delete: type-safe clear / reset (or delete entry in flattened Dictionary) across selected cells
       if (e.key === "Delete") {
         e.preventDefault();
-        performClearSelection(effectiveSelectedKeys);
+        if (e.shiftKey) {
+          performShiftDeleteArrayItems(effectiveSelectedKeys);
+        } else {
+          performClearSelection(effectiveSelectedKeys);
+        }
         return;
       }
 
@@ -3688,6 +4099,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (isLockedExtSubCell(row, item)) return;
         if (isNonInstantiableNullSubCell(row, item)) {
           notifyAbstractSubGuidance();
+          return;
+        }
+        if (item.parentDictField && item.dictEntryIndex !== undefined) {
+          const curEntries = getEffectiveDictEntries(
+            row.doc,
+            item.parentDictField
+          );
+          if (item.dictEntryIndex === curEntries.length) {
+            handleAppendDictEntryCell(row, item);
+          } else if (item.dictEntryIndex < curEntries.length) {
+            requestEditCell(row, item, "edit");
+          }
           return;
         }
         if (
@@ -3783,6 +4206,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     blurGridControlFocus,
     clearSelection,
     getCellValue,
+    handleAppendDictEntryCell,
     handleCellChange,
     isBlankVirtualCell,
     isDrawerSubResourceCell,
@@ -3798,6 +4222,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     performCopySelection,
     performCutSelection,
     performPasteSelection,
+    performShiftDeleteArrayItems,
   ]);
 
   const handleGridMouseDownCapture = useCallback(
@@ -4114,6 +4539,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
       notifyAbstractSubGuidance();
       return;
     }
+    if (item.parentDictField && item.dictEntryIndex !== undefined) {
+      const curEntries = getEffectiveDictEntries(row.doc, item.parentDictField);
+      if (item.dictEntryIndex === curEntries.length) {
+        handleAppendDictEntryCell(row, item);
+      }
+      return;
+    }
     if (isBlankVirtualCell(row, item) && item.field.kind === "bool") {
       handleCellChange(row, item, { kind: "bool", value: true });
       return;
@@ -4295,18 +4727,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 : "bg-[#9a86c8]"
             }`}
           />
-          <span className="font-semibold text-[#ececf0] truncate">
+          <span className="font-semibold text-[#ececf0] shrink-0 max-w-[calc(100%-12px)] truncate">
             {primaryTitle}
           </span>
           {rawTitle &&
             showRawAlias &&
             displaySettings.aliasDisplayMode === "alias_with_raw" && (
-              <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] truncate">
+              <span className="text-[0.85em] font-mono font-normal text-[#6b6b76] min-w-0 shrink truncate">
                 {rawTitle}
               </span>
             )}
           {parentGroupLabel !== null && (
-            <span className="text-[0.88em] font-normal text-[#7e7e8c] truncate">
+            <span className="text-[0.88em] font-normal text-[#7e7e8c] min-w-0 shrink truncate">
               · {parentGroupLabel}
             </span>
           )}
@@ -4449,7 +4881,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 item.field.kind === "array"
                   ? "将该数组按索引平铺展开"
                   : item.field.kind === "dictionary"
-                  ? "将该字典按枚举键平铺展开"
+                  ? getDictFlattenMode(item.field, index) === "enum"
+                    ? "将该字典按枚举键平铺展开"
+                    : "将该字典按条目平铺展开"
                   : "将该 SubResource 属性打平展开"
               }
               onClick={(e) => {
@@ -4696,28 +5130,37 @@ export const DataGrid: React.FC<DataGridProps> = ({
           return Boolean(r && it && isLockedExtSubCell(r, it));
         });
         const hasClipboard = Boolean(activeClipboardRef.current);
-        let singleArrayItemRemoval: {
-          row: LoadedTresRow;
-          item: FieldItem;
-          isMiddle: boolean;
-        } | null = null;
-        if (
-          isSingle &&
-          targetRow &&
-          targetItem &&
-          targetItem.parentArrayField &&
-          targetItem.arrayIndex !== undefined
-        ) {
-          const curItems = getEffectiveArrayItems(
-            targetRow.doc,
-            targetItem.parentArrayField
-          );
-          if (targetItem.arrayIndex < curItems.length) {
-            singleArrayItemRemoval = {
-              row: targetRow,
-              item: targetItem,
-              isMiddle: targetItem.arrayIndex < curItems.length - 1,
-            };
+        let hasPopulatedArrayItemRemoval = false;
+        let allSelectedDictEntry = effectiveSelectedKeys.size > 0;
+        let hasPopulatedDictEntry = false;
+        for (const k of effectiveSelectedKeys) {
+          const parsed = parseCellKey(k);
+          if (!parsed) {
+            allSelectedDictEntry = false;
+            continue;
+          }
+          const r = rows.find((rr) => rr.resPath === parsed.rowResPath);
+          const it = visibleFieldItems.find((fi) => fi.key === parsed.fieldKey);
+          if (!r || !it) {
+            allSelectedDictEntry = false;
+            continue;
+          }
+          if (it.parentArrayField && it.arrayIndex !== undefined) {
+            const curItems = getEffectiveArrayItems(r.doc, it.parentArrayField);
+            if (it.arrayIndex < curItems.length) {
+              hasPopulatedArrayItemRemoval = true;
+            }
+          }
+          if (it.parentDictField && it.dictEntryIndex !== undefined) {
+            const curEntries = getEffectiveDictEntries(
+              r.doc,
+              it.parentDictField
+            );
+            if (it.dictEntryIndex < curEntries.length) {
+              hasPopulatedDictEntry = true;
+            }
+          } else {
+            allSelectedDictEntry = false;
           }
         }
 
@@ -4773,48 +5216,63 @@ export const DataGrid: React.FC<DataGridProps> = ({
               粘贴
             </ContextMenuItem>
             <ContextMenuSeparator />
-            <ContextMenuItem
-              icon={<Eraser className="w-3 h-3" />}
-              shortcut="Delete"
-              disabled={allSelectedLocked}
-              onClick={() => {
-                if (!allSelectedLocked) {
-                  performClearSelection(effectiveSelectedKeys);
-                }
-                setCellContextMenu(null);
-              }}
-            >
-              清空
-            </ContextMenuItem>
-            <ContextMenuItem
-              icon={<RotateCcw className="w-3 h-3" />}
-              disabled={allSelectedLocked}
-              onClick={() => {
-                if (!allSelectedLocked) {
-                  performResetSelection(effectiveSelectedKeys);
-                }
-                setCellContextMenu(null);
-              }}
-            >
-              重置
-            </ContextMenuItem>
-            {singleArrayItemRemoval && (
+            {allSelectedDictEntry ? (
+              <ContextMenuItem
+                danger
+                icon={<Trash2 className="w-3 h-3" />}
+                shortcut="Delete"
+                disabled={!hasPopulatedDictEntry}
+                onClick={() => {
+                  if (hasPopulatedDictEntry) {
+                    performClearSelection(effectiveSelectedKeys);
+                  }
+                  setCellContextMenu(null);
+                }}
+              >
+                删除此键值对
+              </ContextMenuItem>
+            ) : (
+              <>
+                <ContextMenuItem
+                  icon={<Eraser className="w-3 h-3" />}
+                  shortcut="Delete"
+                  disabled={allSelectedLocked}
+                  onClick={() => {
+                    if (!allSelectedLocked) {
+                      performClearSelection(effectiveSelectedKeys);
+                    }
+                    setCellContextMenu(null);
+                  }}
+                >
+                  清空
+                </ContextMenuItem>
+                <ContextMenuItem
+                  icon={<RotateCcw className="w-3 h-3" />}
+                  disabled={allSelectedLocked}
+                  onClick={() => {
+                    if (!allSelectedLocked) {
+                      performResetSelection(effectiveSelectedKeys);
+                    }
+                    setCellContextMenu(null);
+                  }}
+                >
+                  重置
+                </ContextMenuItem>
+              </>
+            )}
+            {hasPopulatedArrayItemRemoval && (
               <>
                 <ContextMenuSeparator />
                 <ContextMenuItem
                   danger
                   icon={<Trash2 className="w-3 h-3" />}
+                  shortcut="Shift+Del"
                   onClick={() => {
-                    handleRemoveSingleArrayCellItem(
-                      singleArrayItemRemoval!.row,
-                      singleArrayItemRemoval!.item
-                    );
+                    performShiftDeleteArrayItems(effectiveSelectedKeys);
                     setCellContextMenu(null);
                   }}
                 >
-                  {singleArrayItemRemoval.isMiddle
-                    ? "移除此项（后续前移）"
-                    : "移除此数组项"}
+                  移除此项
                 </ContextMenuItem>
               </>
             )}
@@ -4829,14 +5287,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
           widthClass="w-52"
         >
           <ContextMenuHeader mono>
-            {`${arrayRowContextMenu.parentArrayField.name}[${arrayRowContextMenu.arrayIndex}]`}
+            {arrayRowContextMenu.slotKind === "dict_entry"
+              ? `${arrayRowContextMenu.parentField.name} #${arrayRowContextMenu.slotIndex + 1}`
+              : `${arrayRowContextMenu.parentField.name}[${arrayRowContextMenu.slotIndex}]`}
           </ContextMenuHeader>
           {arrayRowContextMenu.isPureEmptyTrailing ? (
             <ContextMenuItem
               icon={<X className="w-3 h-3" />}
               onClick={() => {
                 removeVirtualArraySlot(
-                  arrayRowContextMenu.parentArrayField,
+                  arrayRowContextMenu.parentField,
                   arrayRowContextMenu.currentDisplayLength,
                   arrayRowContextMenu.currentMaxDataLength
                 );
@@ -4851,13 +5311,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
               icon={<Trash2 className="w-3 h-3" />}
               onClick={() => {
                 handleRemoveArrayIndexAcrossAllFiles(
-                  arrayRowContextMenu.parentArrayField,
-                  arrayRowContextMenu.arrayIndex
+                  arrayRowContextMenu.parentField,
+                  arrayRowContextMenu.slotIndex
                 );
                 setArrayRowContextMenu(null);
               }}
             >
-              {`删除第 [${arrayRowContextMenu.arrayIndex}] 项（全部文件）`}
+              {`删除第 [${arrayRowContextMenu.slotIndex}] 项（全部文件）`}
             </ContextMenuItem>
           )}
         </ContextMenu>
@@ -5063,6 +5523,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
           }
           onChange={(updater) => handleCellChange(row, headerItem, updater)}
           onMutateDoc={(mutator) => handleMutateRowDoc(row, headerItem, mutator)}
+          onOpenSubResourceDrawer={() =>
+            onOpenSubResourceDrawer(row.resPath, group.parentDictField!.name)
+          }
         />
       );
     }
@@ -5554,7 +6017,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 <span
                                   data-tooltip={
                                     customGroupName ||
-                                    getAlias(flattenedParent)
+                                    getAlias(flattenedParent) ||
+                                    group.label.includes(" › ")
                                       ? group.label
                                       : undefined
                                   }
@@ -5581,7 +6045,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     }
                                     beginEditGroupName(group.label);
                                   }}
-                                  className="inline-flex items-center gap-1.5 min-w-0 truncate"
+                                  className="inline-flex items-center gap-1.5 min-w-0 overflow-hidden"
                                 >
                                   {renderGroupTitleText(
                                     group.label,
@@ -5843,13 +6307,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           (index.classes[item.field.resourceType]?.allFields
                             .length ?? 0) > 0) ||
                           isFlattenableSimpleArrayField(item.field) ||
-                          isFlattenableEnumDictField(item.field, index));
+                          isFlattenableDictField(item.field));
                       const isArrayElemRow = Boolean(item.parentArrayField);
                       const isDictElemRow = Boolean(item.parentDictField);
+                      const isDictEntryRow = Boolean(
+                        item.parentDictField && item.dictEntryIndex !== undefined
+                      );
                       const isPureEmptyArrayRow = Boolean(
                         isArrayElemRow &&
                           item.arrayIndex !== undefined &&
                           item.arrayIndex >= (group.arrayMaxDataLength ?? 0)
+                      );
+                      const isPureEmptyDictEntryRow = Boolean(
+                        isDictEntryRow &&
+                          item.dictEntryIndex !== undefined &&
+                          item.dictEntryIndex >= (group.dictMaxDataLength ?? 0)
                       );
                       const alias =
                         isArrayElemRow || isDictElemRow
@@ -5892,6 +6364,32 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               beginEditAlias(item);
                             }}
                             onContextMenu={(e) => {
+                              if (
+                                isPureEmptyDictEntryRow &&
+                                item.parentDictField &&
+                                item.dictEntryIndex !== undefined
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setContextMenu(null);
+                                setFieldContextMenu(null);
+                                setGroupContextMenu(null);
+                                setCellContextMenu(null);
+                                setArrayRowContextMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  slotKind: "dict_entry",
+                                  parentField: item.parentDictField,
+                                  slotIndex: item.dictEntryIndex,
+                                  isPureEmptyTrailing: true,
+                                  currentDisplayLength:
+                                    group.dictDisplayLength ??
+                                    group.items.length,
+                                  currentMaxDataLength:
+                                    group.dictMaxDataLength ?? 0,
+                                });
+                                return;
+                              }
                               if (isDictElemRow) return;
                               if (
                                 isArrayElemRow &&
@@ -5907,8 +6405,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 setArrayRowContextMenu({
                                   x: e.clientX,
                                   y: e.clientY,
-                                  parentArrayField: item.parentArrayField,
-                                  arrayIndex: item.arrayIndex,
+                                  slotKind: "array",
+                                  parentField: item.parentArrayField,
+                                  slotIndex: item.arrayIndex,
                                   isPureEmptyTrailing: isPureEmptyArrayRow,
                                   currentDisplayLength:
                                     group.arrayDisplayLength ??
@@ -5945,6 +6444,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                         group.items.length,
                                       group.arrayMaxDataLength ?? 0
                                     )
+                                : isPureEmptyDictEntryRow && item.parentDictField
+                                ? () =>
+                                    removeVirtualArraySlot(
+                                      item.parentDictField!,
+                                      group.dictDisplayLength ??
+                                        group.items.length,
+                                      group.dictMaxDataLength ?? 0
+                                    )
                                 : undefined
                             )}
                           </td>
@@ -5962,12 +6469,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               row,
                               item
                             );
-                            const isDrawerActive =
-                              !item.parentSubField &&
-                              !item.parentArrayField &&
-                              !item.parentDictField &&
-                              selectedDrawerCell?.rowResPath === row.resPath &&
-                              selectedDrawerCell?.fieldName === item.field.name;
+                            const isDrawerActive = isDictEntryRow
+                              ? selectedDrawerCell?.rowResPath === row.resPath &&
+                                selectedDrawerCell?.fieldName ===
+                                  item.parentDictField?.name &&
+                                selectedDrawerCell?.dictEntryIndex ===
+                                  item.dictEntryIndex
+                              : !item.parentSubField &&
+                                !item.parentArrayField &&
+                                !item.parentDictField &&
+                                selectedDrawerCell?.rowResPath === row.resPath &&
+                                selectedDrawerCell?.fieldName ===
+                                  item.field.name &&
+                                selectedDrawerCell?.dictEntryIndex === undefined;
                             const isLocked = isLockedExtSubCell(row, item);
                             const isBlank = isBlankVirtualCell(row, item);
                             const isNonInstNull = isNonInstantiableNullSubCell(
@@ -6082,6 +6596,86 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 }`}
                               >
                                 <div className={isLocked ? "opacity-70" : undefined}>
+                                  {item.parentDictField &&
+                                  item.dictEntryIndex !== undefined ? (
+                                    <FlattenedDictEntryCell
+                                      projectRoot={projectRoot}
+                                      parentDictField={item.parentDictField}
+                                      entries={getEffectiveDictEntries(
+                                        row.doc,
+                                        item.parentDictField
+                                      )}
+                                      slotIndex={item.dictEntryIndex}
+                                      doc={row.doc}
+                                      index={index}
+                                      rowDensity={displaySettings.rowDensity}
+                                      isSelected={isSingleSelected}
+                                      isEditing={isCellEditing}
+                                      editRequest={cellEditReq}
+                                      pendingKeyFocusToken={
+                                        pendingDictKeyFocus?.rowResPath ===
+                                          row.resPath &&
+                                        pendingDictKeyFocus?.fieldKey ===
+                                          item.key
+                                          ? pendingDictKeyFocus.token
+                                          : 0
+                                      }
+                                      onPendingKeyFocusConsumed={() =>
+                                        setPendingDictKeyFocus((prev) =>
+                                          prev &&
+                                          prev.rowResPath === row.resPath &&
+                                          prev.fieldKey === item.key
+                                            ? null
+                                            : prev
+                                        )
+                                      }
+                                      onSelectCell={() => selectCell(row, item)}
+                                      onRequestEdit={(mode) =>
+                                        requestEditCell(
+                                          row,
+                                          item,
+                                          mode ?? "edit"
+                                        )
+                                      }
+                                      onEditComplete={(action) =>
+                                        handleCellEditComplete(row, item, action)
+                                      }
+                                      onCommitKey={(nextKey) =>
+                                        handleDictEntryCommitKey(
+                                          row,
+                                          item,
+                                          nextKey
+                                        )
+                                      }
+                                      onCommitKeyWithDraft={(updater) =>
+                                        handleDictEntryCommitKeyWithDraft(
+                                          row,
+                                          item,
+                                          updater
+                                        )
+                                      }
+                                      onCommitValue={(updater) =>
+                                        handleDictEntryCommitValue(
+                                          row,
+                                          item,
+                                          updater
+                                        )
+                                      }
+                                      onAppendEntry={() =>
+                                        handleAppendDictEntryCell(row, item)
+                                      }
+                                      onOpenEntryDrawer={() => {
+                                        selectCell(row, item, {
+                                          preserveDrawer: true,
+                                        });
+                                        onOpenSubResourceDrawer(
+                                          row.resPath,
+                                          item.parentDictField!.name,
+                                          item.dictEntryIndex
+                                        );
+                                      }}
+                                    />
+                                  ) : (
                                   <CellEditor
                                     projectRoot={projectRoot}
                                     field={item.field}
@@ -6182,6 +6776,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                             )
                                     }
                                   />
+                                  )}
                                 </div>
                                 {isCellImeComposing && imePreview && (
                                   <div
@@ -6213,8 +6808,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       );
                     })}
 
-                  {/* Bottom "+ 新增一项" virtual slot adder row for expanded flattened Array[T] */}
-                  {!group.collapsed && group.parentArrayField && (
+                  {/* Bottom "+ 新增一项" / "+ 新增一行" virtual slot adder row for expanded flattened Array[T] or Mode B Dictionary */}
+                  {!group.collapsed &&
+                    (group.parentArrayField ||
+                      (group.parentDictField &&
+                        group.dictFlattenMode === "entry")) && (
                     <tr
                       key={`arr_add_${group.groupKey}`}
                       className="bg-[#19191d] hover:bg-[#1e1e23] transition-colors"
@@ -6232,15 +6830,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
                           data-no-cell-select="true"
                           onClick={(e) => {
                             e.stopPropagation();
-                            addVirtualArraySlot(
-                              group.parentArrayField!,
-                              group.arrayDisplayLength ?? group.items.length
-                            );
+                            if (group.parentArrayField) {
+                              addVirtualArraySlot(
+                                group.parentArrayField,
+                                group.arrayDisplayLength ?? group.items.length
+                              );
+                            } else if (group.parentDictField) {
+                              addVirtualArraySlot(
+                                group.parentDictField,
+                                group.dictDisplayLength ?? group.items.length
+                              );
+                            }
                           }}
                           className="inline-flex items-center gap-1.5 pl-3 pr-2 py-0.5 rounded text-[0.9em] text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2a2a32] transition-colors cursor-pointer"
                         >
                           <Plus className="w-3 h-3 text-[#7ea1e8] shrink-0" />
-                          <span>新增一项</span>
+                          <span>
+                            {group.parentDictField ? "新增一行" : "新增一项"}
+                          </span>
                         </button>
                       </td>
                       <td
@@ -6280,7 +6887,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
         kind: "array_add";
         groupIdx: number;
         group: FieldGroup;
-        parentArrayField: GdFieldDef;
+        slotKind: "array" | "dict_entry";
+        parentField: GdFieldDef;
       }
     | {
         kind: "collapsed";
@@ -6326,7 +6934,16 @@ export const DataGrid: React.FC<DataGridProps> = ({
           kind: "array_add",
           groupIdx: gIdx,
           group: g,
-          parentArrayField: g.parentArrayField,
+          slotKind: "array",
+          parentField: g.parentArrayField,
+        });
+      } else if (g.parentDictField && g.dictFlattenMode === "entry") {
+        visibleColumns.push({
+          kind: "array_add",
+          groupIdx: gIdx,
+          group: g,
+          slotKind: "dict_entry",
+          parentField: g.parentDictField,
         });
       }
     }
@@ -6441,7 +7058,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
               const expandedColSpan =
                 g.items.length +
                 (flattenedParent ? 1 : 0) +
-                (g.parentArrayField ? 1 : 0);
+                (g.parentArrayField ||
+                (g.parentDictField && g.dictFlattenMode === "entry")
+                  ? 1
+                  : 0);
               return (
               <th
                 key={g.groupKey}
@@ -6467,7 +7087,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     type="button"
                     data-tooltip={
                       customGroupName ||
-                      (flattenedParent && getAlias(flattenedParent))
+                      (flattenedParent && getAlias(flattenedParent)) ||
+                      (flattenedParent && g.label.includes(" › "))
                         ? g.label
                         : undefined
                     }
@@ -6479,14 +7100,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       e.stopPropagation();
                       beginEditGroupName(g.label);
                     }}
-                    className={`flex items-center gap-1.5 ${fontCls} font-semibold leading-snug text-[#c8c8d2] min-w-0 flex-1 text-left truncate`}
+                    className={`flex items-center gap-1.5 ${fontCls} font-semibold leading-snug text-[#c8c8d2] min-w-0 flex-1 text-left overflow-hidden`}
                   >
                     {g.collapsed ? (
                       <ChevronRight className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
                     ) : (
                       <ChevronDown className="w-[1.1em] h-[1.1em] shrink-0 text-[#8a8a96]" />
                     )}
-                    <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                    <span className="inline-flex items-center gap-1.5 min-w-0 overflow-hidden">
                       {renderGroupTitleText(
                         g.label,
                         customGroupName,
@@ -6579,6 +7200,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 );
               }
               if (entry.kind === "array_add") {
+                const isDictAdd = entry.slotKind === "dict_entry";
                 return (
                   <th
                     key={`col_arradd_${entry.group.groupKey}`}
@@ -6588,13 +7210,19 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     <button
                       type="button"
                       data-no-cell-select="true"
-                      data-tooltip="新增一项（追加空白索引槽位）"
-                      aria-label="新增一项"
+                      data-tooltip={
+                        isDictAdd
+                          ? "新增一行（追加空白条目槽位）"
+                          : "新增一项（追加空白索引槽位）"
+                      }
+                      aria-label={isDictAdd ? "新增一行" : "新增一项"}
                       onClick={(e) => {
                         e.stopPropagation();
                         addVirtualArraySlot(
-                          entry.parentArrayField,
-                          entry.group.arrayDisplayLength ??
+                          entry.parentField,
+                          (isDictAdd
+                            ? entry.group.dictDisplayLength
+                            : entry.group.arrayDisplayLength) ??
                             entry.group.items.length
                         );
                       }}
@@ -6618,13 +7246,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   (index.classes[item.field.resourceType]?.allFields.length ??
                     0) > 0) ||
                   isFlattenableSimpleArrayField(item.field) ||
-                  isFlattenableEnumDictField(item.field, index));
+                  isFlattenableDictField(item.field));
               const isArrayElemCol = Boolean(item.parentArrayField);
               const isDictElemCol = Boolean(item.parentDictField);
+              const isDictEntryCol = Boolean(
+                item.parentDictField && item.dictEntryIndex !== undefined
+              );
               const isPureEmptyArrayCol = Boolean(
                 isArrayElemCol &&
                   item.arrayIndex !== undefined &&
                   item.arrayIndex >= (colGroup.arrayMaxDataLength ?? 0)
+              );
+              const isPureEmptyDictEntryCol = Boolean(
+                isDictEntryCol &&
+                  item.dictEntryIndex !== undefined &&
+                  item.dictEntryIndex >= (colGroup.dictMaxDataLength ?? 0)
               );
               const alias =
                 isArrayElemCol || isDictElemCol ? "" : getAlias(item.field);
@@ -6642,6 +7278,30 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     beginEditAlias(item);
                   }}
                   onContextMenu={(e) => {
+                    if (
+                      isPureEmptyDictEntryCol &&
+                      item.parentDictField &&
+                      item.dictEntryIndex !== undefined
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setContextMenu(null);
+                      setFieldContextMenu(null);
+                      setGroupContextMenu(null);
+                      setCellContextMenu(null);
+                      setArrayRowContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        slotKind: "dict_entry",
+                        parentField: item.parentDictField,
+                        slotIndex: item.dictEntryIndex,
+                        isPureEmptyTrailing: true,
+                        currentDisplayLength:
+                          colGroup.dictDisplayLength ?? colGroup.items.length,
+                        currentMaxDataLength: colGroup.dictMaxDataLength ?? 0,
+                      });
+                      return;
+                    }
                     if (isDictElemCol) return;
                     if (
                       isArrayElemCol &&
@@ -6657,8 +7317,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       setArrayRowContextMenu({
                         x: e.clientX,
                         y: e.clientY,
-                        parentArrayField: item.parentArrayField,
-                        arrayIndex: item.arrayIndex,
+                        slotKind: "array",
+                        parentField: item.parentArrayField,
+                        slotIndex: item.arrayIndex,
                         isPureEmptyTrailing: isPureEmptyArrayCol,
                         currentDisplayLength:
                           colGroup.arrayDisplayLength ?? colGroup.items.length,
@@ -6688,6 +7349,14 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             colGroup.arrayDisplayLength ??
                               colGroup.items.length,
                             colGroup.arrayMaxDataLength ?? 0
+                          )
+                      : isPureEmptyDictEntryCol && item.parentDictField
+                      ? () =>
+                          removeVirtualArraySlot(
+                            item.parentDictField!,
+                            colGroup.dictDisplayLength ??
+                              colGroup.items.length,
+                            colGroup.dictMaxDataLength ?? 0
                           )
                       : undefined
                   )}
@@ -7021,12 +7690,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       item.parentDictField?.name ??
                       item.field.name;
                     const isCellDirty = isFieldItemDirtyForRow(row, item);
-                    const isDrawerActive =
-                      !item.parentSubField &&
-                      !item.parentArrayField &&
-                      !item.parentDictField &&
-                      selectedDrawerCell?.rowResPath === row.resPath &&
-                      selectedDrawerCell?.fieldName === item.field.name;
+                    const isDictEntryColCell = Boolean(
+                      item.parentDictField && item.dictEntryIndex !== undefined
+                    );
+                    const isDrawerActive = isDictEntryColCell
+                      ? selectedDrawerCell?.rowResPath === row.resPath &&
+                        selectedDrawerCell?.fieldName ===
+                          item.parentDictField?.name &&
+                        selectedDrawerCell?.dictEntryIndex ===
+                          item.dictEntryIndex
+                      : !item.parentSubField &&
+                        !item.parentArrayField &&
+                        !item.parentDictField &&
+                        selectedDrawerCell?.rowResPath === row.resPath &&
+                        selectedDrawerCell?.fieldName === item.field.name &&
+                        selectedDrawerCell?.dictEntryIndex === undefined;
                     const isLocked = isLockedExtSubCell(row, item);
                     const isBlank = isBlankVirtualCell(row, item);
                     const isNonInstNull = isNonInstantiableNullSubCell(
@@ -7126,6 +7804,73 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         }`}
                       >
                         <div className={isLocked ? "opacity-70" : undefined}>
+                          {item.parentDictField &&
+                          item.dictEntryIndex !== undefined ? (
+                            <FlattenedDictEntryCell
+                              projectRoot={projectRoot}
+                              parentDictField={item.parentDictField}
+                              entries={getEffectiveDictEntries(
+                                row.doc,
+                                item.parentDictField
+                              )}
+                              slotIndex={item.dictEntryIndex}
+                              doc={row.doc}
+                              index={index}
+                              rowDensity={displaySettings.rowDensity}
+                              isSelected={isSingleSelected}
+                              isEditing={isCellEditing}
+                              editRequest={cellEditReq}
+                              pendingKeyFocusToken={
+                                pendingDictKeyFocus?.rowResPath ===
+                                  row.resPath &&
+                                pendingDictKeyFocus?.fieldKey === item.key
+                                  ? pendingDictKeyFocus.token
+                                  : 0
+                              }
+                              onPendingKeyFocusConsumed={() =>
+                                setPendingDictKeyFocus((prev) =>
+                                  prev &&
+                                  prev.rowResPath === row.resPath &&
+                                  prev.fieldKey === item.key
+                                    ? null
+                                    : prev
+                                )
+                              }
+                              onSelectCell={() => selectCell(row, item)}
+                              onRequestEdit={(mode) =>
+                                requestEditCell(row, item, mode ?? "edit")
+                              }
+                              onEditComplete={(action) =>
+                                handleCellEditComplete(row, item, action)
+                              }
+                              onCommitKey={(nextKey) =>
+                                handleDictEntryCommitKey(row, item, nextKey)
+                              }
+                              onCommitKeyWithDraft={(updater) =>
+                                handleDictEntryCommitKeyWithDraft(
+                                  row,
+                                  item,
+                                  updater
+                                )
+                              }
+                              onCommitValue={(updater) =>
+                                handleDictEntryCommitValue(row, item, updater)
+                              }
+                              onAppendEntry={() =>
+                                handleAppendDictEntryCell(row, item)
+                              }
+                              onOpenEntryDrawer={() => {
+                                selectCell(row, item, {
+                                  preserveDrawer: true,
+                                });
+                                onOpenSubResourceDrawer(
+                                  row.resPath,
+                                  item.parentDictField!.name,
+                                  item.dictEntryIndex
+                                );
+                              }}
+                            />
+                          ) : (
                           <CellEditor
                             projectRoot={projectRoot}
                             field={item.field}
@@ -7226,6 +7971,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     )
                             }
                           />
+                          )}
                         </div>
                         {isCellImeComposing && imePreview && (
                           <div

@@ -14,6 +14,8 @@ import {
 } from "./flattenedArrayOps";
 import {
   deleteFlattenedDictEntry,
+  deleteFlattenedDictEntryAtIndex,
+  getEffectiveDictEntries,
   getFlattenedDictEntryValue,
   getFlattenedDictScriptDefaultEntryValue,
   hasFlattenedDictKey,
@@ -105,6 +107,7 @@ export interface BatchResetTargetCell {
   arrayIndex?: number;
   parentDictField?: GdFieldDef;
   dictEnumKey?: number;
+  dictEntryIndex?: number;
 }
 
 function collectTopLevelTargetKeys(
@@ -297,6 +300,12 @@ export function executeBatchReset(
       continue;
     }
 
+    // Flattened Mode B (entry-by-entry) Dictionary slot has no fixed positional script default
+    if (target.parentDictField && target.dictEntryIndex !== undefined) {
+      skippedCount++;
+      continue;
+    }
+
     // Check key existence before cloning so untouched docs produce no updates/undo.
     let existingProp: TresProperty | undefined;
     if (target.parentSubField) {
@@ -486,11 +495,13 @@ export function executeBatchClear(
   let skippedCount = 0;
   let alreadyClearedCount = 0;
 
-  // Process flattened Array[T] child targets per (rowResPath, parentArrayField) from highest index
-  // to lowest index so contiguous selections reaching the array tail pop cleanly one by one.
+  // Process flattened Array[T] and Mode B Dictionary entry child targets per (rowResPath, field)
+  // from highest index to lowest index so multi-slot pops/deletions never shift lower target indices.
   const orderedTargets: BatchResetTargetCell[] = [];
   const arrayTargetsByGroup = new Map<string, BatchResetTargetCell[]>();
   const arrayGroupOrder: string[] = [];
+  const dictEntryTargetsByGroup = new Map<string, BatchResetTargetCell[]>();
+  const dictEntryGroupOrder: string[] = [];
   for (const t of targets) {
     if (t.parentArrayField && t.arrayIndex !== undefined) {
       const gk = `${t.rowResPath}::${t.parentArrayField.name}`;
@@ -501,6 +512,15 @@ export function executeBatchClear(
         arrayGroupOrder.push(gk);
       }
       list.push(t);
+    } else if (t.parentDictField && t.dictEntryIndex !== undefined) {
+      const gk = `${t.rowResPath}::${t.parentDictField.name}`;
+      let list = dictEntryTargetsByGroup.get(gk);
+      if (!list) {
+        list = [];
+        dictEntryTargetsByGroup.set(gk, list);
+        dictEntryGroupOrder.push(gk);
+      }
+      list.push(t);
     } else {
       orderedTargets.push(t);
     }
@@ -509,6 +529,19 @@ export function executeBatchClear(
     const list = arrayTargetsByGroup.get(gk)!;
     list.sort((a, b) => (b.arrayIndex ?? 0) - (a.arrayIndex ?? 0));
     for (const t of list) orderedTargets.push(t);
+  }
+  for (const gk of dictEntryGroupOrder) {
+    const list = dictEntryTargetsByGroup.get(gk)!;
+    // Deduplicate same slot index within the same (row, dict)
+    const seenIdx = new Set<number>();
+    const uniqueList = list.filter((t) => {
+      const idx = t.dictEntryIndex!;
+      if (seenIdx.has(idx)) return false;
+      seenIdx.add(idx);
+      return true;
+    });
+    uniqueList.sort((a, b) => (b.dictEntryIndex ?? 0) - (a.dictEntryIndex ?? 0));
+    for (const t of uniqueList) orderedTargets.push(t);
   }
 
   for (const target of orderedTargets) {
@@ -647,6 +680,43 @@ export function executeBatchClear(
         draft,
         target.parentDictField,
         enumKey,
+        index
+      );
+      if (!removed) {
+        alreadyClearedCount++;
+        continue;
+      }
+
+      clearedCount++;
+      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+      if (!dirtySet) {
+        dirtySet = new Set<string>();
+        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+      }
+      dirtySet.add(target.parentDictField.name);
+      continue;
+    }
+
+    // Flattened Mode B (entry-by-entry) Dictionary slot: Delete / Ctrl+X directly deletes the entry + GCs SubResources
+    if (target.parentDictField && target.dictEntryIndex !== undefined) {
+      const entryIdx = target.dictEntryIndex;
+      const curEntries = getEffectiveDictEntries(
+        probeDoc,
+        target.parentDictField
+      );
+      if (entryIdx < 0 || entryIdx >= curEntries.length) {
+        alreadyClearedCount++;
+        continue;
+      }
+
+      const draft = existingDraft ?? cloneTresDocument(baseDoc);
+      if (!existingDraft) {
+        workingDrafts.set(target.rowResPath, draft);
+      }
+      const removed = deleteFlattenedDictEntryAtIndex(
+        draft,
+        target.parentDictField,
+        entryIdx,
         index
       );
       if (!removed) {

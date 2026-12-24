@@ -11,6 +11,8 @@ import {
 } from "./subResourceOps";
 import { getEffectiveArrayItems } from "./flattenedArrayOps";
 import {
+  areDictKeysEqual,
+  getEffectiveDictEntries,
   getFlattenedDictEntryValue,
   getFlattenedDictScriptDefaultEntryValue,
   hasFlattenedDictKey,
@@ -618,6 +620,41 @@ export function isFlattenedDictEntryDirty(
     enumKeyInt
   );
   return !tresValuesDeepEqual(baseVal, baselineDoc, currVal, currentDoc, index);
+}
+
+/**
+ * Checks whether a single Mode B (entry-by-entry) flattened `Dictionary[K, V]` slot (`slotIndex`)
+ * is dirty relative to `baselineDoc`, comparing strictly by its current entry's semantic Key:
+ * - Out-of-bounds blank slot (`slotIndex >= currEntries.length`) -> `false`.
+ * - Key absent in `baselineDoc` (newly added or renamed key) -> `true`.
+ * - Key present in `baselineDoc` -> deep semantic inequality check on value.
+ * (Deleted keys and whole-dict changes are indicated on the group header cell & collapsed dirty bar.)
+ */
+export function isFlattenedDictSlotDirty(
+  baselineDoc: TresDocument,
+  currentDoc: TresDocument,
+  parentDictField: GdFieldDef,
+  slotIndex: number,
+  index?: GdProjectIndex | null
+): boolean {
+  if (slotIndex < 0) return false;
+  const currEntries = getEffectiveDictEntries(currentDoc, parentDictField);
+  if (slotIndex >= currEntries.length) return false;
+
+  const currEntry = currEntries[slotIndex];
+  const baseEntries = getEffectiveDictEntries(baselineDoc, parentDictField);
+  const baseMatch = baseEntries.find((be) =>
+    areDictKeysEqual(be.key, baselineDoc, currEntry.key, currentDoc)
+  );
+  if (!baseMatch) return true;
+
+  return !tresValuesDeepEqual(
+    baseMatch.value,
+    baselineDoc,
+    currEntry.value,
+    currentDoc,
+    index
+  );
 }
 
 export interface DirtyGroupRowCheckInput {

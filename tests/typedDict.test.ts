@@ -10,22 +10,33 @@ import {
   setPropertyInList,
 } from "../src/godot/subResourceOps";
 import {
+  appendFlattenedDictEntry,
   areDictKeysEqual,
+  computeFlattenedDictMaxLength,
+  createDictEntryFieldDef,
   createDictValueFieldDef,
   deleteFlattenedDictEntry,
+  deleteFlattenedDictEntryAtIndex,
   generateNextUniqueDictKey,
+  getDictFlattenMode,
   getEffectiveDictEntries,
   getFlattenedDictEntryValue,
   hasDuplicateDictKey,
   hasDuplicateExtResourceDictKey,
   hasFlattenedDictKey,
   isDrawerDictField,
+  isFlattenableDictField,
   isFlattenableEnumDictField,
   setFlattenedDictEntry,
+  truncateDictPreviewText,
+  updateFlattenedDictEntryKey,
+  updateFlattenedDictEntryValue,
+  upsertFlattenedDictEntry,
 } from "../src/godot/typedDictOps";
 import {
   computeRowDirtyState,
   isFlattenedDictEntryDirty,
+  isFlattenedDictSlotDirty,
   isFlattenedDictValueEqualToScriptDefault,
   isGroupDirtyForRow,
 } from "../src/godot/dirtyState";
@@ -33,6 +44,7 @@ import { executeBatchClear, executeBatchReset } from "../src/godot/cellReset";
 import {
   checkCellPasteCompatibility,
   copyCellToClipboard,
+  copyDictEntryToClipboard,
   executeBatchPaste,
   pasteCellFromClipboard,
 } from "../src/godot/cellClipboard";
@@ -747,5 +759,371 @@ script = ExtResource("1_ds")
     expect(
       getFlattenedDictEntryValue(flatPaste.updates[0].nextDoc, costsField, 2)
     ).toEqual({ kind: "int", value: 0 });
+  });
+});
+
+describe("Mode B (entry-by-entry) dictionary flattening — routing, editing, GC, dirty state & single-entry clipboard", () => {
+  it("opens flattening for ALL strongly-typed Dictionary[K, V] and routes enum-simple vs entry-by-entry cleanly", () => {
+    // Mode A: Dictionary[Enum, 12 Simple]
+    expect(isFlattenableDictField(getField("costs"))).toBe(true);
+    expect(getDictFlattenMode(getField("costs"), DICT_INDEX)).toBe("enum");
+
+    // Mode B: all other strongly-typed Dictionary[K, V]
+    const entryModeNames = [
+      "str_int",
+      "int_str",
+      "bool_int",
+      "item_key_dict",
+      "tex_key_dict",
+      "enum_buff",
+      "str_buff",
+      "enum_arr",
+      "enum_vec3",
+    ];
+    for (const name of entryModeNames) {
+      const f = getField(name);
+      expect(isFlattenableDictField(f)).toBe(true);
+      expect(getDictFlattenMode(f, DICT_INDEX)).toBe("entry");
+    }
+
+    // Untyped Dictionary remains readonly (not flattenable)
+    expect(isFlattenableDictField(getField("untyped_dict"))).toBe(false);
+    expect(getDictFlattenMode(getField("untyped_dict"), DICT_INDEX)).toBeNull();
+  });
+
+  it("appends non-conflicting entries, rejects duplicate keys, deletes slots with SubResource GC, and computes max length", () => {
+    const strIntField = getField("str_int");
+    const strBuffField = getField("str_buff");
+    const doc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" load_steps=2 format=3]
+
+[ext_resource type="Script" uid="uid://dictsheet001" path="res://scripts/dict_sheet.gd" id="1_ds"]
+
+[resource]
+script = ExtResource("1_ds")
+`);
+
+    // Append entries generates unique keys: "", "key_1"
+    const a1 = appendFlattenedDictEntry(doc, strIntField, DICT_INDEX);
+    expect(a1).toEqual({ appended: true, newIndex: 0 });
+    const a2 = appendFlattenedDictEntry(doc, strIntField, DICT_INDEX);
+    expect(a2).toEqual({ appended: true, newIndex: 1 });
+    expect(getEffectiveDictEntries(doc, strIntField)).toEqual([
+      { key: { kind: "string", value: "" }, value: { kind: "int", value: 0 } },
+      { key: { kind: "string", value: "key_1" }, value: { kind: "int", value: 0 } },
+    ]);
+
+    // Duplicate key update is rejected cleanly without mutating
+    expect(
+      updateFlattenedDictEntryKey(
+        doc,
+        strIntField,
+        1,
+        { kind: "string", value: "" },
+        DICT_INDEX
+      )
+    ).toBe(false);
+    expect(
+      updateFlattenedDictEntryKey(
+        doc,
+        strIntField,
+        1,
+        { kind: "string", value: "hp" },
+        DICT_INDEX
+      )
+    ).toBe(true);
+    expect(
+      updateFlattenedDictEntryValue(
+        doc,
+        strIntField,
+        1,
+        { kind: "int", value: 250 },
+        DICT_INDEX
+      )
+    ).toBe(true);
+    expect(computeFlattenedDictMaxLength([doc], strIntField)).toBe(2);
+
+    // SubResource value creation, replacement GC, and deletion GC
+    appendFlattenedDictEntry(doc, strBuffField, DICT_INDEX);
+    const sub1 = createSubResourceForClass(doc, "BuffEffect", DICT_INDEX);
+    updateFlattenedDictEntryValue(
+      doc,
+      strBuffField,
+      0,
+      { kind: "sub_resource", id: sub1.id },
+      DICT_INDEX
+    );
+    expect(doc.subResources).toHaveLength(1);
+
+    // Replacing value with null GCs sub1
+    updateFlattenedDictEntryValue(
+      doc,
+      strBuffField,
+      0,
+      { kind: "null" },
+      DICT_INDEX
+    );
+    expect(doc.subResources).toHaveLength(0);
+
+    // Re-attach a SubResource then delete entry at index 0 -> GCs sub2
+    const sub2 = createSubResourceForClass(doc, "BuffEffect", DICT_INDEX);
+    updateFlattenedDictEntryValue(
+      doc,
+      strBuffField,
+      0,
+      { kind: "sub_resource", id: sub2.id },
+      DICT_INDEX
+    );
+    expect(doc.subResources).toHaveLength(1);
+    expect(deleteFlattenedDictEntryAtIndex(doc, strBuffField, 0, DICT_INDEX)).toBe(true);
+    expect(doc.subResources).toHaveLength(0);
+    expect(getEffectiveDictEntries(doc, strBuffField)).toEqual([]);
+  });
+
+  it("tracks per-slot dirty state by semantic Key (new key / value change dirty; untouched surviving keys stay clean after deletion)", () => {
+    const strIntField = getField("str_int");
+    const baseline = parseTres(`[gd_resource type="Resource" script_class="DictSheet" format=3]
+
+[resource]
+str_int = Dictionary[String, int]({"alpha": 10, "beta": 20, "gamma": 30})
+`);
+    const current = cloneTresDocument(baseline);
+
+    // Initially all clean (including out-of-bounds blank slot 3)
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 0, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 1, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 2, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 3, DICT_INDEX)).toBe(false);
+
+    // Edit "beta" value -> slot 1 dirty; slot 0 & 2 clean
+    updateFlattenedDictEntryValue(current, strIntField, 1, { kind: "int", value: 99 }, DICT_INDEX);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 0, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 1, DICT_INDEX)).toBe(true);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 2, DICT_INDEX)).toBe(false);
+
+    // Append new key -> new slot 3 dirty
+    upsertFlattenedDictEntry(
+      current,
+      strIntField,
+      { kind: "string", value: "delta" },
+      { kind: "int", value: 1 },
+      DICT_INDEX
+    );
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 3, DICT_INDEX)).toBe(true);
+
+    // Delete "alpha" (index 0): surviving "gamma" shifts from index 2 -> 1, still matches baseline "gamma":30 so stays clean!
+    deleteFlattenedDictEntryAtIndex(current, strIntField, 0, DICT_INDEX);
+    // Current entries: [0]="beta":99 (dirty), [1]="gamma":30 (clean), [2]="delta":1 (dirty), [3]=blank (clean)
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 0, DICT_INDEX)).toBe(true);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 1, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 2, DICT_INDEX)).toBe(true);
+    expect(isFlattenedDictSlotDirty(baseline, current, strIntField, 3, DICT_INDEX)).toBe(false);
+
+    // Group header / row dirty state still marks "str_int" dirty
+    expect(
+      computeRowDirtyState(baseline, current, false, DICT_INDEX, cls).dirtyFields
+    ).toContain("str_int");
+  });
+
+  it("batch-deletes Mode B dict slots descending with SubResource GC & parent-child conflict guard", () => {
+    const strBuffField = getField("str_buff");
+    const doc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" load_steps=2 format=3]
+
+[ext_resource type="Script" uid="uid://dictsheet001" path="res://scripts/dict_sheet.gd" id="1_ds"]
+
+[resource]
+script = ExtResource("1_ds")
+`);
+    const subA = createSubResourceForClass(doc, "BuffEffect", DICT_INDEX);
+    const subB = createSubResourceForClass(doc, "BuffEffect", DICT_INDEX);
+    const subC = createSubResourceForClass(doc, "BuffEffect", DICT_INDEX);
+    setPropertyInList(
+      doc.resource.properties,
+      "str_buff",
+      buildTypedDictValue(
+        doc,
+        strBuffField,
+        [
+          { key: { kind: "string", value: "a" }, value: { kind: "sub_resource", id: subA.id } },
+          { key: { kind: "string", value: "b" }, value: { kind: "sub_resource", id: subB.id } },
+          { key: { kind: "string", value: "c" }, value: { kind: "sub_resource", id: subC.id } },
+        ],
+        DICT_INDEX
+      )
+    );
+
+    // Multi-select slots 0 and 2 (passed ascending) + blank slot 5
+    const clearRes = executeBatchClear(
+      new Map([["res://a.tres", doc]]),
+      [0, 2, 5].map((idx) => ({
+        rowResPath: "res://a.tres",
+        field: createDictEntryFieldDef(strBuffField, idx),
+        parentDictField: strBuffField,
+        dictEntryIndex: idx,
+      })),
+      DICT_INDEX
+    );
+    expect(clearRes.clearedCount).toBe(2);
+    expect(clearRes.alreadyClearedCount).toBe(1);
+    const nextDoc = clearRes.updates[0].nextDoc;
+    expect(getEffectiveDictEntries(nextDoc, strBuffField)).toEqual([
+      { key: { kind: "string", value: "b" }, value: { kind: "sub_resource", id: subB.id } },
+    ]);
+    // subA and subC were GC'd; only subB survives!
+    expect(nextDoc.subResources.map((s) => s.id)).toEqual([subB.id]);
+
+    // Parent + child conflict guard: clears whole dict cleanly and GCs all SubResources
+    const conflictRes = executeBatchClear(
+      new Map([["res://a.tres", doc]]),
+      [
+        {
+          rowResPath: "res://a.tres",
+          field: createDictEntryFieldDef(strBuffField, 0),
+          parentDictField: strBuffField,
+          dictEntryIndex: 0,
+        },
+        {
+          rowResPath: "res://a.tres",
+          field: strBuffField,
+        },
+      ],
+      DICT_INDEX
+    );
+    expect(conflictRes.clearedCount).toBe(1);
+    expect(getEffectiveDictEntries(conflictRes.updates[0].nextDoc, strBuffField)).toEqual([]);
+    expect(conflictRes.updates[0].nextDoc.subResources).toHaveLength(0);
+  });
+
+  it("copies & pastes single dict entries with upsert semantics, SubResource deep clone, and strict type guards", () => {
+    const strBuffField = getField("str_buff");
+    const strIntField = getField("str_int");
+    const intStrField = getField("int_str");
+
+    const srcDoc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" load_steps=2 format=3]
+
+[ext_resource type="Script" uid="uid://dictsheet001" path="res://scripts/dict_sheet.gd" id="1_ds"]
+
+[resource]
+script = ExtResource("1_ds")
+`);
+    const srcSub = createSubResourceForClass(srcDoc, "BuffEffect", DICT_INDEX);
+    setPropertyInList(srcSub.properties, "power", { kind: "int", value: 77 });
+    setPropertyInList(
+      srcDoc.resource.properties,
+      "str_buff",
+      buildTypedDictValue(
+        srcDoc,
+        strBuffField,
+        [{ key: { kind: "string", value: "rage" }, value: { kind: "sub_resource", id: srcSub.id } }],
+        DICT_INDEX
+      )
+    );
+
+    const copiedEntry = copyDictEntryToClipboard(
+      srcDoc,
+      strBuffField,
+      0,
+      DICT_INDEX,
+      "src.tres"
+    )!;
+    expect(copiedEntry).not.toBeNull();
+    expect(copiedEntry.meta.isDictEntry).toBe(true);
+    expect(copiedEntry.bundle.subResources).toHaveLength(1);
+
+    // Reject pasting single dict entry into whole dict cell or mismatched dict entry slot
+    expect(
+      checkCellPasteCompatibility(copiedEntry, strBuffField, DICT_INDEX, {
+        targetIsDictEntry: false,
+      }).compatible
+    ).toBe(false);
+    expect(
+      checkCellPasteCompatibility(copiedEntry, strIntField, DICT_INDEX, {
+        targetIsDictEntry: true,
+      }).compatible
+    ).toBe(false);
+    expect(
+      checkCellPasteCompatibility(copiedEntry, intStrField, DICT_INDEX, {
+        targetIsDictEntry: true,
+      }).compatible
+    ).toBe(false);
+
+    // Reject pasting whole dict into single dict entry slot
+    const wholeDictClip = copyCellToClipboard(
+      srcDoc,
+      strBuffField,
+      srcDoc.resource.properties.find((p) => p.key === "str_buff")?.value,
+      DICT_INDEX
+    )!;
+    expect(
+      checkCellPasteCompatibility(wholeDictClip, strBuffField, DICT_INDEX, {
+        targetIsDictEntry: true,
+      }).compatible
+    ).toBe(false);
+
+    // Paste into dstDoc where "rage" does NOT exist -> inserts new entry with cloned SubResource ID
+    const dstDoc = parseTres(`[gd_resource type="Resource" script_class="DictSheet" load_steps=2 format=3]
+
+[ext_resource type="Script" uid="uid://dictsheet001" path="res://scripts/dict_sheet.gd" id="1_ds"]
+
+[resource]
+script = ExtResource("1_ds")
+`);
+    const insertRes = executeBatchPaste(
+      new Map([["res://dst.tres", dstDoc]]),
+      [
+        {
+          rowResPath: "res://dst.tres",
+          field: createDictEntryFieldDef(strBuffField, 0),
+          parentDictField: strBuffField,
+          dictEntryIndex: 0,
+          entry: copiedEntry,
+        },
+      ],
+      DICT_INDEX
+    );
+    expect(insertRes.pastedCount).toBe(1);
+    const afterInsert = insertRes.updates[0].nextDoc;
+    const insertedEntries = getEffectiveDictEntries(afterInsert, strBuffField);
+    expect(insertedEntries).toHaveLength(1);
+    expect(insertedEntries[0].key).toEqual({ kind: "string", value: "rage" });
+    expect(afterInsert.subResources).toHaveLength(1);
+    const firstClonedId = afterInsert.subResources[0].id;
+    expect(firstClonedId).not.toBe(srcSub.id);
+
+    // Paste again into afterInsert where "rage" ALREADY exists -> updates value in place & GCs old SubResource!
+    setPropertyInList(srcSub.properties, "power", { kind: "int", value: 999 });
+    const copiedUpdated = copyDictEntryToClipboard(
+      srcDoc,
+      strBuffField,
+      0,
+      DICT_INDEX,
+      "src.tres"
+    )!;
+    const updateRes = executeBatchPaste(
+      new Map([["res://dst.tres", afterInsert]]),
+      [
+        {
+          rowResPath: "res://dst.tres",
+          field: createDictEntryFieldDef(strBuffField, 0),
+          parentDictField: strBuffField,
+          dictEntryIndex: 0,
+          entry: copiedUpdated,
+        },
+      ],
+      DICT_INDEX
+    );
+    expect(updateRes.pastedCount).toBe(1);
+    const afterUpdate = updateRes.updates[0].nextDoc;
+    expect(getEffectiveDictEntries(afterUpdate, strBuffField)).toHaveLength(1);
+    expect(afterUpdate.subResources).toHaveLength(1);
+    expect(
+      afterUpdate.subResources[0].properties.find((p) => p.key === "power")?.value
+    ).toEqual({ kind: "int", value: 999 });
+
+    // Preview text truncation sanity check
+    const longText = "a".repeat(80);
+    const truncated = truncateDictPreviewText(longText, 50);
+    expect(truncated.length).toBe(50);
+    expect(truncated.endsWith("…")).toBe(true);
+    expect(truncateDictPreviewText("line1\nline2", 50)).toBe("line1 line2");
   });
 });

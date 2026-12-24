@@ -13,7 +13,11 @@ import {
   setPropertyInList,
 } from "./subResourceOps";
 import { setFlattenedArrayElement } from "./flattenedArrayOps";
-import { setFlattenedDictEntry } from "./typedDictOps";
+import {
+  getEffectiveDictEntries,
+  setFlattenedDictEntry,
+  upsertFlattenedDictEntry,
+} from "./typedDictOps";
 import {
   GdEnumOption,
   GdFieldDef,
@@ -210,6 +214,8 @@ export interface CellClipboardMetadata {
   /** Resolved concrete class(es) for dict resource keys */
   actualKeyResourceClasses?: string[];
   hasNullValue: boolean;
+  /** True when this entry represents a single `{key, value}` pair copied from a Mode B flattened dictionary slot */
+  isDictEntry?: boolean;
 }
 
 export interface CellClipboardEntry {
@@ -313,6 +319,67 @@ export function copyCellToClipboard(
   };
 }
 
+/**
+ * Extracts a self-contained portable clipboard entry for a single `{ key, value }` pair
+ * at `entryIndex` of a strongly-typed `Dictionary[K, V]` field (Mode B flattened entry slot),
+ * deep-cloning all transitively referenced ExtResources & SubResources for both key and value.
+ */
+export function copyDictEntryToClipboard(
+  doc: TresDocument,
+  parentDictField: GdFieldDef,
+  entryIndex: number,
+  index: GdProjectIndex,
+  sourceFileName?: string
+): CellClipboardEntry | null {
+  const entries = getEffectiveDictEntries(doc, parentDictField);
+  if (entryIndex < 0 || entryIndex >= entries.length) return null;
+  const entry = entries[entryIndex];
+  const singleDictVal: TresValue = {
+    kind: "dict",
+    entries: [
+      {
+        key: structuredClone(entry.key),
+        value: structuredClone(entry.value),
+      },
+    ],
+  };
+
+  const bundle = exportSubResourceBundle(doc, singleDictVal, false);
+  const actualResourceClasses = resolveValueResourceClasses(
+    doc,
+    entry.value,
+    index
+  );
+  const actualKeyResourceClasses = resolveValueResourceClasses(
+    doc,
+    entry.key,
+    index
+  );
+
+  return {
+    meta: {
+      fieldKind: "dictionary",
+      rawType: parentDictField.rawType,
+      keyKind: parentDictField.keyKind,
+      keyRawType: parentDictField.keyRawType,
+      keyEnumRef: parentDictField.keyEnumRef,
+      keyResourceType: parentDictField.keyResourceType,
+      valueKind: parentDictField.valueKind,
+      valueRawType: parentDictField.valueRawType,
+      valueEnumRef: parentDictField.valueEnumRef,
+      valueResourceType: parentDictField.valueResourceType,
+      valueKindTag: "dict",
+      actualResourceClasses,
+      actualKeyResourceClasses,
+      hasNullValue: entry.value.kind === "null",
+      isDictEntry: true,
+    },
+    bundle,
+    sourceFileName,
+    sourceFieldName: `${parentDictField.name}#${entryIndex + 1}`,
+  };
+}
+
 export interface PasteCompatibilityResult {
   compatible: boolean;
   reason?: string;
@@ -341,10 +408,25 @@ function isSameEnumType(
 export function checkCellPasteCompatibility(
   entry: CellClipboardEntry,
   targetField: GdFieldDef,
-  index: GdProjectIndex
+  index: GdProjectIndex,
+  options?: { targetIsDictEntry?: boolean }
 ): PasteCompatibilityResult {
   const src = entry.meta;
   const targetKind = targetField.kind;
+  const targetIsDictEntry = Boolean(options?.targetIsDictEntry);
+
+  if (src.isDictEntry && !targetIsDictEntry) {
+    return {
+      compatible: false,
+      reason: "单条字典键值对仅可粘贴到按条平铺的字典槽位",
+    };
+  }
+  if (!src.isDictEntry && targetIsDictEntry) {
+    return {
+      compatible: false,
+      reason: "无法将该单元格粘贴到字典条目槽位",
+    };
+  }
 
   // 1. Dictionary & readonly built-in types
   if (src.fieldKind === "readonly" || targetKind === "readonly") {
@@ -675,6 +757,7 @@ export interface BatchPasteTargetCell {
   arrayIndex?: number;
   parentDictField?: GdFieldDef;
   dictEnumKey?: number;
+  dictEntryIndex?: number;
   entry: CellClipboardEntry;
 }
 
@@ -821,7 +904,8 @@ function applyEntryIntoDraftDoc(
   parentArrayField?: GdFieldDef,
   arrayIndex?: number,
   parentDictField?: GdFieldDef,
-  dictEnumKey?: number
+  dictEnumKey?: number,
+  dictEntryIndex?: number
 ): { ok: boolean; reason?: string; dirtyFieldName?: string } {
   // Validate parent SubResource target BEFORE importing any ext/sub resources into `draft`
   let resolvedParentSubId: string | undefined;
@@ -874,6 +958,22 @@ function applyEntryIntoDraftDoc(
         )
       : importedVal.items;
     importedVal = buildTypedArrayValue(draft, targetField, items, index);
+  }
+
+  if (parentDictField && dictEntryIndex !== undefined) {
+    if (
+      (importedVal.kind !== "dict" && importedVal.kind !== "typed_dict") ||
+      importedVal.entries.length === 0
+    ) {
+      return { ok: false, reason: "剪贴板字典条目数据无效" };
+    }
+    const pair = importedVal.entries[0];
+    const finalVal =
+      compat.promoteDictValueIntToFloat && pair.value.kind === "int"
+        ? ({ kind: "float", value: pair.value.value } as TresValue)
+        : pair.value;
+    upsertFlattenedDictEntry(draft, parentDictField, pair.key, finalVal, index);
+    return { ok: true, dirtyFieldName: parentDictField.name };
   }
 
   if (
@@ -955,9 +1055,16 @@ export function pasteCellFromClipboard(
   parentArrayField?: GdFieldDef,
   arrayIndex?: number,
   parentDictField?: GdFieldDef,
-  dictEnumKey?: number
+  dictEnumKey?: number,
+  dictEntryIndex?: number
 ): PasteCellResult {
-  const compat = checkCellPasteCompatibility(entry, targetField, index);
+  const isDictEntryTarget = Boolean(
+    parentDictField && dictEntryIndex !== undefined
+  );
+  const compatField = isDictEntryTarget ? parentDictField! : targetField;
+  const compat = checkCellPasteCompatibility(entry, compatField, index, {
+    targetIsDictEntry: isDictEntryTarget,
+  });
   if (!compat.compatible) {
     return {
       ok: false,
@@ -976,7 +1083,8 @@ export function pasteCellFromClipboard(
     parentArrayField,
     arrayIndex,
     parentDictField,
-    dictEnumKey
+    dictEnumKey,
+    dictEntryIndex
   );
   if (!applied.ok || !applied.dirtyFieldName) {
     return {
@@ -1015,10 +1123,17 @@ export function executeBatchPaste(
     const baseDoc = docsByResPath.get(target.rowResPath);
     if (!baseDoc) continue;
 
+    const isDictEntryTarget = Boolean(
+      target.parentDictField && target.dictEntryIndex !== undefined
+    );
+    const compatField = isDictEntryTarget
+      ? target.parentDictField!
+      : target.field;
     const compat = checkCellPasteCompatibility(
       target.entry,
-      target.field,
-      index
+      compatField,
+      index,
+      { targetIsDictEntry: isDictEntryTarget }
     );
     if (!compat.compatible) {
       skippedCount++;
@@ -1044,7 +1159,8 @@ export function executeBatchPaste(
       target.parentArrayField,
       target.arrayIndex,
       target.parentDictField,
-      target.dictEnumKey
+      target.dictEnumKey,
+      target.dictEntryIndex
     );
     if (!applied.ok || !applied.dirtyFieldName) {
       skippedCount++;
