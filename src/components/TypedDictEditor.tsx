@@ -52,6 +52,7 @@ import { ExtResourcePicker } from "./ExtResourcePicker";
 import {
   CellEditor,
   CellEditRequest,
+  CellLocalizationContext,
   CellValueUpdater,
   CompactEnumSelect,
   hexToRgb,
@@ -2120,6 +2121,8 @@ export interface FlattenedDictEntryCellProps {
   onCommitValue: (updater: CellValueUpdater) => void;
   onAppendEntry: () => void;
   onOpenEntryDrawer: () => void;
+  /** Optional localization context applied strictly to Value side (never Dictionary Key side) */
+  localization?: CellLocalizationContext;
 }
 
 export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
@@ -2143,6 +2146,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   onCommitValue,
   onAppendEntry,
   onOpenEntryDrawer,
+  localization,
 }) => {
   const controlH = getEntryCellHeightClass(rowDensity);
   const fontCls = "text-[length:var(--ts-font-size,12px)]";
@@ -2586,6 +2590,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
             isSelected={isSelected}
             onSelectCell={onSelectCell}
             onChange={onCommitValue}
+            localization={localization}
           />
         ) : (
           renderComplexValueControl()

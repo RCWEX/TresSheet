@@ -3,6 +3,8 @@ import { useBackdropDismiss } from "../hooks/useBackdropDismiss";
 
 interface CloseConfirmModalProps {
   dirtyCount: number;
+  tresDirtyCount?: number;
+  csvDirtyCount?: number;
   onSaveAndClose: () => Promise<void>;
   onDiscardAndClose: () => Promise<void>;
   onCancel: () => void;
@@ -10,6 +12,8 @@ interface CloseConfirmModalProps {
 
 export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({
   dirtyCount,
+  tresDirtyCount = 0,
+  csvDirtyCount = 0,
   onSaveAndClose,
   onDiscardAndClose,
   onCancel,
@@ -60,10 +64,19 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-[360px] rounded-md border border-white/[0.08] bg-[#1e1e21] shadow-[0_18px_48px_rgba(0,0,0,0.58)] p-5 flex flex-col gap-5 select-none"
       >
-        <p className="text-[14px] font-medium text-[#e4e4e7] text-left leading-snug">
-          是否保存对 <span className="tabular-nums">{dirtyCount}</span>{" "}
-          个文件的更改？
-        </p>
+        <div className="flex flex-col gap-1">
+          <p className="text-[14px] font-medium text-[#e4e4e7] text-left leading-snug">
+            是否保存对 <span className="tabular-nums">{dirtyCount}</span>{" "}
+            个文件的更改？
+          </p>
+          {csvDirtyCount > 0 && (
+            <p className="text-[11.5px] text-[#9a9aa6] tabular-nums">
+              {tresDirtyCount > 0
+                ? `包含 ${tresDirtyCount} 个 .tres 与 ${csvDirtyCount} 个本地化 .csv`
+                : `包含 ${csvDirtyCount} 个本地化 .csv`}
+            </p>
+          )}
+        </div>
 
         <div className="flex items-center justify-between gap-3">
           <button

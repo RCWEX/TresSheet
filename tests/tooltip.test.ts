@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeTooltipPosition,
   fieldTooltipAttrs,
+  locTooltipAttrs,
 } from "../src/utils/tooltipAttrs";
 
 describe("tooltipAttrs", () => {
@@ -63,5 +64,36 @@ describe("tooltipAttrs", () => {
     );
     expect(nearBottom.placement).toBe("top");
     expect(nearBottom.top).toBe(690 - 40 - 6);
+  });
+
+  it("builds truncated multi-locale tooltip attributes for localized cells", () => {
+    const longText = `第一行\n${"很长的描述".repeat(30)}`;
+    const attrs = locTooltipAttrs(
+      {
+        key: "UNIT_KNIGHT_DESC",
+        csvResPath: "res://localization/units.csv",
+        csvLocales: ["zh_CN", "en", "ja"],
+        locales: {
+          zh_CN: longText,
+          en: "Royal Knight",
+          ja: "",
+        },
+      },
+      "zh_CN",
+      2,
+      20
+    );
+    expect(attrs["data-tooltip-kind"]).toBe("loc");
+    const payload = JSON.parse(attrs["data-tooltip-loc"]);
+    expect(payload.key).toBe("UNIT_KNIGHT_DESC");
+    expect(payload.csvPath).toBe("localization/units.csv");
+    expect(payload.activeLocale).toBe("zh_CN");
+    expect(payload.totalLocales).toBe(3);
+    expect(payload.rows).toHaveLength(2);
+    expect(payload.rows[0][0]).toBe("zh_CN");
+    expect(payload.rows[0][1]).toContain("↵");
+    expect(payload.rows[0][1].length).toBeLessThanOrEqual(20);
+    expect(payload.rows[0][1].endsWith("…")).toBe(true);
+    expect(payload.rows[1]).toEqual(["en", "Royal Knight"]);
   });
 });

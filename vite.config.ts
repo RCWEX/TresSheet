@@ -18,6 +18,8 @@ function devFixturesPlugin(): Plugin {
         const uidMap: Record<string, string> = {};
         const projectFiles: string[] = [];
         const tresHeaders: { resPath: string; absPath: string; firstLine: string; mtimeMs: number }[] = [];
+        const csvFiles: { resPath: string; absPath: string; content: string; mtimeMs: number }[] = [];
+        const registeredTranslations: string[] = [];
         const tresFiles: {
           resPath: string;
           absPath: string;
@@ -69,12 +71,41 @@ function devFixturesPlugin(): Plugin {
                     content,
                     mtimeMs: Math.floor(stat.mtimeMs),
                   });
+                } else if (entry.name.toLowerCase().endsWith(".csv")) {
+                  csvFiles.push({
+                    resPath,
+                    absPath: full,
+                    content: fs.readFileSync(full, "utf8"),
+                    mtimeMs: Math.floor(stat.mtimeMs),
+                  });
                 }
               }
             }
           }
         }
         walk(fixtureRoot);
+        const projectGodotPath = path.join(fixtureRoot, "project.godot");
+        if (fs.existsSync(projectGodotPath)) {
+          const pgText = fs.readFileSync(projectGodotPath, "utf8");
+          let inI18n = false;
+          for (const rawLine of pgText.split(/\r?\n/)) {
+            const trimmed = rawLine.trim();
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+              inI18n = trimmed === "[internationalization]";
+              continue;
+            }
+            if (!inI18n) continue;
+            const eq = trimmed.indexOf("=");
+            if (eq < 0) continue;
+            const key = trimmed.slice(0, eq).trim();
+            if (key !== "locale/translations" && key !== "translations") continue;
+            for (const m of trimmed.slice(eq + 1).matchAll(/"(res:\/\/[^"]+)"/g)) {
+              if (!registeredTranslations.includes(m[1])) {
+                registeredTranslations.push(m[1]);
+              }
+            }
+          }
+        }
         res.setHeader("Content-Type", "application/json");
         res.end(
           JSON.stringify({
@@ -84,6 +115,8 @@ function devFixturesPlugin(): Plugin {
             uidMap,
             projectFiles,
             tresHeaders,
+            csvFiles,
+            registeredTranslations,
             tresFiles,
           })
         );

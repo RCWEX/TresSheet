@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 use tauri::{Emitter, Manager};
@@ -33,6 +33,15 @@ pub struct ScannedTresHeader {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScannedCsvFile {
+    pub res_path: String,
+    pub abs_path: String,
+    pub content: String,
+    pub mtime_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GodotProjectScanResult {
     pub project_root: String,
     pub project_name: String,
@@ -40,6 +49,8 @@ pub struct GodotProjectScanResult {
     pub uid_map: HashMap<String, String>,
     pub project_files: Vec<String>,
     pub tres_headers: Vec<ScannedTresHeader>,
+    pub csv_files: Vec<ScannedCsvFile>,
+    pub registered_translations: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,6 +156,176 @@ fn parse_project_name(project_godot_content: &str) -> String {
     "Godot Project".to_string()
 }
 
+fn extract_quoted_res_paths(expr: &str, out: &mut Vec<String>) {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1] as char;
+                    val.push(next);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if let Some(ch) = expr[i..].chars().next() {
+                    val.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if val.starts_with("res://") && !out.contains(&val) {
+                out.push(val);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn count_unquoted_delimiters(text: &str, open: char, close: char) -> i32 {
+    let mut delta: i32 = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == open {
+            delta += 1;
+        } else if ch == close {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+fn parse_registered_translations(project_godot_content: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut in_i18n_section = false;
+    let mut collecting_expr: Option<(String, char, char, i32)> = None;
+
+    for raw_line in project_godot_content.lines() {
+        let trimmed = raw_line.trim();
+
+        if let Some((mut buf, open_ch, close_ch, mut depth)) = collecting_expr.take() {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                extract_quoted_res_paths(&buf, &mut results);
+                in_i18n_section = trimmed == "[internationalization]";
+                continue;
+            }
+            buf.push('\n');
+            buf.push_str(raw_line);
+            depth += count_unquoted_delimiters(raw_line, open_ch, close_ch);
+            if depth <= 0 {
+                extract_quoted_res_paths(&buf, &mut results);
+            } else {
+                collecting_expr = Some((buf, open_ch, close_ch, depth));
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_i18n_section = trimmed == "[internationalization]";
+            continue;
+        }
+        if !in_i18n_section {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        if key != "locale/translations" && key != "translations" {
+            continue;
+        }
+        let value = rhs.trim();
+        let paren_depth = count_unquoted_delimiters(value, '(', ')');
+        let bracket_depth = count_unquoted_delimiters(value, '[', ']');
+        if paren_depth > 0 {
+            collecting_expr = Some((value.to_string(), '(', ')', paren_depth));
+        } else if bracket_depth > 0 {
+            collecting_expr = Some((value.to_string(), '[', ']', bracket_depth));
+        } else {
+            extract_quoted_res_paths(value, &mut results);
+        }
+    }
+
+    if let Some((buf, _, _, _)) = collecting_expr {
+        extract_quoted_res_paths(&buf, &mut results);
+    }
+
+    results
+}
+
+fn validate_path_in_project(project_root: &Path, target: &Path) -> Result<(), String> {
+    let canon_root = fs::canonicalize(project_root)
+        .map_err(|e| format!("无法访问项目目录 ({}): {}", project_root.display(), e))?;
+
+    if target.exists() {
+        let canon_target = fs::canonicalize(target)
+            .map_err(|e| format!("无法规范化目标路径 ({}): {}", target.display(), e))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!("禁止写入项目目录之外的文件: {}", target.display()));
+        }
+        return Ok(());
+    }
+
+    // For non-existent files (e.g. newly cloned .tres), find nearest existing ancestor,
+    // verify no `..` traversal in the remaining tail, and compare canonicalized paths.
+    let mut existing_ancestor: Option<&Path> = None;
+    let mut current = target;
+    let mut tail_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            tail_parts.push(name);
+        }
+        if parent.exists() {
+            existing_ancestor = Some(parent);
+            break;
+        }
+        current = parent;
+    }
+
+    let ancestor = existing_ancestor
+        .ok_or_else(|| format!("目标路径无有效的父目录: {}", target.display()))?;
+
+    // Reject any `..` components in the target path relative to existing ancestor
+    if let Ok(rel_tail) = target.strip_prefix(ancestor) {
+        for comp in rel_tail.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(format!("禁止使用非法父级跳转路径写入: {}", target.display()));
+            }
+        }
+    } else if tail_parts.is_empty() {
+        return Err(format!("目标路径无效: {}", target.display()));
+    }
+
+    let canon_ancestor = fs::canonicalize(ancestor)
+        .map_err(|e| format!("无法规范化目标父目录 ({}): {}", ancestor.display(), e))?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(format!("禁止写入项目目录之外的文件: {}", target.display()));
+    }
+    Ok(())
+}
+
 fn portable_config_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
     let exe_dir = exe
@@ -215,11 +396,13 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
 
     let project_godot_text = fs::read_to_string(&project_file).unwrap_or_default();
     let project_name = parse_project_name(&project_godot_text);
+    let registered_translations = parse_registered_translations(&project_godot_text);
 
     let mut gd_files = Vec::new();
     let mut uid_map: HashMap<String, String> = HashMap::new();
     let mut project_files = Vec::new();
     let mut tres_headers = Vec::new();
+    let mut csv_files = Vec::new();
 
     let walker = WalkDir::new(&root)
         .into_iter()
@@ -283,12 +466,27 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
                     mtime_ms: file_mtime_ms(path),
                 });
             }
+        } else if ext == "csv" {
+            let too_large = fs::metadata(path)
+                .map(|m| m.len() > 16 * 1024 * 1024)
+                .unwrap_or(false);
+            if !too_large {
+                if let Ok(content) = fs::read_to_string(path) {
+                    csv_files.push(ScannedCsvFile {
+                        res_path,
+                        abs_path: path.to_string_lossy().to_string(),
+                        content,
+                        mtime_ms: file_mtime_ms(path),
+                    });
+                }
+            }
         }
     }
 
     project_files.sort();
     gd_files.sort_by(|a, b| a.res_path.cmp(&b.res_path));
     tres_headers.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+    csv_files.sort_by(|a, b| a.res_path.cmp(&b.res_path));
 
     Ok(GodotProjectScanResult {
         project_root,
@@ -297,6 +495,8 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
         uid_map,
         project_files,
         tres_headers,
+        csv_files,
+        registered_translations,
     })
 }
 
@@ -403,7 +603,23 @@ fn check_file_mtimes(items: Vec<MtimeCheckItem>) -> Vec<ConflictEntry> {
 fn write_files_atomic(
     files: Vec<WriteFileRequest>,
     force_overwrite: bool,
+    project_root: Option<String>,
 ) -> BatchWriteResult {
+    // 0. Project root boundary validation
+    if let Some(root_str) = project_root.as_deref().filter(|s| !s.trim().is_empty()) {
+        let root_path = PathBuf::from(root_str);
+        for req in &files {
+            if let Err(err) = validate_path_in_project(&root_path, Path::new(&req.abs_path)) {
+                return BatchWriteResult {
+                    ok: false,
+                    conflicts: Vec::new(),
+                    written: Vec::new(),
+                    error: Some(err),
+                };
+            }
+        }
+    }
+
     // 1. Pre-flight mtime conflict check
     if !force_overwrite {
         let mut conflicts = Vec::new();
@@ -615,4 +831,55 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_internationalization_translations_strictly_and_ignores_pot_files() {
+        let content = r#"
+[application]
+config/name="Demo"
+
+[internationalization]
+locale/translations_pot_files=PackedStringArray("res://i18n/should_ignore.pot")
+locale/translations=PackedStringArray(
+    "res://localization/units.zh_CN.translation",
+    "res://localization/units.en.translation"
+)
+translations=PackedStringArray("res://localization/ui.ja.translation")
+
+[rendering]
+locale/translations=PackedStringArray("res://wrong_section.en.translation")
+"#;
+        let parsed = parse_registered_translations(content);
+        assert_eq!(
+            parsed,
+            vec![
+                "res://localization/units.zh_CN.translation",
+                "res://localization/units.en.translation",
+                "res://localization/ui.ja.translation",
+            ]
+        );
+    }
+
+    #[test]
+    fn validates_paths_inside_project_root_consistently_on_windows() {
+        let base = std::env::temp_dir().join(format!(
+            "tressheet_path_check_{}",
+            std::process::id()
+        ));
+        let sub = base.join("localization");
+        fs::create_dir_all(&sub).unwrap();
+        let existing_csv = sub.join("units.csv");
+        fs::write(&existing_csv, "keys,en\n").unwrap();
+
+        assert!(validate_path_in_project(&base, &existing_csv).is_ok());
+        assert!(validate_path_in_project(&base, &sub.join("new_sub/new.tres")).is_ok());
+        assert!(validate_path_in_project(&base, &base.join("../outside.csv")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

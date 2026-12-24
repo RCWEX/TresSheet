@@ -20,6 +20,7 @@ import {
   Eraser,
   FileCode2,
   Folder,
+  Languages,
   ListPlus,
   Pencil,
   Plus,
@@ -132,8 +133,10 @@ import {
   CellEditCompleteAction,
   CellEditor,
   CellEditRequest,
+  CellLocalizationContext,
   CellValueUpdater,
 } from "./CellEditor";
+import { LocalizationPopoverAnchorRect } from "./LocalizationPopover";
 import { ExtResourcePicker } from "./ExtResourcePicker";
 import {
   FlattenedDictAppendButton,
@@ -243,6 +246,8 @@ interface DataGridProps {
   cellClipboardRef?: React.MutableRefObject<GridClipboardPayload | null>;
   /** Registers a synchronous commit function so global Ctrl+S commits any active cell edit before saving */
   onRegisterCommitActiveCell?: (commitFn: (() => void) | null) => void;
+  /** Optional project-level Godot localization context */
+  localization?: CellLocalizationContext;
 }
 
 interface FieldItem {
@@ -462,6 +467,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onNavigateToExternalResource,
   cellClipboardRef,
   onRegisterCommitActiveCell,
+  localization,
 }) => {
   const [virtualArrayDisplayLengths, setVirtualArrayDisplayLengths] = useState<
     Record<string, number>
@@ -549,6 +555,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     y: number;
     rowResPath: string;
     fieldKey: string;
+    anchorRect: LocalizationPopoverAnchorRect;
   } | null>(null);
   const [arrayRowContextMenu, setArrayRowContextMenu] = useState<{
     x: number;
@@ -2107,58 +2114,104 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
   const isFieldItemDirtyForRow = useCallback(
     (row: LoadedTresRow, item: FieldItem): boolean => {
+      let tresDirty = false;
       if (item.isFlattenedHeader) {
-        return row.dirtyFields.includes(item.field.name);
-      }
-      if (item.parentDictField && item.dictEntryIndex !== undefined) {
-        if (!row.dirtyFields.includes(item.parentDictField.name)) return false;
-        return isFlattenedDictSlotDirty(
-          row.baselineDoc,
-          row.doc,
-          item.parentDictField,
-          item.dictEntryIndex,
-          index
-        );
-      }
-      if (item.parentArrayField && item.arrayIndex !== undefined) {
-        if (!row.dirtyFields.includes(item.parentArrayField.name)) return false;
-        return isFlattenedArrayElementDirty(
-          row.baselineDoc,
-          row.doc,
-          item.parentArrayField,
-          item.arrayIndex,
-          index
-        );
-      }
-      if (item.parentSubField) {
-        if (!row.dirtyFields.includes(item.parentSubField.name)) return false;
-        const currParentProp = row.doc.resource.properties.find(
-          (p) => p.key === item.parentSubField!.name
-        );
-        const currSubId =
-          currParentProp?.value.kind === "sub_resource"
-            ? currParentProp.value.id
+        tresDirty = row.dirtyFields.includes(item.field.name);
+      } else if (item.parentDictField && item.dictEntryIndex !== undefined) {
+        if (row.dirtyFields.includes(item.parentDictField.name)) {
+          tresDirty = isFlattenedDictSlotDirty(
+            row.baselineDoc,
+            row.doc,
+            item.parentDictField,
+            item.dictEntryIndex,
+            index
+          );
+        }
+      } else if (item.parentArrayField && item.arrayIndex !== undefined) {
+        if (row.dirtyFields.includes(item.parentArrayField.name)) {
+          tresDirty = isFlattenedArrayElementDirty(
+            row.baselineDoc,
+            row.doc,
+            item.parentArrayField,
+            item.arrayIndex,
+            index
+          );
+        }
+      } else if (item.parentSubField) {
+        if (row.dirtyFields.includes(item.parentSubField.name)) {
+          const currParentProp = row.doc.resource.properties.find(
+            (p) => p.key === item.parentSubField!.name
+          );
+          const currSubId =
+            currParentProp?.value.kind === "sub_resource"
+              ? currParentProp.value.id
+              : undefined;
+          const snap = currSubId
+            ? extInlineBaselines?.[
+                `${row.resPath}::${item.parentSubField.name}::${currSubId}`
+              ]
             : undefined;
-        const snap = currSubId
-          ? extInlineBaselines?.[
-              `${row.resPath}::${item.parentSubField.name}::${currSubId}`
-            ]
-          : undefined;
-        return isFlattenedSubFieldDirty(
-          row.baselineDoc,
-          row.doc,
-          item.parentSubField,
-          item.field,
-          index,
-          {
-            resolveExternalDoc,
-            convertedFromExtDoc: snap?.doc ?? null,
-          }
-        );
+          tresDirty = isFlattenedSubFieldDirty(
+            row.baselineDoc,
+            row.doc,
+            item.parentSubField,
+            item.field,
+            index,
+            {
+              resolveExternalDoc,
+              convertedFromExtDoc: snap?.doc ?? null,
+            }
+          );
+        }
+      } else {
+        tresDirty = row.dirtyFields.includes(item.field.name);
       }
-      return row.dirtyFields.includes(item.field.name);
+
+      if (tresDirty) return true;
+
+      // In translation mode, also highlight cells whose matched CSV Key has unsaved localization edits
+      if (localization?.activeLocale) {
+        let rawKey = "";
+        if (item.parentDictField && item.dictEntryIndex !== undefined) {
+          if (
+            item.parentDictField.valueKind === "String" ||
+            item.parentDictField.valueKind === "StringName"
+          ) {
+            const entries = getEffectiveDictEntries(
+              row.doc,
+              item.parentDictField
+            );
+            const slot = entries[item.dictEntryIndex];
+            if (
+              slot &&
+              (slot.value.kind === "string" ||
+                slot.value.kind === "string_name")
+            ) {
+              rawKey = slot.value.value;
+            }
+          }
+        } else if (
+          !item.isFlattenedHeader &&
+          (item.field.kind === "String" || item.field.kind === "StringName")
+        ) {
+          const val = getCellValue(row, item) ?? item.field.defaultValue;
+          if (val && (val.kind === "string" || val.kind === "string_name")) {
+            rawKey = val.value;
+          }
+        }
+
+        if (
+          rawKey &&
+          localization.entriesByKey[rawKey] &&
+          (localization.dirtyLocalesByKey[rawKey]?.length ?? 0) > 0
+        ) {
+          return true;
+        }
+      }
+
+      return false;
     },
-    [index, extInlineBaselines, resolveExternalDoc]
+    [index, extInlineBaselines, resolveExternalDoc, localization, getCellValue]
   );
 
   const handleConvertExtToInline = useCallback(
@@ -4990,11 +5043,18 @@ export const DataGrid: React.FC<DataGridProps> = ({
         selectCell(row, item);
       }
 
+      const rect = e.currentTarget.getBoundingClientRect();
       setCellContextMenu({
         x: e.clientX,
         y: e.clientY,
         rowResPath: row.resPath,
         fieldKey: item.key,
+        anchorRect: {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          width: rect.width,
+        },
       });
     },
     [blurGridControlFocus, selectCell, selectedCell, selectedCellKeys]
@@ -5232,6 +5292,57 @@ export const DataGrid: React.FC<DataGridProps> = ({
             isDrawerDictField(targetItem.parentDictField)
         );
 
+        let locMenuEligible = false;
+        let locMenuRawKey = "";
+        let locMenuIsMultiline = false;
+        if (
+          localization &&
+          localization.availableLocales.length > 0 &&
+          isSingle &&
+          targetRow &&
+          targetItem
+        ) {
+          if (
+            targetItem.parentDictField &&
+            targetItem.dictEntryIndex !== undefined
+          ) {
+            if (
+              (targetItem.parentDictField.valueKind === "String" ||
+                targetItem.parentDictField.valueKind === "StringName") &&
+              hasPopulatedDictEntry
+            ) {
+              const entries = getEffectiveDictEntries(
+                targetRow.doc,
+                targetItem.parentDictField
+              );
+              const slot = entries[targetItem.dictEntryIndex];
+              if (slot) {
+                locMenuEligible = true;
+                locMenuRawKey =
+                  slot.value.kind === "string" ||
+                  slot.value.kind === "string_name"
+                    ? slot.value.value
+                    : "";
+              }
+            }
+          } else if (
+            !targetItem.isFlattenedHeader &&
+            (targetItem.field.kind === "String" ||
+              targetItem.field.kind === "StringName") &&
+            !isBlankVirtualCell(targetRow, targetItem)
+          ) {
+            locMenuEligible = true;
+            const val =
+              getCellValue(targetRow, targetItem) ??
+              targetItem.field.defaultValue;
+            locMenuRawKey =
+              val && (val.kind === "string" || val.kind === "string_name")
+                ? val.value
+                : "";
+            locMenuIsMultiline = Boolean(targetItem.field.multiline);
+          }
+        }
+
         const handleFillMissingEnumDictSelection = () => {
           if (totalMissingEnumDictKeys <= 0 || enumDictFillTargets.length === 0) {
             return;
@@ -5280,6 +5391,24 @@ export const DataGrid: React.FC<DataGridProps> = ({
             >
               编辑
             </ContextMenuItem>
+            {locMenuEligible && localization && (
+              <ContextMenuItem
+                icon={<Languages className="w-3 h-3" />}
+                disabled={!locMenuRawKey.trim()}
+                onClick={() => {
+                  if (locMenuRawKey.trim()) {
+                    localization.onOpenPopover(
+                      locMenuRawKey,
+                      locMenuIsMultiline,
+                      cellContextMenu.anchorRect
+                    );
+                  }
+                  setCellContextMenu(null);
+                }}
+              >
+                本地化译文…
+              </ContextMenuItem>
+            )}
             {canOpenDictEntryDrawer && targetRow && targetItem?.parentDictField && (
               <ContextMenuItem
                 icon={<ChevronRight className="w-3 h-3" />}
@@ -6808,6 +6937,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                           item.dictEntryIndex
                                         );
                                       }}
+                                      localization={localization}
                                     />
                                   ) : (
                                   <CellEditor
@@ -6816,6 +6946,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                     value={cellVal}
                                     doc={cellDoc}
                                     index={index}
+                                    localization={localization}
                                     columnSamplePaths={
                                       columnSamplePathsByField[item.field.name]
                                     }
@@ -8080,6 +8211,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                   item.dictEntryIndex
                                 );
                               }}
+                              localization={localization}
                             />
                           ) : (
                           <CellEditor
@@ -8088,6 +8220,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                             value={cellVal}
                             doc={cellDoc}
                             index={index}
+                            localization={localization}
                             columnSamplePaths={
                               columnSamplePathsByField[item.field.name]
                             }

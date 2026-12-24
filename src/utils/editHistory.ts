@@ -1,4 +1,5 @@
 import { TresDocument } from "../godot/types";
+import { ParsedLocalizationCsv } from "../godot/localizationCsv";
 
 export interface RowHistoryChange {
   rowResPath: string;
@@ -8,9 +9,16 @@ export interface RowHistoryChange {
   afterDirtyFields: string[];
 }
 
+export interface CsvHistoryChange {
+  csvResPath: string;
+  beforeDoc: ParsedLocalizationCsv;
+  afterDoc: ParsedLocalizationCsv;
+}
+
 export interface HistoryEntry {
   sheetId: string;
   changes: RowHistoryChange[];
+  csvChanges?: CsvHistoryChange[];
   /** Optional editing-session key so live keystrokes coalesce into a single Undo/Redo step */
   mergeKey?: string;
 }
@@ -19,7 +27,7 @@ export interface CellUpdateHistoryOptions {
   historyMergeKey?: string;
 }
 
-export type CoalescedEditFinishMode = "revert" | "discard_noop";
+export type CoalescedEditFinishMode = "revert" | "discard_noop" | "seal";
 
 /**
  * Appends a new history entry, or merges into the top entry when `entry.mergeKey`
@@ -53,9 +61,31 @@ export function pushOrMergeHistoryEntry(
         mergedChanges.push(incoming);
       }
     }
+
+    let mergedCsvChanges = prevTop.csvChanges
+      ? prevTop.csvChanges.map((c) => ({ ...c }))
+      : undefined;
+    if (entry.csvChanges && entry.csvChanges.length > 0) {
+      mergedCsvChanges = mergedCsvChanges ?? [];
+      for (const incoming of entry.csvChanges) {
+        const idx = mergedCsvChanges.findIndex(
+          (c) => c.csvResPath === incoming.csvResPath
+        );
+        if (idx >= 0) {
+          mergedCsvChanges[idx] = {
+            ...mergedCsvChanges[idx],
+            afterDoc: incoming.afterDoc,
+          };
+        } else {
+          mergedCsvChanges.push(incoming);
+        }
+      }
+    }
+
     const nextTop: HistoryEntry = {
       ...prevTop,
       changes: mergedChanges,
+      ...(mergedCsvChanges ? { csvChanges: mergedCsvChanges } : {}),
     };
     return {
       nextStack: [...stack.slice(0, -1), nextTop],
@@ -85,4 +115,56 @@ export function popCoalescedHistoryEntry(
     entry: top,
     nextStack: stack.slice(0, -1),
   };
+}
+
+/**
+ * Seals the top coalesced history entry matching `mergeKey` by stripping its `mergeKey`
+ * so subsequent edits never accidentally merge into a finished edit session.
+ */
+export function sealCoalescedHistoryEntry(
+  stack: HistoryEntry[],
+  mergeKey: string
+): HistoryEntry[] {
+  if (!mergeKey || stack.length === 0) return stack;
+  const top = stack[stack.length - 1];
+  if (top.mergeKey !== mergeKey) return stack;
+  const { mergeKey: _removed, ...rest } = top;
+  return [...stack.slice(0, -1), rest];
+}
+
+/**
+ * Strips any `.csv` history changes belonging to reloaded files from a stack,
+ * dropping entries that become empty so subsequent Ctrl+Z cannot overwrite external edits.
+ */
+export function invalidateCsvHistoryEntries(
+  stack: HistoryEntry[],
+  reloadedCsvPaths: ReadonlySet<string>
+): HistoryEntry[] {
+  if (reloadedCsvPaths.size === 0 || stack.length === 0) return stack;
+  let mutated = false;
+  const next: HistoryEntry[] = [];
+
+  for (const entry of stack) {
+    if (!entry.csvChanges || entry.csvChanges.length === 0) {
+      next.push(entry);
+      continue;
+    }
+    const keptCsv = entry.csvChanges.filter(
+      (c) => !reloadedCsvPaths.has(c.csvResPath)
+    );
+    if (keptCsv.length === entry.csvChanges.length) {
+      next.push(entry);
+      continue;
+    }
+    mutated = true;
+    if (entry.changes.length === 0 && keptCsv.length === 0) {
+      continue;
+    }
+    next.push({
+      ...entry,
+      csvChanges: keptCsv.length > 0 ? keptCsv : undefined,
+    });
+  }
+
+  return mutated ? next : stack;
 }

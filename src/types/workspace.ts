@@ -1,4 +1,5 @@
 import { TresDocument } from "../godot/types";
+import { ParsedLocalizationCsv } from "../godot/localizationCsv";
 
 export interface SheetConfig {
   id: string;
@@ -94,6 +95,15 @@ export interface WorkspaceConfig {
   flattenedFieldsBySheet?: Record<string, Record<string, boolean>>;
   /** Per-project saved sheet mappings & orders (normalized projectRoot -> snapshot) */
   projectSnapshots?: Record<string, ProjectWorkspaceSnapshot>;
+  /** Per-project persisted active localization locale (normalized projectRoot -> locale code or null for raw Key) */
+  activeLocaleByProject?: Record<string, string | null>;
+}
+
+export interface ScannedCsvFile {
+  resPath: string;
+  absPath: string;
+  content: string;
+  mtimeMs: number;
 }
 
 export interface ScannedGdFile {
@@ -117,6 +127,8 @@ export interface GodotProjectScanResult {
   uidMap: Record<string, string>;
   projectFiles: string[];
   tresHeaders: ScannedTresHeader[];
+  csvFiles?: ScannedCsvFile[];
+  registeredTranslations?: string[];
 }
 
 export interface TresFileEntry {
@@ -172,6 +184,24 @@ export interface LoadedTresRow {
   dirtyFields: string[];
   /** True if doc differs from originalContent (or isNew) */
   isDirty: boolean;
+}
+
+export interface LoadedLocalizationCsv {
+  resPath: string;
+  absPath: string;
+  fileName: string;
+  /** Original raw text on disk from last load/reload/save */
+  originalContent: string;
+  /** Baseline parsed CSV snapshot for semantic cell-level dirty diffing */
+  baselineDoc: ParsedLocalizationCsv;
+  /** Current working CSV document */
+  doc: ParsedLocalizationCsv;
+  /** Disk mtime_ms when loaded/saved */
+  mtimeMs: number;
+  /** True if doc differs from baselineDoc */
+  isDirty: boolean;
+  /** Key -> list of modified locale codes (plus "__new__" for appended rows) */
+  dirtyLocalesByKey: Record<string, string[]>;
 }
 
 export interface SubResourceDrawerTarget {

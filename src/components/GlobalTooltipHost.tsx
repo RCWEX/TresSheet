@@ -8,7 +8,15 @@ const TRIGGER_SELECTOR = "[data-tooltip], [data-tooltip-kind]";
 type TooltipPayload =
   | { kind: "text"; text: string }
   | { kind: "field"; name: string; rawType: string; doc: string }
-  | { kind: "dict"; rows: [string, string][]; total: number };
+  | { kind: "dict"; rows: [string, string][]; total: number }
+  | {
+      kind: "loc";
+      key: string;
+      csvPath: string;
+      activeLocale: string;
+      rows: [string, string][];
+      totalLocales: number;
+    };
 
 interface ActiveTooltip {
   payload: TooltipPayload;
@@ -64,6 +72,49 @@ function readTooltipPayload(trigger: HTMLElement): TooltipPayload | null {
           ? parsed.total
           : rows.length;
       return { kind: "dict", rows, total };
+    } catch {
+      return null;
+    }
+  }
+  if (kind === "loc") {
+    const rawJson = trigger.getAttribute("data-tooltip-loc");
+    if (!rawJson) return null;
+    try {
+      const parsed = JSON.parse(rawJson) as {
+        key?: unknown;
+        csvPath?: unknown;
+        activeLocale?: unknown;
+        rows?: unknown;
+        totalLocales?: unknown;
+      };
+      if (typeof parsed.key !== "string" || !parsed.key) return null;
+      const csvPath = typeof parsed.csvPath === "string" ? parsed.csvPath : "";
+      const activeLocale =
+        typeof parsed.activeLocale === "string" ? parsed.activeLocale : "";
+      const rows: [string, string][] = [];
+      if (Array.isArray(parsed.rows)) {
+        for (const item of parsed.rows) {
+          if (
+            Array.isArray(item) &&
+            typeof item[0] === "string" &&
+            typeof item[1] === "string"
+          ) {
+            rows.push([item[0], item[1]]);
+          }
+        }
+      }
+      const totalLocales =
+        typeof parsed.totalLocales === "number" && parsed.totalLocales >= rows.length
+          ? parsed.totalLocales
+          : rows.length;
+      return {
+        kind: "loc",
+        key: parsed.key,
+        csvPath,
+        activeLocale,
+        rows,
+        totalLocales,
+      };
     } catch {
       return null;
     }
@@ -208,7 +259,11 @@ export const GlobalTooltipHost: React.FC = () => {
         opacity: coords ? 1 : 0,
       }}
       className={`fixed z-[90] pointer-events-none select-none rounded-md border border-[#3a3a44] bg-[#1e1e22] shadow-xl shadow-black/65 px-2.5 py-1.5 text-[11px] leading-snug text-[#e4e4e7] transition-opacity duration-100 ${
-        payload.kind === "dict" ? "max-w-[360px]" : "max-w-[320px]"
+        payload.kind === "loc"
+          ? "max-w-[380px]"
+          : payload.kind === "dict"
+          ? "max-w-[360px]"
+          : "max-w-[320px]"
       }`}
     >
       {payload.kind === "field" ? (
@@ -250,6 +305,56 @@ export const GlobalTooltipHost: React.FC = () => {
               … 共 {payload.total} 项
             </div>
           )}
+        </div>
+      ) : payload.kind === "loc" ? (
+        <div className="flex flex-col gap-1.5 min-w-[200px] max-w-[360px]">
+          <div className="flex flex-col gap-0.5 pb-1 border-b border-[#2e2e36]">
+            <span className="font-mono text-[11px] font-medium text-[#f4f4f5] break-all">
+              {payload.key}
+            </span>
+            {payload.csvPath && (
+              <span className="font-mono text-[10px] text-[#71717a] truncate">
+                {payload.csvPath}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-col gap-0.5">
+            {payload.rows.map(([loc, val]) => {
+              const isActive = loc === payload.activeLocale;
+              return (
+                <div
+                  key={loc}
+                  className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-2 text-[11px] leading-snug"
+                >
+                  <span
+                    className={`font-mono text-[10px] px-1 py-[0.5px] rounded shrink-0 ${
+                      isActive
+                        ? "bg-[#2a3347] text-[#9ec0ff] border border-[#5c85d6]/40"
+                        : "bg-[#26262d] text-[#9a9aa6]"
+                    }`}
+                  >
+                    {loc}
+                  </span>
+                  <span
+                    className={`min-w-0 break-words ${
+                      val
+                        ? isActive
+                          ? "text-[#f4f4f5]"
+                          : "text-[#d4d4d8]"
+                        : "text-[#63636e] italic"
+                    }`}
+                  >
+                    {val || "(未翻译)"}
+                  </span>
+                </div>
+              );
+            })}
+            {payload.totalLocales > payload.rows.length && (
+              <div className="text-[10px] text-[#71717a] pt-0.5 border-t border-[#2d2d35] mt-0.5">
+                … 共 {payload.totalLocales} 种语言
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <div className="flex flex-col gap-0.5">

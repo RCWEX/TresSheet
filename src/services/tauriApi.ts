@@ -110,19 +110,31 @@ export async function listSubdirectories(
   return invoke<string[]>("list_subdirectories", { projectRoot });
 }
 
+export async function readTextFile(
+  absPath: string
+): Promise<{ absPath: string; content: string; mtimeMs: number }> {
+  return invoke<{ absPath: string; content: string; mtimeMs: number }>(
+    "read_text_file",
+    { absPath }
+  );
+}
+
 export async function checkFileMtimes(
   items: { absPath: string; expectedMtimeMs: number }[]
 ): Promise<ConflictEntry[]> {
+  if (!isTauriRuntime()) return [];
   return invoke<ConflictEntry[]>("check_file_mtimes", { items });
 }
 
 export async function writeFilesAtomic(
   files: WriteFileRequest[],
-  forceOverwrite: boolean
+  forceOverwrite: boolean,
+  projectRoot?: string | null
 ): Promise<BatchWriteResult> {
   return invoke<BatchWriteResult>("write_files_atomic", {
     files,
     forceOverwrite,
+    projectRoot: projectRoot ?? null,
   });
 }
 

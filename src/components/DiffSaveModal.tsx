@@ -5,24 +5,34 @@ import {
   ClipboardCopy,
   FilePlus2,
   FileText,
+  Languages,
   Save,
   X,
 } from "lucide-react";
 import { computeLineDiff } from "../godot/diffUtils";
+import { serializeLocalizationCsv } from "../godot/localizationCsv";
 import { serializeTres } from "../godot/tresSerializer";
 import { checkFileMtimes } from "../services/tauriApi";
-import { ConflictEntry, LoadedTresRow } from "../types/workspace";
+import {
+  ConflictEntry,
+  LoadedLocalizationCsv,
+  LoadedTresRow,
+} from "../types/workspace";
+
+export interface BatchSaveFilePayload {
+  kind: "tres" | "csv";
+  resPath: string;
+  absPath: string;
+  content: string;
+  expectedMtimeMs: number | null;
+}
 
 interface DiffSaveModalProps {
   dirtyRows: LoadedTresRow[];
+  dirtyCsvs?: LoadedLocalizationCsv[];
   onClose: () => void;
   onConfirmSave: (
-    files: {
-      resPath: string;
-      absPath: string;
-      content: string;
-      expectedMtimeMs: number | null;
-    }[],
+    files: BatchSaveFilePayload[],
     forceOverwrite: boolean
   ) => Promise<boolean | void>;
   onNotify: (msg: string) => void;
@@ -30,19 +40,20 @@ interface DiffSaveModalProps {
 
 export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
   dirtyRows,
+  dirtyCsvs = [],
   onClose,
   onConfirmSave,
   onNotify,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>(
-    dirtyRows[0]?.resPath ?? ""
+    dirtyRows[0]?.resPath ?? dirtyCsvs[0]?.resPath ?? ""
   );
   const [conflicts, setConflicts] = useState<ConflictEntry[]>([]);
   const [saving, setSaving] = useState(false);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const fileDiffs = useMemo(() => {
-    return dirtyRows.map((row) => {
+    const tresItems = dirtyRows.map((row) => {
       const nextContent = serializeTres(row.doc);
       const lines = computeLineDiff(row.originalContent, nextContent);
       let added = 0;
@@ -52,34 +63,76 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
         else if (l.type === "remove") removed++;
       }
       return {
-        row,
+        kind: "tres" as const,
+        resPath: row.resPath,
+        absPath: row.absPath,
+        fileName: row.fileName,
+        subtitle: row.relToDir,
+        isNew: Boolean(row.isNew),
+        expectedMtimeMs: row.isNew ? null : row.mtimeMs,
         nextContent,
         lines,
         added,
         removed,
       };
     });
-  }, [dirtyRows]);
+
+    const csvItems = dirtyCsvs.map((csv) => {
+      const nextContent = serializeLocalizationCsv(csv.doc);
+      const lines = computeLineDiff(csv.originalContent, nextContent);
+      let added = 0;
+      let removed = 0;
+      for (const l of lines) {
+        if (l.type === "add") added++;
+        else if (l.type === "remove") removed++;
+      }
+      return {
+        kind: "csv" as const,
+        resPath: csv.resPath,
+        absPath: csv.absPath,
+        fileName: csv.fileName,
+        subtitle: csv.resPath.replace(/^res:\/\//, ""),
+        isNew: false,
+        expectedMtimeMs: csv.mtimeMs,
+        nextContent,
+        lines,
+        added,
+        removed,
+      };
+    });
+
+    return [...tresItems, ...csvItems];
+  }, [dirtyRows, dirtyCsvs]);
 
   useEffect(() => {
-    const items = dirtyRows
-      .filter((r) => !r.isNew && r.mtimeMs !== null)
-      .map((r) => ({ absPath: r.absPath, expectedMtimeMs: r.mtimeMs! }));
+    const items: { absPath: string; expectedMtimeMs: number }[] = [];
+    for (const r of dirtyRows) {
+      if (!r.isNew && r.mtimeMs !== null) {
+        items.push({ absPath: r.absPath, expectedMtimeMs: r.mtimeMs });
+      }
+    }
+    for (const c of dirtyCsvs) {
+      items.push({ absPath: c.absPath, expectedMtimeMs: c.mtimeMs });
+    }
     if (items.length === 0) return;
     checkFileMtimes(items)
       .then((res) => setConflicts(res))
       .catch(() => {});
-  }, [dirtyRows]);
+  }, [dirtyRows, dirtyCsvs]);
 
   const active =
-    fileDiffs.find((d) => d.row.resPath === selectedPath) ?? fileDiffs[0];
+    fileDiffs.find((d) => d.resPath === selectedPath) ?? fileDiffs[0];
   const conflictSet = new Set(conflicts.map((c) => c.absPath));
 
-  const handleCopyText = async (resPath: string, text: string) => {
+  const handleCopyText = async (
+    resPath: string,
+    kind: "tres" | "csv",
+    text: string
+  ) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedPath(resPath);
-      onNotify("已复制 .tres 完整文本");
+      onNotify(kind === "csv" ? "已复制 .csv 完整文本" : "已复制 .tres 完整文本");
       setTimeout(() => setCopiedPath(null), 1600);
     } catch {
       onNotify("复制失败：请检查剪贴板权限");
@@ -91,10 +144,11 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
     try {
       await onConfirmSave(
         fileDiffs.map((d) => ({
-          resPath: d.row.resPath,
-          absPath: d.row.absPath,
+          kind: d.kind,
+          resPath: d.resPath,
+          absPath: d.absPath,
           content: d.nextContent,
-          expectedMtimeMs: d.row.isNew ? null : d.row.mtimeMs,
+          expectedMtimeMs: d.expectedMtimeMs,
         })),
         force
       );
@@ -135,13 +189,13 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
           {/* Left File List */}
           <div className="w-68 border-r border-[#303036] bg-[#1b1b1e] overflow-y-auto shrink-0 p-2 flex flex-col gap-0.5">
             {fileDiffs.map((item) => {
-              const isSelected = active?.row.resPath === item.row.resPath;
-              const hasConflict = conflictSet.has(item.row.absPath);
+              const isSelected = active?.resPath === item.resPath;
+              const hasConflict = conflictSet.has(item.absPath);
               return (
                 <button
-                  key={item.row.resPath}
+                  key={item.resPath}
                   type="button"
-                  onClick={() => setSelectedPath(item.row.resPath)}
+                  onClick={() => setSelectedPath(item.resPath)}
                   className={`relative w-full pl-3 pr-2.5 py-2 rounded text-left transition-colors flex flex-col gap-1 ${
                     isSelected
                       ? "bg-[#28282e] text-[#f4f4f5]"
@@ -152,14 +206,21 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
                     <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r bg-[#5c85d6]" />
                   )}
                   <div className="flex items-center gap-1.5">
-                    {item.row.isNew ? (
+                    {item.kind === "csv" ? (
+                      <Languages className="w-3.5 h-3.5 text-[#7ea1e8] shrink-0" />
+                    ) : item.isNew ? (
                       <FilePlus2 className="w-3.5 h-3.5 text-[#6ba587] shrink-0" />
                     ) : (
                       <FileText className="w-3.5 h-3.5 text-[#8a8a96] shrink-0" />
                     )}
                     <span className="text-xs font-medium truncate flex-1">
-                      {item.row.fileName}
+                      {item.fileName}
                     </span>
+                    {item.kind === "csv" && (
+                      <span className="px-1 py-[0.5px] rounded bg-[#262d3d] border border-[#5c85d6]/40 text-[9.5px] font-mono text-[#9ec0ff] shrink-0">
+                        CSV
+                      </span>
+                    )}
                     {hasConflict && (
                       <span data-tooltip="磁盘文件存在外部修改冲突" className="shrink-0">
                         <AlertTriangle className="w-3.5 h-3.5 text-[#d99b43]" />
@@ -168,7 +229,7 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
                     <span className="text-[#71717a] truncate max-w-[145px]">
-                      {item.row.relToDir}
+                      {item.subtitle}
                     </span>
                     <span className="flex items-center gap-1.5 shrink-0">
                       <span className="text-[#6ba587]">+{item.added}</span>
@@ -186,16 +247,20 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
               <>
                 <div className="px-4 py-2 border-b border-[#303036] bg-[#202024] flex items-center justify-between gap-2">
                   <div className="text-xs font-mono text-[#a1a1aa] truncate">
-                    {active.row.resPath}
+                    {active.resPath}
                   </div>
                   <button
                     type="button"
                     onClick={() =>
-                      handleCopyText(active.row.resPath, active.nextContent)
+                      handleCopyText(
+                        active.resPath,
+                        active.kind,
+                        active.nextContent
+                      )
                     }
                     className="px-2.5 py-1 rounded bg-[#2a2a2f] hover:bg-[#33333b] text-xs text-[#d4d4d8] flex items-center gap-1.5 shrink-0 border border-[#383842]"
                   >
-                    {copiedPath === active.row.resPath ? (
+                    {copiedPath === active.resPath ? (
                       <>
                         <Check className="w-3.5 h-3.5 text-[#6ba587]" />
                         已复制
@@ -203,7 +268,9 @@ export const DiffSaveModal: React.FC<DiffSaveModalProps> = ({
                     ) : (
                       <>
                         <ClipboardCopy className="w-3.5 h-3.5" />
-                        复制该 .tres 全文
+                        {active.kind === "csv"
+                          ? "复制该 .csv 全文"
+                          : "复制该 .tres 全文"}
                       </>
                     )}
                   </button>

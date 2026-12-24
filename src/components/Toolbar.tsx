@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Eye,
   Filter,
+  Languages,
   PanelLeftClose,
   PanelLeftOpen,
   Redo2,
@@ -55,6 +56,9 @@ interface ToolbarProps {
   onDisplaySettingsChange: (patch: Partial<DisplaySettings>) => void;
   totalDirtyCount: number;
   onOpenDiffModal: () => void;
+  availableLocales?: string[];
+  activeLocale?: string | null;
+  onActiveLocaleChange?: (locale: string | null) => void;
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
@@ -85,6 +89,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onDisplaySettingsChange,
   totalDirtyCount,
   onOpenDiffModal,
+  availableLocales = [],
+  activeLocale = null,
+  onActiveLocaleChange,
 }) => {
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   const displayBtnRef = useRef<HTMLButtonElement>(null);
@@ -284,6 +291,49 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </option>
         </select>
       </div>
+
+      {/* Optional Localization Language Switcher (zero-presence when project has no localization CSV) */}
+      {availableLocales.length > 0 && onActiveLocaleChange && (
+        <div
+          data-tooltip={
+            activeLocale
+              ? `当前译文模式：${activeLocale}（编辑命中格将写回 .csv）`
+              : "切换本地化译文预览与原地编辑"
+          }
+          className={`flex items-center gap-1 rounded px-1.5 h-7 shrink-0 border transition-colors ${
+            activeLocale
+              ? "bg-[#252c3b] border-[#5c85d6]/65 text-[#dce5f7]"
+              : "bg-[#26262b] border-[#32323a] text-[#d4d4d8]"
+          }`}
+        >
+          <Languages
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeLocale ? "text-[#7ea1e8]" : "text-[#71717a]"
+            }`}
+          />
+          <select
+            aria-label="本地化语言切换"
+            value={activeLocale ?? ""}
+            onChange={(e) =>
+              onActiveLocaleChange(e.target.value ? e.target.value : null)
+            }
+            className="bg-transparent text-xs cursor-pointer outline-none max-w-[96px]"
+          >
+            <option value="" className="bg-[#242428] text-[#e4e4e7]">
+              原始 Key
+            </option>
+            {availableLocales.map((loc) => (
+              <option
+                key={loc}
+                value={loc}
+                className="bg-[#242428] text-[#e4e4e7]"
+              >
+                {loc}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Right Control Cluster — strictly shrink-0 so never clipped at 125%~160% zoom */}
       <div className="flex items-center gap-1 ml-auto shrink-0">

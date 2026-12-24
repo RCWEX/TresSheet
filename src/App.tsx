@@ -15,8 +15,20 @@ import {
   GridClipboardPayload,
 } from "./godot/cellClipboard";
 import { generateGodotUid } from "./godot/uidHelper";
+import {
+  appendLocalizationCsvRow,
+  buildProjectLocalizationIndex,
+  buildRegisteredCsvPriorityMap,
+  cloneParsedLocalizationCsv,
+  computeCsvDirtyState,
+  detectAndParseLocalizationCsv,
+  reconcileCsvRawRecordsWithBaseline,
+  serializeLocalizationCsv,
+  updateLocalizationCsvCell,
+} from "./godot/localizationCsv";
 import { GdProjectIndex, TresDocument } from "./godot/types";
 import {
+  checkFileMtimes,
   clearImageCache,
   forceCloseWindow,
   listSubdirectories,
@@ -24,6 +36,7 @@ import {
   loadWorkspaceConfig,
   pickDirectoryDialog,
   readProjectTresText,
+  readTextFile,
   readTresFilesInDir,
   saveWorkspaceConfig,
   scanGodotProject,
@@ -36,6 +49,7 @@ import {
   clampSidebarWidth,
   DEFAULT_DISPLAY_SETTINGS,
   DisplaySettings,
+  LoadedLocalizationCsv,
   LoadedTresRow,
   resolveSheetDisplayName,
   SheetConfig,
@@ -59,9 +73,11 @@ import {
   CellUpdateHistoryOptions,
   CoalescedEditFinishMode,
   HistoryEntry,
+  invalidateCsvHistoryEntries,
   popCoalescedHistoryEntry,
   pushOrMergeHistoryEntry,
   RowHistoryChange,
+  sealCoalescedHistoryEntry,
 } from "./utils/editHistory";
 import {
   normalizeProjectPathKey,
@@ -70,8 +86,14 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar, ZOOM_STEPS } from "./components/Toolbar";
 import { DataGrid } from "./components/DataGrid";
+import { CellLocalizationContext } from "./components/CellEditor";
+import {
+  LocalizationPopover,
+  LocalizationPopoverAnchorRect,
+  LocalizationPopoverTarget,
+} from "./components/LocalizationPopover";
 import { SubResourceDrawer } from "./components/SubResourceDrawer";
-import { DiffSaveModal } from "./components/DiffSaveModal";
+import { BatchSaveFilePayload, DiffSaveModal } from "./components/DiffSaveModal";
 import { AddSheetModal } from "./components/AddSheetModal";
 import { CloneRowModal } from "./components/CloneRowModal";
 import { CloseConfirmModal } from "./components/CloseConfirmModal";
@@ -107,6 +129,7 @@ export const App: React.FC = () => {
     sortModeBySheet: {},
     flattenedFieldsBySheet: {},
     projectSnapshots: {},
+    activeLocaleByProject: {},
   });
   const [configLoaded, setConfigLoaded] = useState(false);
 
@@ -119,6 +142,18 @@ export const App: React.FC = () => {
   const [rowsBySheet, setRowsBySheet] = useState<Record<string, LoadedTresRow[]>>(
     {}
   );
+  const [localizationCsvs, setLocalizationCsvs] = useState<
+    Record<string, LoadedLocalizationCsv>
+  >({});
+  const localizationCsvsRef = useRef<Record<string, LoadedLocalizationCsv>>(
+    localizationCsvs
+  );
+  localizationCsvsRef.current = localizationCsvs;
+  const registeredCsvPriorityRef = useRef<Map<string, number>>(new Map());
+  const [locPopoverTarget, setLocPopoverTarget] =
+    useState<LocalizationPopoverTarget | null>(null);
+  const lastAppendCsvResPathRef = useRef<string | null>(null);
+  const focusReloadingCsvRef = useRef(false);
   const [externalTresCache, setExternalTresCache] = useState<
     Record<string, TresDocument | null>
   >({});
@@ -142,7 +177,13 @@ export const App: React.FC = () => {
   const [drawerTarget, setDrawerTarget] =
     useState<SubResourceDrawerTarget | null>(null);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
-  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [pendingUnsavedAction, setPendingUnsavedAction] = useState<
+    | null
+    | "close_window"
+    | "close_project"
+    | { type: "switch_project"; dir: string }
+  >(null);
+  const closeConfirmOpen = pendingUnsavedAction !== null;
   const [addSheetModalState, setAddSheetModalState] = useState<{
     open: boolean;
     editing?: SheetConfig | null;
@@ -257,14 +298,20 @@ export const App: React.FC = () => {
   );
 
   const scanAndIndexProject = useCallback(
-    async (projectRoot: string, sheetsToLoad: SheetConfig[]) => {
+    async (
+      projectRoot: string,
+      sheetsToLoad: SheetConfig[],
+      options?: { preserveDirtyCsvs?: boolean }
+    ) => {
       const session = ++projectSessionRef.current;
+      const preserveDirtyCsvs = Boolean(options?.preserveDirtyCsvs);
       setScanning(true);
       clearImageCache();
       loadingExternalTresRef.current.clear();
       setExternalTresCache({});
       setExtInlineBaselines({});
       setLocateTarget(null);
+      setLocPopoverTarget(null);
       try {
         const scan = await scanGodotProject(projectRoot);
         if (projectSessionRef.current !== session) return;
@@ -291,6 +338,109 @@ export const App: React.FC = () => {
           tresResourceTypes
         );
         setIndex(gdIndex);
+
+        // Parse and strictly classify Godot localization CSV files
+        const priorityMap = buildRegisteredCsvPriorityMap(
+          scan.registeredTranslations ?? []
+        );
+        registeredCsvPriorityRef.current = priorityMap;
+        const prevCsvMap = preserveDirtyCsvs ? localizationCsvsRef.current : {};
+        const nextCsvMap: Record<string, LoadedLocalizationCsv> = {};
+        const reloadedCleanPaths = new Set<string>();
+
+        for (const csvFile of scan.csvFiles ?? []) {
+          const parsed = detectAndParseLocalizationCsv(csvFile, priorityMap);
+          if (!parsed) continue;
+          const prev = prevCsvMap[csvFile.resPath];
+          if (preserveDirtyCsvs && prev && prev.isDirty) {
+            nextCsvMap[csvFile.resPath] = {
+              ...prev,
+              doc: {
+                ...prev.doc,
+                isRegistered: parsed.isRegistered,
+                priority: parsed.priority,
+              },
+              baselineDoc: {
+                ...prev.baselineDoc,
+                isRegistered: parsed.isRegistered,
+                priority: parsed.priority,
+              },
+            };
+            continue;
+          }
+          if (
+            preserveDirtyCsvs &&
+            prev &&
+            !prev.isDirty &&
+            prev.mtimeMs !== csvFile.mtimeMs
+          ) {
+            reloadedCleanPaths.add(csvFile.resPath);
+          }
+          nextCsvMap[csvFile.resPath] = {
+            resPath: csvFile.resPath,
+            absPath: csvFile.absPath,
+            fileName: parsed.fileName,
+            originalContent: csvFile.content,
+            baselineDoc: cloneParsedLocalizationCsv(parsed),
+            doc: parsed,
+            mtimeMs: csvFile.mtimeMs,
+            isDirty: false,
+            dirtyLocalesByKey: {},
+          };
+        }
+
+        localizationCsvsRef.current = nextCsvMap;
+        setLocalizationCsvs(nextCsvMap);
+
+        if (reloadedCleanPaths.size > 0) {
+          const nextUndo = invalidateCsvHistoryEntries(
+            undoStackRef.current,
+            reloadedCleanPaths
+          );
+          const nextRedo = invalidateCsvHistoryEntries(
+            redoStackRef.current,
+            reloadedCleanPaths
+          );
+          if (nextUndo !== undoStackRef.current) {
+            undoStackRef.current = nextUndo;
+            setUndoStack(nextUndo);
+          }
+          if (nextRedo !== redoStackRef.current) {
+            redoStackRef.current = nextRedo;
+            setRedoStack(nextRedo);
+          }
+          if (coalescedRedoBackupRef.current) {
+            coalescedRedoBackupRef.current = {
+              ...coalescedRedoBackupRef.current,
+              redoStack: invalidateCsvHistoryEntries(
+                coalescedRedoBackupRef.current.redoStack,
+                reloadedCleanPaths
+              ),
+            };
+          }
+        }
+
+        // Fallback persisted activeLocale to null if no longer present in scanned localization CSVs
+        const nextLocIndex = buildProjectLocalizationIndex(
+          Object.values(nextCsvMap).map((c) => c.doc)
+        );
+        const projKey = normalizeProjectPathKey(projectRoot);
+        setConfig((prev) => {
+          const savedLoc = prev.activeLocaleByProject?.[projKey];
+          if (
+            savedLoc &&
+            !nextLocIndex.availableLocales.includes(savedLoc)
+          ) {
+            return {
+              ...prev,
+              activeLocaleByProject: {
+                ...(prev.activeLocaleByProject ?? {}),
+                [projKey]: null,
+              },
+            };
+          }
+          return prev;
+        });
 
         const dirs = await listSubdirectories(projectRoot);
         if (projectSessionRef.current !== session) return;
@@ -369,6 +519,7 @@ export const App: React.FC = () => {
               saved.flattenedFieldsBySheet
             ),
             projectSnapshots: sanitizedSnapshots,
+            activeLocaleByProject: saved.activeLocaleByProject ?? {},
           });
           setConfigLoaded(true);
           if (saved.projectRoot) {
@@ -383,6 +534,93 @@ export const App: React.FC = () => {
     })();
   }, [scanAndIndexProject]);
 
+  const executeSwitchProject = useCallback(
+    async (dir: string) => {
+      const isSame =
+        config.projectRoot !== null &&
+        normalizeProjectPathKey(dir) ===
+          normalizeProjectPathKey(config.projectRoot);
+      const nextSnapshots = { ...(config.projectSnapshots ?? {}) };
+      if (!isSame && config.projectRoot) {
+        nextSnapshots[normalizeProjectPathKey(config.projectRoot)] = {
+          sheets: config.sheets,
+          activeSheetId: config.activeSheetId,
+          customFileOrders: config.customFileOrders ?? {},
+          sortModeBySheet: config.sortModeBySheet ?? {},
+          flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
+            config.flattenedFieldsBySheet
+          ),
+        };
+      }
+      const restored = !isSame
+        ? nextSnapshots[normalizeProjectPathKey(dir)]
+        : undefined;
+      const nextSheets = isSame ? config.sheets : restored?.sheets ?? [];
+      const nextActiveSheetId = isSame
+        ? config.activeSheetId
+        : restored?.activeSheetId &&
+          nextSheets.some((s) => s.id === restored.activeSheetId)
+        ? restored.activeSheetId
+        : nextSheets[0]?.id ?? null;
+      const nextCustomFileOrders = isSame
+        ? config.customFileOrders ?? {}
+        : restored?.customFileOrders ?? {};
+      const nextSortModeBySheet = isSame
+        ? config.sortModeBySheet ?? {}
+        : restored?.sortModeBySheet ?? {};
+      const nextFlattenedFieldsBySheet = isSame
+        ? config.flattenedFieldsBySheet ?? {}
+        : sanitizeFlattenedFieldsBySheet(restored?.flattenedFieldsBySheet);
+
+      setConfig((prev) => {
+        const migratedAliases = resolveProjectAliasesWithMigration(prev, dir);
+        const {
+          fieldAliases: _legacyFieldAliases,
+          groupAliases: _legacyGroupAliases,
+          ...restPrev
+        } = prev;
+        return {
+          ...restPrev,
+          projectRoot: dir,
+          sheets: nextSheets,
+          activeSheetId: nextActiveSheetId,
+          customFileOrders: nextCustomFileOrders,
+          sortModeBySheet: nextSortModeBySheet,
+          flattenedFieldsBySheet: nextFlattenedFieldsBySheet,
+          projectSnapshots: nextSnapshots,
+          fieldAliasesByProject: migratedAliases.fieldAliasesByProject,
+          groupAliasesByProject: migratedAliases.groupAliasesByProject,
+        };
+      });
+      if (!isSame) {
+        setRowsBySheet({});
+        localizationCsvsRef.current = {};
+        setLocalizationCsvs({});
+        registeredCsvPriorityRef.current = new Map();
+        setLocPopoverTarget(null);
+        lastAppendCsvResPathRef.current = null;
+        loadingExternalTresRef.current.clear();
+        setExternalTresCache({});
+        setExtInlineBaselines({});
+        setLocateTarget(null);
+        coalescedRedoBackupRef.current = null;
+        undoStackRef.current = [];
+        redoStackRef.current = [];
+        setUndoStack([]);
+        setRedoStack([]);
+        setDrawerTarget(null);
+        setFileSearchQuery("");
+        setFieldSearchQuery("");
+        setFieldSearchGroupOnly(false);
+        setSubDirFilter("__ALL__");
+      }
+      await scanAndIndexProject(dir, nextSheets, {
+        preserveDirtyCsvs: isSame,
+      });
+    },
+    [config, scanAndIndexProject]
+  );
+
   const handlePickProject = async () => {
     const dir = await pickDirectoryDialog(
       "选择 Godot 4 项目根目录（含 project.godot）",
@@ -393,79 +631,17 @@ export const App: React.FC = () => {
       config.projectRoot !== null &&
       normalizeProjectPathKey(dir) ===
         normalizeProjectPathKey(config.projectRoot);
-    const nextSnapshots = { ...(config.projectSnapshots ?? {}) };
-    if (!isSame && config.projectRoot) {
-      nextSnapshots[normalizeProjectPathKey(config.projectRoot)] = {
-        sheets: config.sheets,
-        activeSheetId: config.activeSheetId,
-        customFileOrders: config.customFileOrders ?? {},
-        sortModeBySheet: config.sortModeBySheet ?? {},
-        flattenedFieldsBySheet: sanitizeFlattenedFieldsBySheet(
-          config.flattenedFieldsBySheet
-        ),
-      };
+    if (
+      !isSame &&
+      allDirtyRowsRef.current.length + allDirtyCsvsRef.current.length > 0
+    ) {
+      setPendingUnsavedAction({ type: "switch_project", dir });
+      return;
     }
-    const restored = !isSame
-      ? nextSnapshots[normalizeProjectPathKey(dir)]
-      : undefined;
-    const nextSheets = isSame ? config.sheets : restored?.sheets ?? [];
-    const nextActiveSheetId = isSame
-      ? config.activeSheetId
-      : restored?.activeSheetId &&
-        nextSheets.some((s) => s.id === restored.activeSheetId)
-      ? restored.activeSheetId
-      : nextSheets[0]?.id ?? null;
-    const nextCustomFileOrders = isSame
-      ? config.customFileOrders ?? {}
-      : restored?.customFileOrders ?? {};
-    const nextSortModeBySheet = isSame
-      ? config.sortModeBySheet ?? {}
-      : restored?.sortModeBySheet ?? {};
-    const nextFlattenedFieldsBySheet = isSame
-      ? config.flattenedFieldsBySheet ?? {}
-      : sanitizeFlattenedFieldsBySheet(restored?.flattenedFieldsBySheet);
-
-    setConfig((prev) => {
-      const migratedAliases = resolveProjectAliasesWithMigration(prev, dir);
-      const {
-        fieldAliases: _legacyFieldAliases,
-        groupAliases: _legacyGroupAliases,
-        ...restPrev
-      } = prev;
-      return {
-        ...restPrev,
-        projectRoot: dir,
-        sheets: nextSheets,
-        activeSheetId: nextActiveSheetId,
-        customFileOrders: nextCustomFileOrders,
-        sortModeBySheet: nextSortModeBySheet,
-        flattenedFieldsBySheet: nextFlattenedFieldsBySheet,
-        projectSnapshots: nextSnapshots,
-        fieldAliasesByProject: migratedAliases.fieldAliasesByProject,
-        groupAliasesByProject: migratedAliases.groupAliasesByProject,
-      };
-    });
-    if (!isSame) {
-      setRowsBySheet({});
-      loadingExternalTresRef.current.clear();
-      setExternalTresCache({});
-      setExtInlineBaselines({});
-      setLocateTarget(null);
-      coalescedRedoBackupRef.current = null;
-      undoStackRef.current = [];
-      redoStackRef.current = [];
-      setUndoStack([]);
-      setRedoStack([]);
-      setDrawerTarget(null);
-      setFileSearchQuery("");
-      setFieldSearchQuery("");
-      setFieldSearchGroupOnly(false);
-      setSubDirFilter("__ALL__");
-    }
-    await scanAndIndexProject(dir, nextSheets);
+    await executeSwitchProject(dir);
   };
 
-  const handleCloseProject = useCallback(() => {
+  const executeCloseProject = useCallback(() => {
     projectSessionRef.current += 1;
     clearImageCache();
     setConfig((prev) => {
@@ -497,6 +673,11 @@ export const App: React.FC = () => {
     setSubdirs([]);
     setScanning(false);
     setRowsBySheet({});
+    localizationCsvsRef.current = {};
+    setLocalizationCsvs({});
+    registeredCsvPriorityRef.current = new Map();
+    setLocPopoverTarget(null);
+    lastAppendCsvResPathRef.current = null;
     loadingExternalTresRef.current.clear();
     setExternalTresCache({});
     setExtInlineBaselines({});
@@ -515,6 +696,14 @@ export const App: React.FC = () => {
     setAddSheetModalState({ open: false });
     setCloneSourceRow(null);
   }, []);
+
+  const handleCloseProject = useCallback(() => {
+    if (allDirtyRowsRef.current.length + allDirtyCsvsRef.current.length > 0) {
+      setPendingUnsavedAction("close_project");
+      return;
+    }
+    executeCloseProject();
+  }, [executeCloseProject]);
 
   const handleReorderSheets = useCallback((fromIdx: number, toIdx: number) => {
     if (fromIdx === toIdx) return;
@@ -618,6 +807,68 @@ export const App: React.FC = () => {
     return Array.from(set).sort();
   }, [activeRows]);
 
+  const orderedLocalizationCsvs = useMemo(() => {
+    return Object.values(localizationCsvs).sort((a, b) => {
+      if (a.doc.priority !== b.doc.priority) {
+        return a.doc.priority - b.doc.priority;
+      }
+      return a.resPath.localeCompare(b.resPath);
+    });
+  }, [localizationCsvs]);
+
+  const localizationIndex = useMemo(
+    () =>
+      buildProjectLocalizationIndex(orderedLocalizationCsvs.map((c) => c.doc)),
+    [orderedLocalizationCsvs]
+  );
+
+  const dirtyLocalesByKey = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const [key, entry] of Object.entries(localizationIndex.entriesByKey)) {
+      const ownerCsv = localizationCsvs[entry.csvResPath];
+      const dirtyLocs = ownerCsv?.dirtyLocalesByKey[key];
+      if (dirtyLocs && dirtyLocs.length > 0) {
+        map[key] = dirtyLocs;
+      }
+    }
+    return map;
+  }, [localizationIndex.entriesByKey, localizationCsvs]);
+
+  const activeProjectKeyEarly = useMemo(
+    () =>
+      config.projectRoot ? normalizeProjectPathKey(config.projectRoot) : "",
+    [config.projectRoot]
+  );
+
+  const effectiveActiveLocale = useMemo(() => {
+    if (!activeProjectKeyEarly) return null;
+    const saved = config.activeLocaleByProject?.[activeProjectKeyEarly] ?? null;
+    if (!saved) return null;
+    return localizationIndex.availableLocales.includes(saved) ? saved : null;
+  }, [
+    activeProjectKeyEarly,
+    config.activeLocaleByProject,
+    localizationIndex.availableLocales,
+  ]);
+
+  const handleActiveLocaleChange = useCallback(
+    (nextLocale: string | null) => {
+      commitActiveGridCellRef.current?.();
+      setConfig((prev) => {
+        if (!prev.projectRoot) return prev;
+        const projKey = normalizeProjectPathKey(prev.projectRoot);
+        return {
+          ...prev,
+          activeLocaleByProject: {
+            ...(prev.activeLocaleByProject ?? {}),
+            [projKey]: nextLocale,
+          },
+        };
+      });
+    },
+    []
+  );
+
   const displayedRows = useMemo(() => {
     const q = fileSearchQuery.trim().toLowerCase();
     const baseFiltered = activeRows.filter((r) => {
@@ -638,11 +889,20 @@ export const App: React.FC = () => {
           ) {
             return true;
           }
-          return r.doc.resource.properties.some(
-            (p) =>
-              (p.value.kind === "string" || p.value.kind === "string_name") &&
-              p.value.value.toLowerCase().includes(q)
-          );
+          return r.doc.resource.properties.some((p) => {
+            if (p.value.kind !== "string" && p.value.kind !== "string_name") {
+              return false;
+            }
+            if (p.value.value.toLowerCase().includes(q)) return true;
+            if (effectiveActiveLocale) {
+              const entry = localizationIndex.entriesByKey[p.value.value];
+              const translated = entry?.locales[effectiveActiveLocale];
+              if (translated && translated.toLowerCase().includes(q)) {
+                return true;
+              }
+            }
+            return false;
+          });
         })
       : baseFiltered;
 
@@ -653,6 +913,8 @@ export const App: React.FC = () => {
     subDirFilter,
     sortMode,
     activeCustomOrder,
+    effectiveActiveLocale,
+    localizationIndex.entriesByKey,
   ]);
 
   const rowsBySheetRef = useRef<Record<string, LoadedTresRow[]>>(rowsBySheet);
@@ -781,8 +1043,149 @@ export const App: React.FC = () => {
     [handleBatchUpdateRowDocs]
   );
 
+  const handleUpdateCsvTranslation = useCallback(
+    (
+      csvResPath: string,
+      rowIndex: number,
+      locale: string,
+      nextValue: string,
+      options?: CellUpdateHistoryOptions
+    ) => {
+      const target = localizationCsvsRef.current[csvResPath];
+      if (!target) return;
+      const nextDoc = updateLocalizationCsvCell(
+        target.doc,
+        rowIndex,
+        locale,
+        nextValue,
+        target.baselineDoc
+      );
+      if (nextDoc === target.doc) return;
+
+      const { isDirty, dirtyLocalesByKey: nextDirtyByKey } =
+        computeCsvDirtyState(target.baselineDoc, nextDoc);
+
+      const mergeKey = options?.historyMergeKey;
+      const { nextStack, merged } = pushOrMergeHistoryEntry(
+        undoStackRef.current,
+        {
+          sheetId: "__localization__",
+          changes: [],
+          csvChanges: [
+            {
+              csvResPath,
+              beforeDoc: cloneParsedLocalizationCsv(target.doc),
+              afterDoc: cloneParsedLocalizationCsv(nextDoc),
+            },
+          ],
+          mergeKey,
+        },
+        100
+      );
+
+      if (mergeKey) {
+        if (!merged) {
+          coalescedRedoBackupRef.current = {
+            mergeKey,
+            redoStack: redoStackRef.current,
+          };
+        }
+      } else {
+        coalescedRedoBackupRef.current = null;
+      }
+
+      undoStackRef.current = nextStack;
+      redoStackRef.current = [];
+      setUndoStack(nextStack);
+      setRedoStack([]);
+
+      const updated: LoadedLocalizationCsv = {
+        ...target,
+        doc: nextDoc,
+        isDirty,
+        dirtyLocalesByKey: nextDirtyByKey,
+      };
+      const nextMap = {
+        ...localizationCsvsRef.current,
+        [csvResPath]: updated,
+      };
+      localizationCsvsRef.current = nextMap;
+      setLocalizationCsvs(nextMap);
+    },
+    []
+  );
+
+  const handleAppendCsvRow = useCallback(
+    (
+      csvResPath: string,
+      key: string,
+      translations: Record<string, string>
+    ) => {
+      const target = localizationCsvsRef.current[csvResPath];
+      if (!target) return;
+
+      const { nextDoc } = appendLocalizationCsvRow(
+        target.doc,
+        key,
+        translations
+      );
+      const { isDirty, dirtyLocalesByKey: nextDirtyByKey } =
+        computeCsvDirtyState(target.baselineDoc, nextDoc);
+
+      const { nextStack } = pushOrMergeHistoryEntry(
+        undoStackRef.current,
+        {
+          sheetId: "__localization__",
+          changes: [],
+          csvChanges: [
+            {
+              csvResPath,
+              beforeDoc: cloneParsedLocalizationCsv(target.doc),
+              afterDoc: cloneParsedLocalizationCsv(nextDoc),
+            },
+          ],
+        },
+        100
+      );
+
+      coalescedRedoBackupRef.current = null;
+      undoStackRef.current = nextStack;
+      redoStackRef.current = [];
+      setUndoStack(nextStack);
+      setRedoStack([]);
+
+      const updated: LoadedLocalizationCsv = {
+        ...target,
+        doc: nextDoc,
+        isDirty,
+        dirtyLocalesByKey: nextDirtyByKey,
+      };
+      const nextMap = {
+        ...localizationCsvsRef.current,
+        [csvResPath]: updated,
+      };
+      localizationCsvsRef.current = nextMap;
+      setLocalizationCsvs(nextMap);
+      lastAppendCsvResPathRef.current = csvResPath;
+      notify(`已录入 ${key} 到 ${target.fileName}`);
+    },
+    [notify]
+  );
+
   const handleFinishCoalescedEdit = useCallback(
     (mergeKey: string, mode: CoalescedEditFinishMode) => {
+      if (mode === "seal") {
+        if (coalescedRedoBackupRef.current?.mergeKey === mergeKey) {
+          coalescedRedoBackupRef.current = null;
+        }
+        const sealed = sealCoalescedHistoryEntry(undoStackRef.current, mergeKey);
+        if (sealed !== undoStackRef.current) {
+          undoStackRef.current = sealed;
+          setUndoStack(sealed);
+        }
+        return;
+      }
+
       const popped = popCoalescedHistoryEntry(undoStackRef.current, mergeKey);
       const redoBackup =
         coalescedRedoBackupRef.current?.mergeKey === mergeKey
@@ -802,41 +1205,14 @@ export const App: React.FC = () => {
 
       if (mode === "revert") {
         const { entry } = popped;
-        const changeByPath = new Map(
-          entry.changes.map((c) => [c.rowResPath, c])
-        );
-        const fallbackCls = resolveSheetBaseClass(entry.sheetId);
-        const curList = rowsBySheetRef.current[entry.sheetId];
-        if (curList) {
-          const restoredList = curList.map((row) => {
-            const change = changeByPath.get(row.resPath);
-            if (!change) return row;
-            const restoredDoc = cloneTresDocument(change.beforeDoc);
-            const { dirtyFields, isDirty } = computeRowDirtyState(
-              row.baselineDoc,
-              restoredDoc,
-              row.isNew,
-              indexRef.current,
-              fallbackCls
-            );
-            return {
-              ...row,
-              doc: restoredDoc,
-              dirtyFields,
-              isDirty,
-            };
-          });
-          rowsBySheetRef.current = {
-            ...rowsBySheetRef.current,
-            [entry.sheetId]: restoredList,
-          };
-        }
-        setRowsBySheet((sheets) => {
-          const list = sheets[entry.sheetId];
-          if (!list) return sheets;
-          return {
-            ...sheets,
-            [entry.sheetId]: list.map((row) => {
+        if (entry.changes.length > 0) {
+          const changeByPath = new Map(
+            entry.changes.map((c) => [c.rowResPath, c])
+          );
+          const fallbackCls = resolveSheetBaseClass(entry.sheetId);
+          const curList = rowsBySheetRef.current[entry.sheetId];
+          if (curList) {
+            const restoredList = curList.map((row) => {
               const change = changeByPath.get(row.resPath);
               if (!change) return row;
               const restoredDoc = cloneTresDocument(change.beforeDoc);
@@ -853,9 +1229,64 @@ export const App: React.FC = () => {
                 dirtyFields,
                 isDirty,
               };
-            }),
-          };
-        });
+            });
+            rowsBySheetRef.current = {
+              ...rowsBySheetRef.current,
+              [entry.sheetId]: restoredList,
+            };
+          }
+          setRowsBySheet((sheets) => {
+            const list = sheets[entry.sheetId];
+            if (!list) return sheets;
+            return {
+              ...sheets,
+              [entry.sheetId]: list.map((row) => {
+                const change = changeByPath.get(row.resPath);
+                if (!change) return row;
+                const restoredDoc = cloneTresDocument(change.beforeDoc);
+                const { dirtyFields, isDirty } = computeRowDirtyState(
+                  row.baselineDoc,
+                  restoredDoc,
+                  row.isNew,
+                  indexRef.current,
+                  fallbackCls
+                );
+                return {
+                  ...row,
+                  doc: restoredDoc,
+                  dirtyFields,
+                  isDirty,
+                };
+              }),
+            };
+          });
+        }
+
+        if (entry.csvChanges && entry.csvChanges.length > 0) {
+          const nextCsvMap = { ...localizationCsvsRef.current };
+          let csvChanged = false;
+          for (const csvChange of entry.csvChanges) {
+            const cur = nextCsvMap[csvChange.csvResPath];
+            if (!cur) continue;
+            const restored = reconcileCsvRawRecordsWithBaseline(
+              cur.baselineDoc,
+              cloneParsedLocalizationCsv(csvChange.beforeDoc)
+            );
+            const { isDirty, dirtyLocalesByKey: nextDirtyByKey } =
+              computeCsvDirtyState(cur.baselineDoc, restored);
+            nextCsvMap[csvChange.csvResPath] = {
+              ...cur,
+              doc: restored,
+              isDirty,
+              dirtyLocalesByKey: nextDirtyByKey,
+            };
+            csvChanged = true;
+          }
+          if (csvChanged) {
+            localizationCsvsRef.current = nextCsvMap;
+            setLocalizationCsvs(nextCsvMap);
+          }
+        }
       }
     },
     [resolveSheetBaseClass]
@@ -866,8 +1297,6 @@ export const App: React.FC = () => {
     if (stack.length === 0) return;
     coalescedRedoBackupRef.current = null;
     const last = stack[stack.length - 1];
-    const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
-    const fallbackCls = resolveSheetBaseClass(last.sheetId);
 
     const nextUndo = stack.slice(0, -1);
     const nextRedo = [...redoStackRef.current, last];
@@ -875,31 +1304,62 @@ export const App: React.FC = () => {
     redoStackRef.current = nextRedo;
     setUndoStack(nextUndo);
     setRedoStack(nextRedo);
-    setRowsBySheet((sheets) => {
-      const list = sheets[last.sheetId];
-      if (!list) return sheets;
-      return {
-        ...sheets,
-        [last.sheetId]: list.map((row) => {
-          const change = changeByPath.get(row.resPath);
-          if (!change) return row;
-          const restoredDoc = cloneTresDocument(change.beforeDoc);
-          const { dirtyFields, isDirty } = computeRowDirtyState(
-            row.baselineDoc,
-            restoredDoc,
-            row.isNew,
-            indexRef.current,
-            fallbackCls
-          );
-          return {
-            ...row,
-            doc: restoredDoc,
-            dirtyFields,
-            isDirty,
-          };
-        }),
-      };
-    });
+
+    if (last.changes.length > 0) {
+      const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
+      const fallbackCls = resolveSheetBaseClass(last.sheetId);
+      setRowsBySheet((sheets) => {
+        const list = sheets[last.sheetId];
+        if (!list) return sheets;
+        return {
+          ...sheets,
+          [last.sheetId]: list.map((row) => {
+            const change = changeByPath.get(row.resPath);
+            if (!change) return row;
+            const restoredDoc = cloneTresDocument(change.beforeDoc);
+            const { dirtyFields, isDirty } = computeRowDirtyState(
+              row.baselineDoc,
+              restoredDoc,
+              row.isNew,
+              indexRef.current,
+              fallbackCls
+            );
+            return {
+              ...row,
+              doc: restoredDoc,
+              dirtyFields,
+              isDirty,
+            };
+          }),
+        };
+      });
+    }
+
+    if (last.csvChanges && last.csvChanges.length > 0) {
+      const nextCsvMap = { ...localizationCsvsRef.current };
+      let csvChanged = false;
+      for (const csvChange of last.csvChanges) {
+        const cur = nextCsvMap[csvChange.csvResPath];
+        if (!cur) continue;
+        const restored = reconcileCsvRawRecordsWithBaseline(
+          cur.baselineDoc,
+          cloneParsedLocalizationCsv(csvChange.beforeDoc)
+        );
+        const { isDirty, dirtyLocalesByKey: nextDirtyByKey } =
+          computeCsvDirtyState(cur.baselineDoc, restored);
+        nextCsvMap[csvChange.csvResPath] = {
+          ...cur,
+          doc: restored,
+          isDirty,
+          dirtyLocalesByKey: nextDirtyByKey,
+        };
+        csvChanged = true;
+      }
+      if (csvChanged) {
+        localizationCsvsRef.current = nextCsvMap;
+        setLocalizationCsvs(nextCsvMap);
+      }
+    }
   }, [resolveSheetBaseClass]);
 
   const handleRedo = useCallback(() => {
@@ -907,8 +1367,6 @@ export const App: React.FC = () => {
     if (stack.length === 0) return;
     coalescedRedoBackupRef.current = null;
     const last = stack[stack.length - 1];
-    const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
-    const fallbackCls = resolveSheetBaseClass(last.sheetId);
 
     const nextRedo = stack.slice(0, -1);
     const nextUndo = [...undoStackRef.current, last];
@@ -916,31 +1374,62 @@ export const App: React.FC = () => {
     undoStackRef.current = nextUndo;
     setRedoStack(nextRedo);
     setUndoStack(nextUndo);
-    setRowsBySheet((sheets) => {
-      const list = sheets[last.sheetId];
-      if (!list) return sheets;
-      return {
-        ...sheets,
-        [last.sheetId]: list.map((row) => {
-          const change = changeByPath.get(row.resPath);
-          if (!change) return row;
-          const restoredDoc = cloneTresDocument(change.afterDoc);
-          const { dirtyFields, isDirty } = computeRowDirtyState(
-            row.baselineDoc,
-            restoredDoc,
-            row.isNew,
-            indexRef.current,
-            fallbackCls
-          );
-          return {
-            ...row,
-            doc: restoredDoc,
-            dirtyFields,
-            isDirty,
-          };
-        }),
-      };
-    });
+
+    if (last.changes.length > 0) {
+      const changeByPath = new Map(last.changes.map((c) => [c.rowResPath, c]));
+      const fallbackCls = resolveSheetBaseClass(last.sheetId);
+      setRowsBySheet((sheets) => {
+        const list = sheets[last.sheetId];
+        if (!list) return sheets;
+        return {
+          ...sheets,
+          [last.sheetId]: list.map((row) => {
+            const change = changeByPath.get(row.resPath);
+            if (!change) return row;
+            const restoredDoc = cloneTresDocument(change.afterDoc);
+            const { dirtyFields, isDirty } = computeRowDirtyState(
+              row.baselineDoc,
+              restoredDoc,
+              row.isNew,
+              indexRef.current,
+              fallbackCls
+            );
+            return {
+              ...row,
+              doc: restoredDoc,
+              dirtyFields,
+              isDirty,
+            };
+          }),
+        };
+      });
+    }
+
+    if (last.csvChanges && last.csvChanges.length > 0) {
+      const nextCsvMap = { ...localizationCsvsRef.current };
+      let csvChanged = false;
+      for (const csvChange of last.csvChanges) {
+        const cur = nextCsvMap[csvChange.csvResPath];
+        if (!cur) continue;
+        const restored = reconcileCsvRawRecordsWithBaseline(
+          cur.baselineDoc,
+          cloneParsedLocalizationCsv(csvChange.afterDoc)
+        );
+        const { isDirty, dirtyLocalesByKey: nextDirtyByKey } =
+          computeCsvDirtyState(cur.baselineDoc, restored);
+        nextCsvMap[csvChange.csvResPath] = {
+          ...cur,
+          doc: restored,
+          isDirty,
+          dirtyLocalesByKey: nextDirtyByKey,
+        };
+        csvChanged = true;
+      }
+      if (csvChanged) {
+        localizationCsvsRef.current = nextCsvMap;
+        setLocalizationCsvs(nextCsvMap);
+      }
+    }
   }, [resolveSheetBaseClass]);
 
   // Global native browser context menu guard & Ctrl+P / Cmd+P print shortcut suppression
@@ -1036,7 +1525,8 @@ export const App: React.FC = () => {
           !diffModalOpen &&
           !closeConfirmOpen &&
           !addSheetModalState.open &&
-          !cloneSourceRow
+          !cloneSourceRow &&
+          !locPopoverTarget
         ) {
           setDrawerTarget(null);
           if (document.activeElement instanceof HTMLElement) {
@@ -1079,6 +1569,7 @@ export const App: React.FC = () => {
     closeConfirmOpen,
     addSheetModalState.open,
     cloneSourceRow,
+    locPopoverTarget,
   ]);
 
   const allDirtyRows = useMemo(() => {
@@ -1091,9 +1582,140 @@ export const App: React.FC = () => {
     return Array.from(map.values());
   }, [rowsBySheet]);
 
+  const allDirtyCsvs = useMemo(
+    () => orderedLocalizationCsvs.filter((c) => c.isDirty),
+    [orderedLocalizationCsvs]
+  );
+
+  const totalDirtyCount = allDirtyRows.length + allDirtyCsvs.length;
+
   const allDirtyRowsRef = useRef<LoadedTresRow[]>(allDirtyRows);
   allDirtyRowsRef.current = allDirtyRows;
+  const allDirtyCsvsRef = useRef<LoadedLocalizationCsv[]>(allDirtyCsvs);
+  allDirtyCsvsRef.current = allDirtyCsvs;
   const isClosingRef = useRef(false);
+
+  // Lightweight external-change hot-reload for clean localization CSVs on window focus
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (focusReloadingCsvRef.current) return;
+      const cleanCsvs = Object.values(localizationCsvsRef.current).filter(
+        (c) => !c.isDirty
+      );
+      if (cleanCsvs.length === 0) return;
+
+      const session = projectSessionRef.current;
+      focusReloadingCsvRef.current = true;
+      checkFileMtimes(
+        cleanCsvs.map((c) => ({
+          absPath: c.absPath,
+          expectedMtimeMs: c.mtimeMs,
+        }))
+      )
+        .then(async (changed) => {
+          if (projectSessionRef.current !== session || changed.length === 0) {
+            return;
+          }
+          const changedAbsSet = new Set(changed.map((c) => c.absPath));
+          const toReload = cleanCsvs.filter((c) => changedAbsSet.has(c.absPath));
+          if (toReload.length === 0) return;
+
+          const reloadedEntries = await Promise.all(
+            toReload.map(async (csv) => {
+              try {
+                const fileRes = await readTextFile(csv.absPath);
+                const parsed = detectAndParseLocalizationCsv(
+                  {
+                    resPath: csv.resPath,
+                    absPath: csv.absPath,
+                    content: fileRes.content,
+                    mtimeMs: fileRes.mtimeMs,
+                  },
+                  registeredCsvPriorityRef.current
+                );
+                if (!parsed) return null;
+                return {
+                  resPath: csv.resPath,
+                  fileName: parsed.fileName,
+                  loaded: {
+                    resPath: csv.resPath,
+                    absPath: csv.absPath,
+                    fileName: parsed.fileName,
+                    originalContent: fileRes.content,
+                    baselineDoc: cloneParsedLocalizationCsv(parsed),
+                    doc: parsed,
+                    mtimeMs: fileRes.mtimeMs,
+                    isDirty: false,
+                    dirtyLocalesByKey: {},
+                  } satisfies LoadedLocalizationCsv,
+                };
+              } catch {
+                return null;
+              }
+            })
+          );
+
+          if (projectSessionRef.current !== session) return;
+
+          const reloadedPaths = new Set<string>();
+          const reloadedNames: string[] = [];
+          const nextMap = { ...localizationCsvsRef.current };
+
+          for (const item of reloadedEntries) {
+            if (!item) continue;
+            const cur = nextMap[item.resPath];
+            // Never overwrite if the file became dirty while async read was in flight
+            if (!cur || cur.isDirty) continue;
+            nextMap[item.resPath] = item.loaded;
+            reloadedPaths.add(item.resPath);
+            reloadedNames.push(item.fileName);
+          }
+
+          if (reloadedPaths.size === 0) return;
+
+          localizationCsvsRef.current = nextMap;
+          setLocalizationCsvs(nextMap);
+
+          // Invalidate undo/redo entries referencing reloaded CSVs so Ctrl+Z never overwrites external edits
+          const nextUndo = invalidateCsvHistoryEntries(
+            undoStackRef.current,
+            reloadedPaths
+          );
+          const nextRedo = invalidateCsvHistoryEntries(
+            redoStackRef.current,
+            reloadedPaths
+          );
+          if (nextUndo !== undoStackRef.current) {
+            undoStackRef.current = nextUndo;
+            setUndoStack(nextUndo);
+          }
+          if (nextRedo !== redoStackRef.current) {
+            redoStackRef.current = nextRedo;
+            setRedoStack(nextRedo);
+          }
+          if (coalescedRedoBackupRef.current) {
+            coalescedRedoBackupRef.current = {
+              ...coalescedRedoBackupRef.current,
+              redoStack: invalidateCsvHistoryEntries(
+                coalescedRedoBackupRef.current.redoStack,
+                reloadedPaths
+              ),
+            };
+          }
+
+          notify(
+            `检测到外部修改，已重新加载 ${reloadedNames.join("、")}`
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          focusReloadingCsvRef.current = false;
+        });
+    };
+
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, [notify]);
 
   // Native Tauri window close interception (X / Alt+F4 / System Menu Close)
   useEffect(() => {
@@ -1102,14 +1724,17 @@ export const App: React.FC = () => {
 
     listenCloseRequested(() => {
       if (isClosingRef.current) return;
-      if (allDirtyRowsRef.current.length === 0) {
+      if (
+        allDirtyRowsRef.current.length + allDirtyCsvsRef.current.length ===
+        0
+      ) {
         isClosingRef.current = true;
         forceCloseWindow().catch(() => {
           isClosingRef.current = false;
         });
         return;
       }
-      setCloseConfirmOpen((prev) => (prev ? prev : true));
+      setPendingUnsavedAction((prev) => (prev ? prev : "close_window"));
     })
       .then((unlisten) => {
         if (disposed) {
@@ -1278,12 +1903,7 @@ export const App: React.FC = () => {
 
   const handleConfirmBatchSave = useCallback(
     async (
-      files: {
-        resPath: string;
-        absPath: string;
-        content: string;
-        expectedMtimeMs: number | null;
-      }[],
+      files: BatchSaveFilePayload[],
       forceOverwrite: boolean
     ): Promise<boolean> => {
       let res;
@@ -1294,7 +1914,8 @@ export const App: React.FC = () => {
             content: f.content,
             expectedMtimeMs: f.expectedMtimeMs,
           })),
-          forceOverwrite
+          forceOverwrite,
+          config.projectRoot
         );
       } catch (err) {
         notify(`写入失败：${String(err)}`, true);
@@ -1310,67 +1931,139 @@ export const App: React.FC = () => {
       }
 
       const mtimeByAbs = new Map(res.written.map((w) => [w.absPath, w.mtimeMs]));
-      const contentByRes = new Map(files.map((f) => [f.resPath, f.content]));
-      const savedParsedByRes = new Map<string, TresDocument>();
-      for (const f of files) {
-        savedParsedByRes.set(f.resPath, parseTres(f.content));
+      const tresFiles = files.filter((f) => f.kind === "tres");
+      const csvFilesSaved = files.filter((f) => f.kind === "csv");
+
+      if (tresFiles.length > 0) {
+        const contentByRes = new Map(
+          tresFiles.map((f) => [f.resPath, f.content])
+        );
+        const savedParsedByRes = new Map<string, TresDocument>();
+        for (const f of tresFiles) {
+          savedParsedByRes.set(f.resPath, parseTres(f.content));
+        }
+
+        setRowsBySheet((prev) => {
+          const next: Record<string, LoadedTresRow[]> = {};
+          for (const [sid, rows] of Object.entries(prev)) {
+            next[sid] = rows.map((r) => {
+              const savedContent = contentByRes.get(r.resPath);
+              if (savedContent === undefined) return r;
+              const savedDoc = cloneTresDocument(
+                savedParsedByRes.get(r.resPath)!
+              );
+              return {
+                ...r,
+                originalContent: savedContent,
+                baselineDoc: cloneTresDocument(savedDoc),
+                doc: savedDoc,
+                mtimeMs: mtimeByAbs.get(r.absPath) ?? r.mtimeMs,
+                isNew: false,
+                dirtyFields: [],
+                isDirty: false,
+              };
+            });
+          }
+          return next;
+        });
+
+        setExternalTresCache((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [resPath, savedDoc] of savedParsedByRes.entries()) {
+            if (Object.prototype.hasOwnProperty.call(next, resPath)) {
+              next[resPath] = cloneTresDocument(savedDoc);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+
+        setExtInlineBaselines((prev) => {
+          let changed = false;
+          const next: Record<string, { extPath: string; doc: TresDocument }> =
+            {};
+          for (const [k, v] of Object.entries(prev)) {
+            const parts = k.split("::");
+            const rowResPath = parts[1];
+            if (rowResPath && contentByRes.has(rowResPath)) {
+              changed = true;
+            } else {
+              next[k] = v;
+            }
+          }
+          return changed ? next : prev;
+        });
       }
 
-      setRowsBySheet((prev) => {
-        const next: Record<string, LoadedTresRow[]> = {};
-        for (const [sid, rows] of Object.entries(prev)) {
-          next[sid] = rows.map((r) => {
-            const savedContent = contentByRes.get(r.resPath);
-            if (savedContent === undefined) return r;
-            const savedDoc = cloneTresDocument(savedParsedByRes.get(r.resPath)!);
-            return {
-              ...r,
-              originalContent: savedContent,
-              baselineDoc: cloneTresDocument(savedDoc),
-              doc: savedDoc,
-              mtimeMs: mtimeByAbs.get(r.absPath) ?? r.mtimeMs,
-              isNew: false,
-              dirtyFields: [],
-              isDirty: false,
-            };
-          });
+      if (csvFilesSaved.length > 0) {
+        const nextCsvMap = { ...localizationCsvsRef.current };
+        for (const f of csvFilesSaved) {
+          const cur = nextCsvMap[f.resPath];
+          if (!cur) continue;
+          const newMtime = mtimeByAbs.get(f.absPath) ?? cur.mtimeMs;
+          const reParsed =
+            detectAndParseLocalizationCsv(
+              {
+                resPath: f.resPath,
+                absPath: f.absPath,
+                content: f.content,
+                mtimeMs: newMtime,
+              },
+              registeredCsvPriorityRef.current
+            ) ?? cloneParsedLocalizationCsv(cur.doc);
+          nextCsvMap[f.resPath] = {
+            ...cur,
+            originalContent: f.content,
+            baselineDoc: cloneParsedLocalizationCsv(reParsed),
+            doc: reParsed,
+            mtimeMs: newMtime,
+            isDirty: false,
+            dirtyLocalesByKey: {},
+          };
         }
-        return next;
-      });
-
-      setExternalTresCache((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const [resPath, savedDoc] of savedParsedByRes.entries()) {
-          if (Object.prototype.hasOwnProperty.call(next, resPath)) {
-            next[resPath] = cloneTresDocument(savedDoc);
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-
-      setExtInlineBaselines((prev) => {
-        let changed = false;
-        const next: Record<string, { extPath: string; doc: TresDocument }> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          const parts = k.split("::");
-          const rowResPath = parts[1];
-          if (rowResPath && contentByRes.has(rowResPath)) {
-            changed = true;
-          } else {
-            next[k] = v;
-          }
-        }
-        return changed ? next : prev;
-      });
+        localizationCsvsRef.current = nextCsvMap;
+        setLocalizationCsvs(nextCsvMap);
+      }
 
       setDiffModalOpen(false);
-      notify("已保存");
+      if (tresFiles.length > 0 && csvFilesSaved.length > 0) {
+        notify(
+          `已保存 ${tresFiles.length} 个 .tres、${csvFilesSaved.length} 个 .csv`
+        );
+      } else if (csvFilesSaved.length > 0) {
+        notify(`已保存 ${csvFilesSaved.length} 个 .csv`);
+      } else if (tresFiles.length > 0) {
+        notify(`已保存 ${tresFiles.length} 个 .tres`);
+      } else {
+        notify("已保存");
+      }
       return true;
     },
-    [notify]
+    [notify, config.projectRoot]
   );
+
+  const buildAllDirtySavePayloads = useCallback((): BatchSaveFilePayload[] => {
+    const tresPayloads: BatchSaveFilePayload[] = allDirtyRowsRef.current.map(
+      (row) => ({
+        kind: "tres",
+        resPath: row.resPath,
+        absPath: row.absPath,
+        content: serializeTres(row.doc),
+        expectedMtimeMs: row.isNew ? null : row.mtimeMs,
+      })
+    );
+    const csvPayloads: BatchSaveFilePayload[] = allDirtyCsvsRef.current.map(
+      (csv) => ({
+        kind: "csv",
+        resPath: csv.resPath,
+        absPath: csv.absPath,
+        content: serializeLocalizationCsv(csv.doc),
+        expectedMtimeMs: csv.mtimeMs,
+      })
+    );
+    return [...tresPayloads, ...csvPayloads];
+  }, []);
 
   // Execute queued Ctrl+S / Cmd+S quick save AFTER React commits any freshly-blurred cell edit
   useEffect(() => {
@@ -1383,59 +2076,58 @@ export const App: React.FC = () => {
     lastHandledSaveReqRef.current = quickSaveRequest;
     if (isQuickSavingRef.current) return;
 
-    const dirty = allDirtyRowsRef.current;
-    if (dirty.length === 0) return; // Silent no-op when there are no unsaved changes
+    const files = buildAllDirtySavePayloads();
+    if (files.length === 0) return; // Silent no-op when there are no unsaved changes
 
     isQuickSavingRef.current = true;
-    const files = dirty.map((row) => ({
-      resPath: row.resPath,
-      absPath: row.absPath,
-      content: serializeTres(row.doc),
-      expectedMtimeMs: row.isNew ? null : row.mtimeMs,
-    }));
-
     handleConfirmBatchSave(files, false).finally(() => {
       isQuickSavingRef.current = false;
     });
-  }, [quickSaveRequest, handleConfirmBatchSave]);
+  }, [quickSaveRequest, buildAllDirtySavePayloads, handleConfirmBatchSave]);
 
-  const handleCloseWithSave = async () => {
-    if (allDirtyRows.length === 0) {
+  const executePendingUnsavedAction = async (
+    action: NonNullable<typeof pendingUnsavedAction>
+  ) => {
+    if (action === "close_window") {
       isClosingRef.current = true;
-      setCloseConfirmOpen(false);
+      setPendingUnsavedAction(null);
       await forceCloseWindow().catch(() => {
         isClosingRef.current = false;
       });
+    } else if (action === "close_project") {
+      setPendingUnsavedAction(null);
+      executeCloseProject();
+    } else if (action.type === "switch_project") {
+      const targetDir = action.dir;
+      setPendingUnsavedAction(null);
+      await executeSwitchProject(targetDir);
+    }
+  };
+
+  const handleCloseWithSave = async () => {
+    const action = pendingUnsavedAction;
+    if (!action) return;
+
+    const files = buildAllDirtySavePayloads();
+    if (files.length === 0) {
+      await executePendingUnsavedAction(action);
       return;
     }
 
-    const files = allDirtyRows.map((row) => ({
-      resPath: row.resPath,
-      absPath: row.absPath,
-      content: serializeTres(row.doc),
-      expectedMtimeMs: row.isNew ? null : row.mtimeMs,
-    }));
-
     const ok = await handleConfirmBatchSave(files, false);
     if (ok) {
-      isClosingRef.current = true;
-      setCloseConfirmOpen(false);
-      await forceCloseWindow().catch(() => {
-        isClosingRef.current = false;
-      });
+      await executePendingUnsavedAction(action);
     } else {
       // Save failed (locked file, I/O error, or external modification conflict):
-      // abort closing and keep user in the editor with the error toast visible.
-      setCloseConfirmOpen(false);
+      // abort action and keep user in the editor with the error toast / diff modal visible.
+      setPendingUnsavedAction(null);
     }
   };
 
   const handleCloseWithoutSave = async () => {
-    isClosingRef.current = true;
-    setCloseConfirmOpen(false);
-    await forceCloseWindow().catch(() => {
-      isClosingRef.current = false;
-    });
+    const action = pendingUnsavedAction;
+    if (!action) return;
+    await executePendingUnsavedAction(action);
   };
 
   const drawerContext = useMemo(() => {
@@ -1733,6 +2425,42 @@ export const App: React.FC = () => {
     [activeSheet, config.flattenedFieldsBySheet]
   );
 
+  const handleOpenLocalizationPopover = useCallback(
+    (
+      rawKey: string,
+      isMultiline: boolean,
+      anchorRect: LocalizationPopoverAnchorRect
+    ) => {
+      if (!rawKey.trim()) return;
+      commitActiveGridCellRef.current?.();
+      setLocPopoverTarget({ rawKey, isMultiline, anchorRect });
+    },
+    []
+  );
+
+  const cellLocalizationContext = useMemo<CellLocalizationContext | undefined>(() => {
+    if (localizationIndex.availableLocales.length === 0) return undefined;
+    return {
+      activeLocale: effectiveActiveLocale,
+      availableLocales: localizationIndex.availableLocales,
+      entriesByKey: localizationIndex.entriesByKey,
+      dirtyLocalesByKey,
+      onUpdateTranslation: handleUpdateCsvTranslation,
+      onFinishTranslationEdit: handleFinishCoalescedEdit,
+      onOpenPopover: handleOpenLocalizationPopover,
+      onNotify: notify,
+    };
+  }, [
+    localizationIndex.availableLocales,
+    localizationIndex.entriesByKey,
+    effectiveActiveLocale,
+    dirtyLocalesByKey,
+    handleUpdateCsvTranslation,
+    handleFinishCoalescedEdit,
+    handleOpenLocalizationPopover,
+    notify,
+  ]);
+
   const activeSheetExtInlineBaselines = useMemo(() => {
     if (!activeSheet) return {};
     const prefix = `${activeSheet.id}::`;
@@ -1768,7 +2496,9 @@ export const App: React.FC = () => {
           onPickProject={handlePickProject}
           onRefreshProject={() => {
             if (config.projectRoot) {
-              scanAndIndexProject(config.projectRoot, config.sheets);
+              scanAndIndexProject(config.projectRoot, config.sheets, {
+                preserveDirtyCsvs: true,
+              });
             }
           }}
           onCloseProject={handleCloseProject}
@@ -1833,8 +2563,11 @@ export const App: React.FC = () => {
               }
               displaySettings={displaySettings}
               onDisplaySettingsChange={handleDisplaySettingsChange}
-              totalDirtyCount={allDirtyRows.length}
+              totalDirtyCount={totalDirtyCount}
               onOpenDiffModal={() => setDiffModalOpen(true)}
+              availableLocales={localizationIndex.availableLocales}
+              activeLocale={effectiveActiveLocale}
+              onActiveLocaleChange={handleActiveLocaleChange}
             />
 
             {/* Main Split: Non-overlay Flex Table + Resizable Right Drawer */}
@@ -1876,8 +2609,10 @@ export const App: React.FC = () => {
                   diffModalOpen ||
                   closeConfirmOpen ||
                   addSheetModalState.open ||
-                  !!cloneSourceRow
+                  !!cloneSourceRow ||
+                  !!locPopoverTarget
                 }
+                localization={cellLocalizationContext}
                 onColumnWidthChange={(colKey, width) =>
                   setConfig((prev) => ({
                     ...prev,
@@ -2049,6 +2784,7 @@ export const App: React.FC = () => {
       {diffModalOpen && (
         <DiffSaveModal
           dirtyRows={allDirtyRows}
+          dirtyCsvs={allDirtyCsvs}
           onClose={() => setDiffModalOpen(false)}
           onConfirmSave={handleConfirmBatchSave}
           onNotify={(m) => notify(m)}
@@ -2057,10 +2793,28 @@ export const App: React.FC = () => {
 
       {closeConfirmOpen && (
         <CloseConfirmModal
-          dirtyCount={allDirtyRows.length}
+          dirtyCount={totalDirtyCount}
+          tresDirtyCount={allDirtyRows.length}
+          csvDirtyCount={allDirtyCsvs.length}
           onSaveAndClose={handleCloseWithSave}
           onDiscardAndClose={handleCloseWithoutSave}
-          onCancel={() => setCloseConfirmOpen(false)}
+          onCancel={() => setPendingUnsavedAction(null)}
+        />
+      )}
+
+      {locPopoverTarget && orderedLocalizationCsvs.length > 0 && (
+        <LocalizationPopover
+          target={locPopoverTarget}
+          activeLocale={effectiveActiveLocale}
+          entry={localizationIndex.entriesByKey[locPopoverTarget.rawKey] ?? null}
+          dirtyLocales={dirtyLocalesByKey[locPopoverTarget.rawKey] ?? []}
+          csvList={orderedLocalizationCsvs}
+          defaultTargetCsvResPath={lastAppendCsvResPathRef.current}
+          onUpdateTranslation={handleUpdateCsvTranslation}
+          onFinishTranslationEdit={handleFinishCoalescedEdit}
+          onAppendRow={handleAppendCsvRow}
+          onClose={() => setLocPopoverTarget(null)}
+          onNotify={(m) => notify(m)}
         />
       )}
 

@@ -1,10 +1,67 @@
 import { GdFieldDef } from "../godot/types";
+import { LocalizationEntry } from "../godot/localizationCsv";
 
 export interface FieldTooltipAttributes {
   "data-tooltip-kind": "field";
   "data-tooltip-name": string;
   "data-tooltip-type": string;
   "data-tooltip-doc"?: string;
+}
+
+export interface LocTooltipPayload {
+  key: string;
+  csvPath: string;
+  activeLocale: string;
+  rows: [string, string][];
+  totalLocales: number;
+}
+
+export interface LocTooltipAttributes {
+  "data-tooltip-kind": "loc";
+  "data-tooltip-loc": string;
+}
+
+function truncateLocPreviewText(text: string, maxChars: number): string {
+  if (!text) return "";
+  const singleLine = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, " ↵ ");
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/**
+ * Builds structured data attributes for hovering over a localized cell:
+ * shows original Key, source CSV relative path, and multi-locale translations
+ * with safe truncation against oversized multi-line values.
+ */
+export function locTooltipAttrs(
+  entry: Pick<LocalizationEntry, "key" | "csvResPath" | "locales" | "csvLocales">,
+  activeLocale: string,
+  maxLocales = 12,
+  maxCharsPerLocale = 80
+): LocTooltipAttributes {
+  const relCsvPath = entry.csvResPath.replace(/^res:\/\//, "");
+  const orderedLocales =
+    entry.csvLocales.length > 0 ? entry.csvLocales : Object.keys(entry.locales);
+
+  const rows: [string, string][] = orderedLocales
+    .slice(0, maxLocales)
+    .map((loc) => [
+      loc,
+      truncateLocPreviewText(entry.locales[loc] ?? "", maxCharsPerLocale),
+    ]);
+
+  const payload: LocTooltipPayload = {
+    key: entry.key,
+    csvPath: relCsvPath,
+    activeLocale,
+    rows,
+    totalLocales: orderedLocales.length,
+  };
+
+  return {
+    "data-tooltip-kind": "loc",
+    "data-tooltip-loc": JSON.stringify(payload),
+  };
 }
 
 /**

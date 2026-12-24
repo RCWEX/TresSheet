@@ -13,6 +13,7 @@ import {
   FileCode2,
   FolderOpen,
   GripVertical,
+  Languages,
   Lock,
   Pencil,
   Plus,
@@ -28,6 +29,7 @@ import {
   TresSubResource,
   TresValue,
 } from "../godot/types";
+import { LocalizationEntry } from "../godot/localizationCsv";
 import { formatTresValue } from "../godot/tresSerializer";
 import { isFieldValueEqualToDefault } from "../godot/dirtyState";
 import {
@@ -58,8 +60,14 @@ import {
   computeAnchoredPopoverLayout,
   isInsideOwnedPopover,
 } from "../utils/pickerLayout";
+import {
+  CellUpdateHistoryOptions,
+  CoalescedEditFinishMode,
+} from "../utils/editHistory";
+import { locTooltipAttrs } from "../utils/tooltipAttrs";
 import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
+import { LocalizationPopoverAnchorRect } from "./LocalizationPopover";
 import { ProjectImageThumb } from "./ProjectImageThumb";
 import { TypedDictCell } from "./TypedDictEditor";
 
@@ -79,6 +87,30 @@ export interface CellEditRequest {
   mode: "edit" | "replace" | "trigger";
   initialDraft?: string;
   token: number;
+}
+
+export interface CellLocalizationContext {
+  activeLocale: string | null;
+  availableLocales: readonly string[];
+  entriesByKey: Readonly<Record<string, LocalizationEntry>>;
+  dirtyLocalesByKey: Readonly<Record<string, readonly string[]>>;
+  onUpdateTranslation: (
+    csvResPath: string,
+    rowIndex: number,
+    locale: string,
+    nextValue: string,
+    options?: CellUpdateHistoryOptions
+  ) => void;
+  onFinishTranslationEdit: (
+    mergeKey: string,
+    mode: CoalescedEditFinishMode
+  ) => void;
+  onOpenPopover: (
+    rawKey: string,
+    isMultiline: boolean,
+    anchorRect: LocalizationPopoverAnchorRect
+  ) => void;
+  onNotify?: (msg: string, isError?: boolean) => void;
 }
 
 interface CellEditorProps {
@@ -128,6 +160,8 @@ interface CellEditorProps {
   arraySelectOnlyOnClick?: boolean;
   /** When true, creating a SubResource via ExtResourcePicker does not automatically open the right drawer */
   suppressSubResourceDrawerOnCreate?: boolean;
+  /** Optional project-level Godot localization context for String/StringName translation preview & in-place CSV editing */
+  localization?: CellLocalizationContext;
 }
 
 const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
@@ -2210,6 +2244,20 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
   );
 };
 
+const MissingLocaleEditGuard: React.FC<{
+  csvFileName: string;
+  activeLocale: string;
+  onNotify?: (msg: string, isError?: boolean) => void;
+  onEditComplete?: (action: CellEditCompleteAction) => void;
+}> = ({ csvFileName, activeLocale, onNotify, onEditComplete }) => {
+  useEffect(() => {
+    onNotify?.(`${csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`);
+    onEditComplete?.("escape");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
+};
+
 export const CellEditor: React.FC<CellEditorProps> = ({
   projectRoot,
   field,
@@ -2241,6 +2289,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   onBlankReadOnlyAttempt,
   arraySelectOnlyOnClick = false,
   suppressSubResourceDrawerOnCreate = false,
+  localization,
 }) => {
   const effective = blankVirtual ? undefined : value ?? field.defaultValue;
   const isDefaultValue = blankVirtual
@@ -2688,6 +2737,331 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       field.kind === "StringName"
         ? { kind: "string_name", value: v }
         : { kind: "string", value: v };
+
+    // Localization mode: only when activeLocale !== null AND raw string hits a CSV key
+    const activeLocale = localization?.activeLocale ?? null;
+    const locEntry =
+      activeLocale && strVal
+        ? localization?.entriesByKey[strVal] ?? null
+        : null;
+
+    if (locEntry && activeLocale && localization) {
+      const hasActiveLocaleCol = locEntry.csvLocales.includes(activeLocale);
+      const locValue = hasActiveLocaleCol
+        ? locEntry.locales[activeLocale] ?? ""
+        : "";
+      const isUntranslated = !hasActiveLocaleCol || locValue === "";
+      const locTooltip = locTooltipAttrs(locEntry, activeLocale);
+      const locSingleLinePreview = field.multiline
+        ? formatMultilineCellPreview(locValue)
+        : locValue;
+      const untranslatedLabel = hasActiveLocaleCol
+        ? `(未翻译) ${strVal}`
+        : `(无 ${activeLocale} 列) ${strVal}`;
+
+      const openPopoverFromEl = (el: HTMLElement) => {
+        const anchor = el.closest("td") ?? el.parentElement ?? el;
+        const rect = anchor.getBoundingClientRect();
+        localization.onOpenPopover(strVal, Boolean(field.multiline), {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          width: rect.width,
+        });
+      };
+
+      const locBadgeButton = (
+        <button
+          type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
+          aria-label="编辑多语译文"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            openPopoverFromEl(e.currentTarget);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className={`shrink-0 h-[16px] w-[16px] rounded flex items-center justify-center transition-colors cursor-pointer ${
+            isUntranslated
+              ? "text-[#7a7a88] hover:text-[#a5c4ff] hover:bg-[#2a3347]"
+              : "text-[#6f91d6]/75 hover:text-[#a5c4ff] hover:bg-[#2a3347]"
+          }`}
+        >
+          <Languages className="w-[11px] h-[11px]" />
+        </button>
+      );
+
+      if (readOnly) {
+        if (field.multiline && multilineExpanded) {
+          return (
+            <div
+              {...locTooltip}
+              data-multiline-scroll="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectCell?.();
+              }}
+              className={`relative w-full h-[100px] pl-1.5 pr-6 py-1.5 rounded border border-transparent ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${
+                isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+              }`}
+            >
+              {isUntranslated ? untranslatedLabel : locValue}
+              <span className="absolute top-1 right-1">{locBadgeButton}</span>
+            </div>
+          );
+        }
+        return (
+          <div
+            {...locTooltip}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell?.();
+            }}
+            className={`${baseInputCls} !hover:bg-transparent flex items-center gap-1 min-w-0 select-none cursor-default ${
+              isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+            }`}
+          >
+            <span className="truncate flex-1 min-w-0">
+              {isUntranslated ? untranslatedLabel : locSingleLinePreview}
+            </span>
+            {locBadgeButton}
+          </div>
+        );
+      }
+
+      // Grid-managed in-place editing of CSV translation (keeps .tres Key untouched!)
+      if (gridManaged && isEditing) {
+        if (!hasActiveLocaleCol) {
+          return (
+            <>
+              <MissingLocaleEditGuard
+                csvFileName={locEntry.csvFileName}
+                activeLocale={activeLocale}
+                onNotify={localization.onNotify}
+                onEditComplete={onEditComplete}
+              />
+              <div
+                {...locTooltip}
+                className={`${baseInputCls} flex items-center gap-1 min-w-0 select-none cursor-default text-[#71717a] italic`}
+              >
+                <span className="truncate flex-1 min-w-0">
+                  {untranslatedLabel}
+                </span>
+                {locBadgeButton}
+              </div>
+            </>
+          );
+        }
+
+        if (field.multiline) {
+          const locMultilineMergeKey = `loc-ml:${locEntry.csvResPath}:${locEntry.rowIndex}:${activeLocale}:${editRequest?.token ?? 0}`;
+          return (
+            <div className="flex items-center w-full gap-1 min-w-0">
+              <InPlaceMultilineTextarea
+                key={`loc_multiline_${editRequest?.token ?? 0}`}
+                value={locValue}
+                startedBlank={false}
+                initialDraft={
+                  editRequest?.mode === "replace"
+                    ? editRequest.initialDraft
+                    : undefined
+                }
+                fontCls={fontCls}
+                onLiveChange={(nextStr) =>
+                  localization.onUpdateTranslation(
+                    locEntry.csvResPath,
+                    locEntry.rowIndex,
+                    activeLocale,
+                    nextStr,
+                    { historyMergeKey: locMultilineMergeKey }
+                  )
+                }
+                onRevertEdit={() =>
+                  localization.onFinishTranslationEdit(
+                    locMultilineMergeKey,
+                    "revert"
+                  )
+                }
+                onCommitEditSession={(unchanged) =>
+                  localization.onFinishTranslationEdit(
+                    locMultilineMergeKey,
+                    unchanged ? "discard_noop" : "seal"
+                  )
+                }
+                onEditComplete={onEditComplete}
+              />
+            </div>
+          );
+        }
+
+        return (
+          <div className="flex items-center w-full gap-1 min-w-0">
+            <DraftParsedInput<string>
+              key={`loc_edit_${editRequest?.token ?? 0}`}
+              value={locValue}
+              format={(v) => v}
+              parse={(d) => d}
+              isEqual={(a, b) => a === b}
+              autoFocus
+              initialDraft={
+                editRequest?.mode === "replace"
+                  ? editRequest.initialDraft
+                  : undefined
+              }
+              caretAtEnd
+              interceptTab
+              onEditComplete={onEditComplete}
+              onCommit={(nextStr) =>
+                localization.onUpdateTranslation(
+                  locEntry.csvResPath,
+                  locEntry.rowIndex,
+                  activeLocale,
+                  nextStr
+                )
+              }
+              className={`${baseInputCls} min-w-0 !bg-[#2a2a2f] !border-[#5c85d6]/80 text-[#e4e4e7]`}
+            />
+          </div>
+        );
+      }
+
+      // Grid-managed idle display (multiline expanded or single-line)
+      if (gridManaged) {
+        if (field.multiline && multilineExpanded) {
+          return (
+            <div
+              {...locTooltip}
+              data-multiline-scroll="true"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (
+                  e.currentTarget.scrollHeight > e.currentTarget.clientHeight &&
+                  e.nativeEvent.offsetX >= e.currentTarget.clientWidth
+                ) {
+                  if (!isSelected) onSelectCell?.();
+                  return;
+                }
+                if (isSelected) {
+                  if (!hasActiveLocaleCol) {
+                    localization.onNotify?.(
+                      `${locEntry.csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`
+                    );
+                    return;
+                  }
+                  onRequestEdit?.("edit");
+                } else {
+                  onSelectCell?.();
+                }
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (
+                  e.currentTarget.scrollHeight > e.currentTarget.clientHeight &&
+                  e.nativeEvent.offsetX >= e.currentTarget.clientWidth
+                ) {
+                  return;
+                }
+                if (!hasActiveLocaleCol) {
+                  openPopoverFromEl(e.currentTarget);
+                  return;
+                }
+                onRequestEdit?.("edit");
+              }}
+              className={`relative w-full h-[100px] pl-1.5 pr-6 py-1.5 rounded border border-transparent hover:bg-[#26262c] transition-colors ${fontCls} text-left leading-[1.5] whitespace-pre-wrap break-words overflow-y-auto overflow-x-hidden ts-thin-scrollbar select-none cursor-default ${
+                isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+              }`}
+            >
+              {isUntranslated ? untranslatedLabel : locValue}
+              <span className="absolute top-1 right-1">{locBadgeButton}</span>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            {...locTooltip}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (isSelected) {
+                if (!hasActiveLocaleCol) {
+                  localization.onNotify?.(
+                    `${locEntry.csvFileName} 不包含 ${activeLocale} 语言列，请在译文浮层中查看`
+                  );
+                  return;
+                }
+                onRequestEdit?.("edit");
+              } else {
+                onSelectCell?.();
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (!hasActiveLocaleCol) {
+                openPopoverFromEl(e.currentTarget);
+                return;
+              }
+              onRequestEdit?.("edit");
+            }}
+            className={`${baseInputCls} flex items-center gap-1 min-w-0 select-none cursor-default ${
+              isUntranslated ? "text-[#71717a] italic" : "text-[#e4e4e7]"
+            }`}
+          >
+            <span className="truncate flex-1 min-w-0">
+              {isUntranslated ? untranslatedLabel : locSingleLinePreview}
+            </span>
+            {locBadgeButton}
+          </div>
+        );
+      }
+
+      // Flattened Dictionary[K, String] Value side (`inlinePair` without `gridManaged`)
+      if (inlinePair) {
+        return (
+          <div
+            {...locTooltip}
+            className="flex items-center w-full gap-0.5 min-w-0"
+          >
+            {hasActiveLocaleCol ? (
+              <DraftParsedInput<string>
+                value={locValue}
+                format={(v) => v}
+                parse={(d) => d}
+                isEqual={(a, b) => a === b}
+                placeholder={untranslatedLabel}
+                deferFocusUntilSelected={deferSubEdit}
+                onDeferSelectCell={onSelectCell}
+                onCommit={(nextStr) =>
+                  localization.onUpdateTranslation(
+                    locEntry.csvResPath,
+                    locEntry.rowIndex,
+                    activeLocale,
+                    nextStr
+                  )
+                }
+                className={`${baseInputCls} flex-1 min-w-0 truncate text-[#e4e4e7] placeholder-[#71717a] placeholder:italic`}
+              />
+            ) : (
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCell?.();
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  openPopoverFromEl(e.currentTarget);
+                }}
+                className={`${baseInputCls} flex-1 min-w-0 flex items-center truncate text-[#71717a] italic select-none cursor-default`}
+              >
+                <span className="truncate">{untranslatedLabel}</span>
+              </div>
+            )}
+            {locBadgeButton}
+          </div>
+        );
+      }
+    }
+
     const hasLineBreak = /[\r\n]/.test(strVal);
     const singleLinePreview = field.multiline
       ? formatMultilineCellPreview(strVal)
