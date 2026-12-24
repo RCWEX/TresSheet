@@ -462,7 +462,21 @@ export function getTwoFieldSubResourceSpec(
 }
 
 /**
- * Returns all concrete / polymorphic Resource class names that can be instantiated
+ * Returns true if `resourceType` is a concrete (non-abstract) custom Resource class
+ * that can be directly instantiated as a default inline `SubResource`.
+ */
+export function isSubResourceClassDirectlyInstantiable(
+  resourceType: string | undefined,
+  index: GdProjectIndex
+): boolean {
+  if (!resourceType || resourceType === "Resource") return false;
+  const cls = index.classes[resourceType];
+  if (!cls || !cls.isResource) return false;
+  return !cls.isAbstract;
+}
+
+/**
+ * Returns all concrete (non-abstract) Resource class names that can be instantiated
  * as an inline `SubResource` for a field typed as `baseClassName`.
  */
 export function getSubResourceClassChoices(
@@ -472,13 +486,14 @@ export function getSubResourceClassChoices(
   if (!baseClassName) return [];
   if (baseClassName === "Resource") {
     return Object.values(index.classes)
-      .filter((c) => c.isResource)
+      .filter((c) => c.isResource && !c.isAbstract)
       .map((c) => c.className)
       .sort((a, b) => a.localeCompare(b));
   }
   const base = index.classes[baseClassName];
   if (!base) return [];
-  return [base.className, ...base.subclasses];
+  const candidates = [base.className, ...base.subclasses];
+  return candidates.filter((name) => !index.classes[name]?.isAbstract);
 }
 
 export type SingleSubResourceCellMode =

@@ -243,6 +243,7 @@ interface ParsedScriptRaw {
   className?: string;
   extendsName: string;
   extendsIsPath: boolean;
+  isAbstract: boolean;
   resPath: string;
   uid?: string;
   enums: Record<string, GdEnumDef>;
@@ -318,6 +319,8 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
   let extendsName = "RefCounted";
   let extendsIsPath = false;
   let hasExplicitExtends = false;
+  let isAbstract = false;
+  let pendingClassAbstract = false;
   const enums: Record<string, GdEnumDef> = {};
   const rawFields: RawParsedField[] = [];
 
@@ -363,8 +366,22 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
 
     const code = stripInlineComment(rawLine).trim();
 
+    // Standalone script-level header annotations (e.g. `@abstract`, `@tool`, `@icon(...)`)
+    if (/^@(?:tool|abstract|icon\s*\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^)]*)\))(?:\s+@(?:tool|abstract|icon\s*\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^)]*)\)))*$/.test(code)) {
+      if (/(?:^|\s)@abstract(?:\s|$)/.test(code)) {
+        pendingClassAbstract = true;
+      }
+      docLines = [];
+      i++;
+      continue;
+    }
+
     // class_name / extends (supports Unicode names, swapped order, same-line, `;`, quoted paths,
     // and optional leading @tool / @abstract / @icon(...) script annotations)
+    const headerPrefixMatch = SCRIPT_HEADER_ANNOTATION_RE.exec(code);
+    const headerPrefixHasAbstract =
+      headerPrefixMatch !== null &&
+      /(?:^|\s)@abstract(?:\s|$)/.test(headerPrefixMatch[0]);
     let headerRest = code.replace(SCRIPT_HEADER_ANNOTATION_RE, "").trim();
     let matchedHeader = false;
     while (headerRest.length > 0) {
@@ -400,10 +417,17 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
       break;
     }
     if (matchedHeader) {
+      if (pendingClassAbstract || headerPrefixHasAbstract) {
+        isAbstract = true;
+      }
+      pendingClassAbstract = false;
       docLines = [];
       i++;
       continue;
     }
+
+    // Any non-header declaration (such as `@abstract\nfunc foo():` or `var` / `enum`) cancels pending class-level `@abstract`
+    pendingClassAbstract = false;
 
     // enum Name { ... } (single-line or multi-line)
     const enumStart = ENUM_START_RE.exec(code);
@@ -566,6 +590,7 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
     className,
     extendsName,
     extendsIsPath,
+    isAbstract,
     resPath: input.resPath,
     uid: input.uid,
     enums,
@@ -802,7 +827,8 @@ export function buildGdProjectIndex(
   scripts: GdScriptFileInput[],
   uidsByPath: Record<string, string> = {},
   projectFiles: string[] = [],
-  tresScriptClasses: Record<string, string> = {}
+  tresScriptClasses: Record<string, string> = {},
+  tresResourceTypes: Record<string, string> = {}
 ): GdProjectIndex {
   const parsedList = scripts.map((s) =>
     parseSingleGdScript({
@@ -1066,6 +1092,7 @@ export function buildGdProjectIndex(
       allFields: [],
       enums: raw.enums,
       isResource,
+      ...(raw.isAbstract ? { isAbstract: true } : {}),
       subclasses: [],
     };
     classes[def.className] = def;
@@ -1135,6 +1162,7 @@ export function buildGdProjectIndex(
     pathsByUid,
     projectFiles,
     tresScriptClasses,
+    tresResourceTypes,
   };
 }
 

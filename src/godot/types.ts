@@ -68,6 +68,8 @@ export interface GdClassDef {
   allFields: GdFieldDef[];
   enums: Record<string, GdEnumDef>;
   isResource: boolean;
+  /** True when the script class is declared with `@abstract` and cannot be directly instantiated */
+  isAbstract?: boolean;
   /** Direct + transitive subclasses (class names, sorted) */
   subclasses: string[];
 }
@@ -89,6 +91,8 @@ export interface GdProjectIndex {
   projectFiles: string[];
   /** Map from res:// path of a .tres to its script_class (when known) */
   tresScriptClasses: Record<string, string>;
+  /** Map from res:// path of a .tres to its built-in [gd_resource type="..."] (when known) */
+  tresResourceTypes?: Record<string, string>;
 }
 
 // ---------------- Lossless .tres AST ----------------

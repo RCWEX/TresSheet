@@ -73,6 +73,11 @@ function parseScriptClassFromHeaderLine(firstLine: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
+function parseResourceTypeFromHeaderLine(firstLine: string): string | undefined {
+  const m = /\btype="([^"]+)"/.exec(firstLine);
+  return m ? m[1] : undefined;
+}
+
 export const App: React.FC = () => {
   const [config, setConfig] = useState<WorkspaceConfig>({
     projectRoot: null,
@@ -256,9 +261,12 @@ export const App: React.FC = () => {
         setProjectName(scan.projectName);
 
         const tresScriptClasses: Record<string, string> = {};
+        const tresResourceTypes: Record<string, string> = {};
         for (const hdr of scan.tresHeaders) {
           const sc = parseScriptClassFromHeaderLine(hdr.firstLine);
           if (sc) tresScriptClasses[hdr.resPath] = sc;
+          const rt = parseResourceTypeFromHeaderLine(hdr.firstLine);
+          if (rt) tresResourceTypes[hdr.resPath] = rt;
         }
 
         const gdIndex = buildGdProjectIndex(
@@ -269,7 +277,8 @@ export const App: React.FC = () => {
           })),
           scan.uidMap,
           scan.projectFiles,
-          tresScriptClasses
+          tresScriptClasses,
+          tresResourceTypes
         );
         setIndex(gdIndex);
 

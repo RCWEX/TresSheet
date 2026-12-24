@@ -42,6 +42,10 @@ import {
   setPropertyInList,
   TwoFieldSubResourceSpec,
 } from "../godot/subResourceOps";
+import {
+  getArrayElementDefaultValue,
+  isFlattenableSimpleArrayField,
+} from "../godot/flattenedArrayOps";
 import { usePointerListReorder } from "../hooks/usePointerListReorder";
 import { RowDensity } from "../types/workspace";
 import {
@@ -98,7 +102,10 @@ interface CellEditorProps {
   isEditing?: boolean;
   editRequest?: CellEditRequest | null;
   onSelectCell?: () => void;
-  onRequestEdit?: (mode?: "edit" | "replace", initialDraft?: string) => void;
+  onRequestEdit?: (
+    mode?: "edit" | "replace" | "trigger",
+    initialDraft?: string
+  ) => void;
   onEditComplete?: (action: CellEditCompleteAction) => void;
   /** When true, displays @export_multiline text in fixed-height top-aligned scrollable mode */
   multilineExpanded?: boolean;
@@ -108,6 +115,16 @@ interface CellEditorProps {
   onCommitEditSession?: (unchanged: boolean) => void;
   /** When true, displays real value in a non-editable read-only locked state (e.g. flattened ExtResource sub-field) */
   readOnly?: boolean;
+  /** When true, represents a non-existent/null virtual slot (null SubResource child or out-of-bounds Array index): renders completely blank when idle */
+  blankVirtual?: boolean;
+  /** Optional tooltip shown on read-only blank virtual cells (e.g. abstract SubResource guidance) */
+  blankReadOnlyTooltip?: string;
+  /** Called when user tries to double-click a read-only blank virtual cell */
+  onBlankReadOnlyAttempt?: () => void;
+  /** When true on simple Array[T] cells (e.g. flattened Array header), single click only selects; double-click or button opens popover */
+  arraySelectOnlyOnClick?: boolean;
+  /** When true, creating a SubResource via ExtResourcePicker does not automatically open the right drawer */
+  suppressSubResourceDrawerOnCreate?: boolean;
 }
 
 const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
@@ -287,6 +304,10 @@ interface CompactEnumSelectProps {
   deferOpenUntilSelected?: boolean;
   /** Optional parent popover ID so nested portals are not treated as outside clicks */
   ownerPopoverId?: string;
+  /** Immediately open the dropdown when mounted (used for triggered blank virtual cells) */
+  autoOpenOnMount?: boolean;
+  /** Notified whenever the dropdown opens or closes */
+  onOpenChange?: (open: boolean) => void;
 }
 
 const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
@@ -302,8 +323,17 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   onTriggerClick,
   deferOpenUntilSelected = false,
   ownerPopoverId,
+  autoOpenOnMount = false,
+  onOpenChange,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(autoOpenOnMount));
+  const prevOpenRef = useRef(Boolean(autoOpenOnMount));
+  useEffect(() => {
+    if (open !== prevOpenRef.current) {
+      prevOpenRef.current = open;
+      onOpenChange?.(open);
+    }
+  }, [open, onOpenChange]);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const highlightIdxRef = useRef(0);
   highlightIdxRef.current = highlightIdx;
@@ -1009,34 +1039,58 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
  * with Pointer Events drag-to-reorder AND searchable project-file picker for path string arrays.
  */
 interface PrimitiveOrPathArrayEditorProps {
+  projectRoot: string | null;
   field: GdFieldDef;
   items: TresValue[];
+  doc: TresDocument;
   index: GdProjectIndex;
   columnSamplePaths?: string[];
   compact: boolean;
   controlH: string;
   fontCls: string;
   onUpdateItems: (nextItems: TresValue[]) => void;
+  onUpdateItemWithDraft?: (
+    idx: number,
+    updater: CellValueUpdater
+  ) => void;
   triggerOpenToken?: number;
   onTriggerClick?: () => void;
   isDefaultValue?: boolean;
+  selectOnlyOnClick?: boolean;
+  isSelected?: boolean;
+  autoOpenOnMount?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
+  projectRoot,
   field,
   items,
+  doc,
   index,
   columnSamplePaths = [],
   compact,
   controlH,
   fontCls,
   onUpdateItems,
+  onUpdateItemWithDraft,
   triggerOpenToken = 0,
   onTriggerClick,
   isDefaultValue = false,
+  selectOnlyOnClick = false,
+  isSelected = false,
+  autoOpenOnMount = false,
+  onOpenChange,
 }) => {
   const popoverId = useId();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(autoOpenOnMount));
+  const prevOpenRef = useRef(Boolean(autoOpenOnMount));
+  useEffect(() => {
+    if (open !== prevOpenRef.current) {
+      prevOpenRef.current = open;
+      onOpenChange?.(open);
+    }
+  }, [open, onOpenChange]);
   const lastTriggerTokenRef = useRef(triggerOpenToken);
   useEffect(() => {
     if (triggerOpenToken !== lastTriggerTokenRef.current) {
@@ -1044,7 +1098,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
       if (triggerOpenToken > 0) setOpen(true);
     }
   }, [triggerOpenToken]);
-  const btnRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{
     top?: number;
@@ -1160,13 +1214,19 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
     if (!open) return;
 
     const updateLayout = () => {
-      if (!btnRef.current) return;
-      const r = btnRef.current.getBoundingClientRect();
+      if (!triggerRef.current) return;
+      const r = triggerRef.current.getBoundingClientRect();
       const viewportW =
         document.documentElement.clientWidth || window.innerWidth;
       const viewportH =
         document.documentElement.clientHeight || window.innerHeight;
-      const popW = isPathStringArray ? 360 : 320;
+      const popW =
+        isPathStringArray ||
+        field.elementKind === "ext_resource" ||
+        field.elementKind === "file" ||
+        field.elementKind === "Color"
+          ? 360
+          : 320;
       const preferredH = pickingForIdx !== null ? 360 : 270;
       const layout = computeAnchoredPopoverLayout(
         { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
@@ -1194,7 +1254,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
     return () => {
       window.removeEventListener("resize", updateLayout);
     };
-  }, [open, isPathStringArray, pickingForIdx]);
+  }, [open, isPathStringArray, pickingForIdx, field.elementKind]);
 
   useEffect(() => {
     if (!open) {
@@ -1208,7 +1268,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
         !isInsideOwnedPopover(
           e.target,
           popRef.current,
-          btnRef.current,
+          triggerRef.current,
           popoverId
         )
       ) {
@@ -1251,9 +1311,23 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
         enumOpts.find((o) => o.value === it.value)?.name ?? String(it.value)
       );
     }
-    if (it.kind === "string") return it.value.split("/").pop() || it.value;
+    if (field.elementKind === "flags" && it.kind === "int") {
+      const opts = getEnumOptions(field, index);
+      const active = opts.filter((o) => (it.value & o.value) !== 0).map((o) => o.name);
+      return active.length > 0 ? active.join("|") : "0";
+    }
+    if (it.kind === "string" || it.kind === "string_name") {
+      return it.value.split("/").pop() || it.value || '""';
+    }
+    if (it.kind === "bool") return it.value ? "true" : "false";
     if (it.kind === "int" || it.kind === "float") return String(it.value);
-    if (it.kind === "vector2i") return `(${it.x},${it.y})`;
+    if (it.kind === "vector2" || it.kind === "vector2i") return `(${it.x},${it.y})`;
+    if (it.kind === "color") return rgbaToHex(it.r, it.g, it.b).toUpperCase();
+    if (it.kind === "ext_resource") {
+      const ext = doc.extResources.find((e) => e.id === it.id);
+      return ext ? ext.path.split("/").pop() || ext.path : `Ext(${it.id})`;
+    }
+    if (it.kind === "null") return "null";
     return formatTresValue(it);
   };
 
@@ -1269,55 +1343,146 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
     setFileQuery("");
   };
 
+  const popWidth =
+    isPathStringArray ||
+    field.elementKind === "ext_resource" ||
+    field.elementKind === "file" ||
+    field.elementKind === "Color"
+      ? 360
+      : 320;
+
   return (
-    <>
-      <button
-        ref={btnRef}
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onTriggerClick?.();
-          setOpen((v) => !v);
-        }}
-        className={`w-full flex items-center gap-1 px-1.5 rounded border ${fontCls} overflow-hidden text-left transition-all ${controlH} ${
-          items.length === 0
-            ? compact
-              ? "justify-end border-transparent opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:border-[#383842] hover:bg-[#25252b]"
-              : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
-            : compact
-            ? "justify-start border-transparent hover:border-[#383842] hover:bg-[#25252b]"
-            : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
-        }`}
-      >
-        {items.length === 0 ? (
-          <Plus className="w-3 h-3 text-[#71717a]" />
-        ) : (
-          <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
-            <span
-              className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
-            >
-              {items.length}
-            </span>
-            {items.slice(0, 3).map((it, idx) => (
-              <span
-                key={idx}
-                className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] ${
-                  isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
-                } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
-              >
-                {formatItemChip(it)}
-              </span>
-            ))}
-            {items.length > 3 && (
-              <span
-                className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
-              >
-                +{items.length - 3}
-              </span>
+    <div
+      ref={triggerRef}
+      onClick={
+        selectOnlyOnClick
+          ? (e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              onTriggerClick?.();
+            }
+          : undefined
+      }
+      onDoubleClick={
+        selectOnlyOnClick
+          ? (e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              onTriggerClick?.();
+              setOpen(true);
+            }
+          : undefined
+      }
+      className="relative flex items-center w-full min-w-0 gap-1"
+    >
+      {selectOnlyOnClick ? (
+        <>
+          <div
+            className={`flex-1 min-w-0 flex items-center gap-1 px-1 rounded overflow-hidden text-left select-none cursor-default ${controlH}`}
+          >
+            {items.length > 0 && (
+              <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+                <span
+                  className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+                >
+                  {items.length}
+                </span>
+                {items.slice(0, 3).map((it, idx) => (
+                  <span
+                    key={idx}
+                    className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] ${
+                      isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
+                    } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
+                  >
+                    {formatItemChip(it)}
+                  </span>
+                ))}
+                {items.length > 3 && (
+                  <span
+                    className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+                  >
+                    +{items.length - 3}
+                  </span>
+                )}
+              </div>
             )}
           </div>
-        )}
-      </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            data-no-cell-select="true"
+            data-tooltip="编辑数组（增删与排序）"
+            aria-label="编辑数组（增删与排序）"
+            onClick={(e) => {
+              e.stopPropagation();
+              e.currentTarget.blur();
+              onTriggerClick?.();
+              setOpen((v) => !v);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`p-0.5 rounded shrink-0 transition-opacity ${
+              open
+                ? "text-[#7ea1e8] bg-[#2a2f3d] opacity-100"
+                : isSelected
+                ? "text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+                : "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-0 group-hover/cell:opacity-100"
+            }`}
+          >
+            {items.length === 0 ? (
+              <Plus className="w-3 h-3" />
+            ) : (
+              <Pencil className="w-3 h-3" />
+            )}
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onTriggerClick?.();
+            setOpen((v) => !v);
+          }}
+          className={`w-full flex items-center gap-1 px-1.5 rounded border ${fontCls} overflow-hidden text-left transition-all ${controlH} ${
+            items.length === 0
+              ? compact
+                ? "justify-end border-transparent opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:border-[#383842] hover:bg-[#25252b]"
+                : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
+              : compact
+              ? "justify-start border-transparent hover:border-[#383842] hover:bg-[#25252b]"
+              : "justify-start bg-[#2a2a2f] border-[#36363e] hover:border-[#484852]"
+          }`}
+        >
+          {items.length === 0 ? (
+            <Plus className="w-3 h-3 text-[#71717a]" />
+          ) : (
+            <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+              <span
+                className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+              >
+                {items.length}
+              </span>
+              {items.slice(0, 3).map((it, idx) => (
+                <span
+                  key={idx}
+                  className={`px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] ${
+                    isDefaultValue ? "text-[#71717a]" : "text-[#d4d4d8]"
+                  } ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[110px]`}
+                >
+                  {formatItemChip(it)}
+                </span>
+              ))}
+              {items.length > 3 && (
+                <span
+                  className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+                >
+                  +{items.length - 3}
+                </span>
+              )}
+            </div>
+          )}
+        </button>
+      )}
 
       {open &&
         createPortal(
@@ -1328,7 +1493,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
               top: pos.top,
               bottom: pos.bottom,
               left: pos.left,
-              width: isPathStringArray ? 360 : 320,
+              width: popWidth,
               maxHeight: pos.maxHeight,
             }}
             className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-2xl shadow-black/70 p-2.5 flex flex-col gap-2 overflow-hidden"
@@ -1437,6 +1602,224 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                             <Pencil className="w-3 h-3" />
                           </button>
                         </div>
+                      ) : field.elementKind === "bool" ? (
+                        <label className="flex items-center gap-2 flex-1 min-w-0 h-7 px-2 rounded bg-[#2a2a2f] border border-[#36363e] cursor-pointer text-xs text-[#e4e4e7] select-none">
+                          <input
+                            type="checkbox"
+                            checked={it.kind === "bool" ? it.value : false}
+                            onChange={(e) => {
+                              const next = [...items];
+                              next[idx] = { kind: "bool", value: e.target.checked };
+                              onUpdateItems(next);
+                            }}
+                            className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6]"
+                          />
+                          <span>{it.kind === "bool" && it.value ? "true" : "false"}</span>
+                        </label>
+                      ) : field.elementKind === "StringName" ? (
+                        <input
+                          type="text"
+                          value={it.kind === "string_name" ? it.value : ""}
+                          onChange={(e) => {
+                            const next = [...items];
+                            next[idx] = { kind: "string_name", value: e.target.value };
+                            onUpdateItems(next);
+                          }}
+                          className="flex-1 min-w-0 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs text-left text-[#e4e4e7] font-mono"
+                        />
+                      ) : field.elementKind === "file" ? (
+                        <div className="flex-1 min-w-0">
+                          <ExtResourcePicker
+                            projectRoot={projectRoot}
+                            currentPath={it.kind === "string" ? it.value : ""}
+                            fileFilters={field.fileFilters}
+                            index={index}
+                            compact={false}
+                            ownerPopoverId={popoverId}
+                            onSelect={(resPath) => {
+                              const next = [...items];
+                              next[idx] = { kind: "string", value: resPath ?? "" };
+                              onUpdateItems(next);
+                            }}
+                          />
+                        </div>
+                      ) : field.elementKind === "ext_resource" ? (
+                        <div className="flex-1 min-w-0">
+                          <ExtResourcePicker
+                            projectRoot={projectRoot}
+                            currentPath={(() => {
+                              if (it.kind !== "ext_resource") return "";
+                              return (
+                                doc.extResources.find((e) => e.id === it.id)?.path ??
+                                ""
+                              );
+                            })()}
+                            resourceType={field.resourceType}
+                            index={index}
+                            compact={false}
+                            ownerPopoverId={popoverId}
+                            onSelect={(resPath) => {
+                              if (!resPath) {
+                                const next = [...items];
+                                next[idx] = { kind: "null" };
+                                onUpdateItems(next);
+                                return;
+                              }
+                              const resType = inferExtResourceType(
+                                resPath,
+                                field.resourceType
+                              );
+                              if (onUpdateItemWithDraft) {
+                                onUpdateItemWithDraft(idx, (draftDoc) => {
+                                  const extId = ensureExtResource(
+                                    draftDoc,
+                                    resPath,
+                                    resType,
+                                    index
+                                  );
+                                  return { kind: "ext_resource", id: extId };
+                                });
+                              }
+                            }}
+                          />
+                        </div>
+                      ) : field.elementKind === "Vector2" ||
+                        field.elementKind === "Vector2i" ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0">
+                          <DraftParsedInput
+                            value={
+                              it.kind === "vector2" || it.kind === "vector2i"
+                                ? it.x
+                                : 0
+                            }
+                            format={String}
+                            parse={
+                              field.elementKind === "Vector2i"
+                                ? parseStrictInt
+                                : parseStrictFloat
+                            }
+                            inputMode={
+                              field.elementKind === "Vector2i"
+                                ? "numeric"
+                                : "decimal"
+                            }
+                            onCommit={(nx) => {
+                              const next = [...items];
+                              const y =
+                                it.kind === "vector2" || it.kind === "vector2i"
+                                  ? it.y
+                                  : 0;
+                              next[idx] =
+                                field.elementKind === "Vector2i"
+                                  ? { kind: "vector2i", x: nx, y }
+                                  : { kind: "vector2", x: nx, y };
+                              onUpdateItems(next);
+                            }}
+                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                          />
+                          <DraftParsedInput
+                            value={
+                              it.kind === "vector2" || it.kind === "vector2i"
+                                ? it.y
+                                : 0
+                            }
+                            format={String}
+                            parse={
+                              field.elementKind === "Vector2i"
+                                ? parseStrictInt
+                                : parseStrictFloat
+                            }
+                            inputMode={
+                              field.elementKind === "Vector2i"
+                                ? "numeric"
+                                : "decimal"
+                            }
+                            onCommit={(ny) => {
+                              const next = [...items];
+                              const x =
+                                it.kind === "vector2" || it.kind === "vector2i"
+                                  ? it.x
+                                  : 0;
+                              next[idx] =
+                                field.elementKind === "Vector2i"
+                                  ? { kind: "vector2i", x, y: ny }
+                                  : { kind: "vector2", x, y: ny };
+                              onUpdateItems(next);
+                            }}
+                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                          />
+                        </div>
+                      ) : field.elementKind === "Color" ? (
+                        (() => {
+                          const col =
+                            it.kind === "color"
+                              ? it
+                              : { kind: "color" as const, r: 0, g: 0, b: 0, a: 1 };
+                          const hex = rgbaToHex(col.r, col.g, col.b);
+                          return (
+                            <div className="flex items-center gap-1 flex-1 min-w-0">
+                              <label className="relative w-5 h-5 rounded border border-[#45454f] shrink-0 cursor-pointer overflow-hidden">
+                                <span
+                                  className="block w-full h-full"
+                                  style={{
+                                    backgroundColor: `rgba(${Math.round(
+                                      col.r * 255
+                                    )}, ${Math.round(col.g * 255)}, ${Math.round(
+                                      col.b * 255
+                                    )}, ${col.a})`,
+                                  }}
+                                />
+                                <input
+                                  type="color"
+                                  value={hex}
+                                  onChange={(e) => {
+                                    const [r, g, b] = hexToRgb(e.target.value);
+                                    const next = [...items];
+                                    next[idx] = { kind: "color", r, g, b, a: col.a };
+                                    onUpdateItems(next);
+                                  }}
+                                  className="absolute inset-0 opacity-0 cursor-pointer"
+                                />
+                              </label>
+                              <DraftParsedInput<[number, number, number]>
+                                value={[col.r, col.g, col.b]}
+                                format={([r, g, b]) =>
+                                  rgbaToHex(r, g, b).toUpperCase()
+                                }
+                                parse={parseStrictHexColor}
+                                isEqual={(a, b) =>
+                                  rgbaToHex(a[0], a[1], a[2]) ===
+                                  rgbaToHex(b[0], b[1], b[2])
+                                }
+                                onCommit={([r, g, b]) => {
+                                  const next = [...items];
+                                  next[idx] = { kind: "color", r, g, b, a: col.a };
+                                  onUpdateItems(next);
+                                }}
+                                className="flex-1 min-w-0 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-1.5 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                              />
+                              <DraftParsedInput
+                                value={Number(col.a.toFixed(2))}
+                                format={String}
+                                parse={(raw) => parseStrictClampedFloat(raw, 0, 1)}
+                                isEqual={(a, b) => Math.abs(a - b) < 1e-6}
+                                inputMode="decimal"
+                                onCommit={(a) => {
+                                  const next = [...items];
+                                  next[idx] = {
+                                    kind: "color",
+                                    r: col.r,
+                                    g: col.g,
+                                    b: col.b,
+                                    a,
+                                  };
+                                  onUpdateItems(next);
+                                }}
+                                className="w-12 shrink-0 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-1.5 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
+                              />
+                            </div>
+                          );
+                        })()
                       ) : field.elementKind === "String" ? (
                         <input
                           type="text"
@@ -1448,35 +1831,6 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                           }}
                           className="flex-1 min-w-0 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs text-left text-[#e4e4e7] font-mono"
                         />
-                      ) : field.elementKind === "Vector2i" ? (
-                        <div className="flex items-center gap-1 flex-1 min-w-0">
-                          <DraftParsedInput
-                            value={it.kind === "vector2i" ? it.x : 0}
-                            format={String}
-                            parse={parseStrictInt}
-                            inputMode="numeric"
-                            onCommit={(nx) => {
-                              const next = [...items];
-                              const y = it.kind === "vector2i" ? it.y : 0;
-                              next[idx] = { kind: "vector2i", x: nx, y };
-                              onUpdateItems(next);
-                            }}
-                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
-                          />
-                          <DraftParsedInput
-                            value={it.kind === "vector2i" ? it.y : 0}
-                            format={String}
-                            parse={parseStrictInt}
-                            inputMode="numeric"
-                            onCommit={(ny) => {
-                              const next = [...items];
-                              const x = it.kind === "vector2i" ? it.x : 0;
-                              next[idx] = { kind: "vector2i", x, y: ny };
-                              onUpdateItems(next);
-                            }}
-                            className="w-1/2 h-7 bg-[#2a2a2f] border border-[#36363e] focus:border-[#5c85d6] rounded px-2 text-xs font-mono tabular-nums text-left text-[#e4e4e7]"
-                          />
-                        </div>
                       ) : (
                         <DraftParsedInput
                           value={
@@ -1613,16 +1967,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const newItem: TresValue =
-                      field.elementKind === "enum"
-                        ? { kind: "int", value: enumOpts[0]?.value ?? 0 }
-                        : field.elementKind === "String"
-                        ? { kind: "string", value: "" }
-                        : field.elementKind === "float"
-                        ? { kind: "float", value: 0.0 }
-                        : field.elementKind === "Vector2i"
-                        ? { kind: "vector2i", x: 0, y: 0 }
-                        : { kind: "int", value: 0 };
+                    const newItem = getArrayElementDefaultValue(field, index);
                     onUpdateItems([...items, newItem]);
                   }}
                   className="flex-1 flex items-center justify-center gap-1.5 h-7 rounded bg-[#2a2a2f] border border-[#3a3a42] text-[#d4d4d8] hover:bg-[#32323a] text-xs font-medium"
@@ -1649,7 +1994,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
           </div>,
           document.body
         )}
-    </>
+    </div>
   );
 };
 
@@ -1660,6 +2005,7 @@ function formatMultilineCellPreview(val: string): string {
 interface InPlaceMultilineTextareaProps {
   value: string;
   initialDraft?: string;
+  startedBlank?: boolean;
   fontCls: string;
   onLiveChange: (nextValue: string) => void;
   onRevertEdit?: () => void;
@@ -1670,6 +2016,7 @@ interface InPlaceMultilineTextareaProps {
 const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
   value,
   initialDraft,
+  startedBlank = false,
   fontCls,
   onLiveChange,
   onRevertEdit,
@@ -1677,6 +2024,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
   onEditComplete,
 }) => {
   const initialValueRef = useRef(value);
+  const startedBlankRef = useRef(startedBlank);
   const [draft, setDraft] = useState(() =>
     initialDraft !== undefined ? initialDraft : value
   );
@@ -1684,6 +2032,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
   draftRef.current = draft;
 
   const lastSyncedRef = useRef(value);
+  const hasSyncedRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
   const skipNextBlurRef = useRef(false);
@@ -1693,6 +2042,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
     const normalized = raw.replace(/\r\n/g, "\n");
     if (normalized !== lastSyncedRef.current) {
       lastSyncedRef.current = normalized;
+      hasSyncedRef.current = true;
       onLiveChange(normalized);
     }
     return normalized;
@@ -1710,7 +2060,7 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
       }
       el.scrollTop = el.scrollHeight;
     }
-    if (initialDraft !== undefined) {
+    if (initialDraft !== undefined && initialDraft.length > 0) {
       syncLiveValue(initialDraft);
     }
     // Only run once when mounting this edit session
@@ -1721,6 +2071,13 @@ const InPlaceMultilineTextarea: React.FC<InPlaceMultilineTextareaProps> = ({
     if (doneRef.current) return;
     doneRef.current = true;
     const normalized = syncLiveValue(draftRef.current);
+    if (startedBlankRef.current && normalized === "") {
+      if (hasSyncedRef.current) {
+        onRevertEdit?.();
+      }
+      onEditComplete?.(action);
+      return;
+    }
     onCommitEditSession?.(normalized === initialValueRef.current);
     onEditComplete?.(action);
   };
@@ -1850,11 +2207,20 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   onRevertEdit,
   onCommitEditSession,
   readOnly = false,
+  blankVirtual = false,
+  blankReadOnlyTooltip,
+  onBlankReadOnlyAttempt,
+  arraySelectOnlyOnClick = false,
+  suppressSubResourceDrawerOnCreate = false,
 }) => {
-  const effective = value ?? field.defaultValue;
-  const isDefaultValue = isFieldValueEqualToDefault(field, value, doc, index);
+  const effective = blankVirtual ? undefined : value ?? field.defaultValue;
+  const isDefaultValue = blankVirtual
+    ? true
+    : isFieldValueEqualToDefault(field, value, doc, index);
   const defaultTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
-  const compositeDefer = Boolean(deferSubEdit || (gridManaged && !isSelected));
+  const compositeDefer = Boolean(
+    !blankVirtual && (deferSubEdit || (gridManaged && !isSelected))
+  );
   const compactH = getCompactHeightClass(rowDensity);
   const controlH = compact ? compactH : "h-7";
   const fontCls = CELL_FONT_CLS;
@@ -1868,6 +2234,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     : `w-full h-7 px-2 rounded ${fontCls} text-left bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f] focus:border-[#5c85d6] transition-colors`;
 
   const [flagsOpen, setFlagsOpen] = useState(false);
+  const prevFlagsOpenRef = useRef(false);
   const flagsBtnRef = useRef<HTMLButtonElement>(null);
   const flagsPopRef = useRef<HTMLDivElement>(null);
   const flagsDeferredRef = useRef(false);
@@ -1878,12 +2245,23 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     maxHeight: number;
   }>({ top: 0, left: 0, maxHeight: 280 });
 
+  const compositeContainerRef = useRef<HTMLDivElement>(null);
   const vecXRef = useRef<HTMLInputElement>(null);
   const vecYRef = useRef<HTMLInputElement>(null);
   const colorHexRef = useRef<HTMLInputElement>(null);
   const colorAlphaRef = useRef<HTMLInputElement>(null);
 
   const lastEditReqTokenRef = useRef<number>(editRequest?.token ?? 0);
+
+  // Notify DataGrid when a blank virtual flags popover closes without selecting
+  useEffect(() => {
+    if (flagsOpen !== prevFlagsOpenRef.current) {
+      prevFlagsOpenRef.current = flagsOpen;
+      if (blankVirtual && !flagsOpen && editRequest?.mode === "trigger") {
+        onEditComplete?.("blur");
+      }
+    }
+  }, [flagsOpen, blankVirtual, editRequest?.mode, onEditComplete]);
 
   // Programmatic trigger handling for composite cells (F2) & flags popover (Space)
   useEffect(() => {
@@ -1989,6 +2367,76 @@ export const CellEditor: React.FC<CellEditorProps> = ({
 
   const triggerOpenToken =
     editRequest?.mode === "trigger" ? editRequest.token : 0;
+
+  // 0. BLANK VIRTUAL SLOT (null SubResource child or out-of-bounds flattened Array slot):
+  // Renders completely blank (no default text, borders, chevrons, checkboxes, or buttons)
+  // until explicitly activated via typing, double-click, or keyboard trigger.
+  if (blankVirtual) {
+    if (readOnly) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            onBlankReadOnlyAttempt?.();
+          }}
+          data-tooltip={blankReadOnlyTooltip}
+          className={`w-full ${controlH} select-none cursor-default`}
+        />
+      );
+    }
+
+    const isBlankActive =
+      isEditing || editRequest?.mode === "trigger";
+    if (!isBlankActive) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (field.kind === "bool") {
+              onSelectCell?.();
+              onChange({ kind: "bool", value: true });
+              return;
+            }
+            if (
+              field.kind === "int" ||
+              field.kind === "float" ||
+              field.kind === "String" ||
+              field.kind === "StringName" ||
+              field.kind === "Vector2" ||
+              field.kind === "Vector2i" ||
+              field.kind === "Color"
+            ) {
+              onRequestEdit?.("edit");
+              return;
+            }
+            if (
+              field.kind === "enum" ||
+              field.kind === "flags" ||
+              field.kind === "file" ||
+              field.kind === "ext_resource" ||
+              field.kind === "sub_resource" ||
+              (field.kind === "array" && isFlattenableSimpleArrayField(field))
+            ) {
+              onRequestEdit?.("trigger");
+            }
+          }}
+          className={`w-full ${controlH} select-none cursor-default`}
+        />
+      );
+    }
+  }
+
+  const isBlankTriggered = Boolean(
+    blankVirtual && editRequest?.mode === "trigger"
+  );
 
   // 1. BOOL
   if (field.kind === "bool") {
@@ -2147,8 +2595,11 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         initialDraft={
           gridManaged && editRequest?.mode === "replace"
             ? editRequest.initialDraft
+            : blankVirtual && gridManaged && isEditing
+            ? ""
             : undefined
         }
+        commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
         caretAtEnd={Boolean(gridManaged && isEditing)}
         interceptTab={Boolean(gridManaged)}
         deferFocusUntilSelected={!gridManaged && deferSubEdit}
@@ -2232,10 +2683,13 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           isEditing ? (
             <InPlaceMultilineTextarea
               key={`multiline_${editRequest?.token ?? 0}`}
-              value={strVal}
+              value={blankVirtual ? "" : strVal}
+              startedBlank={Boolean(blankVirtual)}
               initialDraft={
                 editRequest?.mode === "replace"
                   ? editRequest.initialDraft
+                  : blankVirtual
+                  ? ""
                   : undefined
               }
               fontCls={fontCls}
@@ -2324,7 +2778,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         ) : gridManaged ? (
           <DraftParsedInput<string>
             key={`edit_${editRequest?.token ?? 0}`}
-            value={strVal}
+            value={blankVirtual ? "" : strVal}
             format={(v) => v}
             parse={(d) => d}
             isEqual={(a, b) => a === b}
@@ -2332,8 +2786,11 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             initialDraft={
               editRequest?.mode === "replace"
                 ? editRequest.initialDraft
+                : blankVirtual
+                ? ""
                 : undefined
             }
+            commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
             caretAtEnd
             interceptTab
             onEditComplete={onEditComplete}
@@ -2404,6 +2861,12 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         deferOpenUntilSelected={deferSubEdit}
+        autoOpenOnMount={isBlankTriggered}
+        onOpenChange={(open) => {
+          if (blankVirtual && !open) {
+            onEditComplete?.("blur");
+          }
+        }}
         onChange={(nextVal) => onChange({ kind: "int", value: nextVal })}
       />
     );
@@ -2572,7 +3035,19 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     }
 
     return (
-      <div className="flex items-center justify-start gap-1 w-full min-w-0">
+      <div
+        ref={compositeContainerRef}
+        onBlur={(e) => {
+          if (
+            blankVirtual &&
+            isEditing &&
+            !compositeContainerRef.current?.contains(e.relatedTarget as Node)
+          ) {
+            onEditComplete?.("blur");
+          }
+        }}
+        className="flex items-center justify-start gap-1 w-full min-w-0"
+      >
         <div className="flex items-center gap-0.5 flex-1 min-w-0">
           <span
             className={`${CELL_AUX_FONT_CLS} leading-none text-[#71717a] font-mono shrink-0 select-none`}
@@ -2585,6 +3060,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             format={String}
             parse={isInt ? parseStrictInt : parseStrictFloat}
             inputMode={isInt ? "numeric" : "decimal"}
+            autoFocus={Boolean(blankVirtual && isEditing)}
+            caretAtEnd={Boolean(blankVirtual && isEditing)}
+            commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
             interceptTab={Boolean(gridManaged)}
             deferFocusUntilSelected={compositeDefer}
             onDeferSelectCell={onSelectCell}
@@ -2599,6 +3077,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                       vecYRef.current?.focus({ preventScroll: true });
                       return;
                     }
+                    if (blankVirtual && action === "blur") return;
                     onEditComplete?.(action);
                   }
                 : undefined
@@ -2625,6 +3104,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             format={String}
             parse={isInt ? parseStrictInt : parseStrictFloat}
             inputMode={isInt ? "numeric" : "decimal"}
+            commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
             interceptTab={Boolean(gridManaged)}
             deferFocusUntilSelected={compositeDefer}
             onDeferSelectCell={onSelectCell}
@@ -2639,6 +3119,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                       vecXRef.current?.focus({ preventScroll: true });
                       return;
                     }
+                    if (blankVirtual && action === "blur") return;
                     onEditComplete?.(action);
                   }
                 : undefined
@@ -2701,7 +3182,19 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       );
     }
     return (
-      <div className="flex items-center justify-start gap-1 w-full min-w-0 overflow-hidden">
+      <div
+        ref={compositeContainerRef}
+        onBlur={(e) => {
+          if (
+            blankVirtual &&
+            isEditing &&
+            !compositeContainerRef.current?.contains(e.relatedTarget as Node)
+          ) {
+            onEditComplete?.("blur");
+          }
+        }}
+        className="flex items-center justify-start gap-1 w-full min-w-0 overflow-hidden"
+      >
         <label
           onClick={(e) => {
             e.stopPropagation();
@@ -2738,6 +3231,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             rgbaToHex(a[0], a[1], a[2]) === rgbaToHex(b[0], b[1], b[2])
           }
           tooltip="Hex 色号（如 #FFFFFF）"
+          autoFocus={Boolean(blankVirtual && isEditing)}
+          caretAtEnd={Boolean(blankVirtual && isEditing)}
+          commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
           interceptTab={Boolean(gridManaged)}
           deferFocusUntilSelected={compositeDefer}
           onDeferSelectCell={onSelectCell}
@@ -2752,6 +3248,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                     colorAlphaRef.current?.focus({ preventScroll: true });
                     return;
                   }
+                  if (blankVirtual && action === "blur") return;
                   onEditComplete?.(action);
                 }
               : undefined
@@ -2769,6 +3266,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           isEqual={(a, b) => Math.abs(a - b) < 1e-6}
           inputMode="decimal"
           tooltip="Alpha (0 ~ 1)"
+          commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
           interceptTab={Boolean(gridManaged)}
           deferFocusUntilSelected={compositeDefer}
           onDeferSelectCell={onSelectCell}
@@ -2783,6 +3281,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                     colorHexRef.current?.focus({ preventScroll: true });
                     return;
                   }
+                  if (blankVirtual && action === "blur") return;
                   onEditComplete?.(action);
                 }
               : undefined
@@ -2846,6 +3345,12 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         selectOnlyOnClick={Boolean(gridManaged)}
         isSelected={Boolean(isSelected)}
         isDefaultValue={isDefaultValue}
+        autoOpenOnMount={isBlankTriggered}
+        onOpenChange={(open) => {
+          if (blankVirtual && !open) {
+            onEditComplete?.("blur");
+          }
+        }}
         onSelect={(resPath) =>
           onChange({ kind: "string", value: resPath ?? "" })
         }
@@ -2901,6 +3406,12 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         selectOnlyOnClick={Boolean(gridManaged)}
         isSelected={Boolean(isSelected)}
         isDefaultValue={isDefaultValue}
+        autoOpenOnMount={isBlankTriggered}
+        onOpenChange={(open) => {
+          if (blankVirtual && !open) {
+            onEditComplete?.("blur");
+          }
+        }}
         onSelect={(resPath) => {
           if (!resPath) {
             onChange({ kind: "null" });
@@ -3079,6 +3590,12 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           isDefaultValue={isDefaultValue}
           leadingIndicator="dot"
           inlineSubResourceChoices={subChoices}
+          autoOpenOnMount={isBlankTriggered}
+          onOpenChange={(open) => {
+            if (blankVirtual && !open) {
+              onEditComplete?.("blur");
+            }
+          }}
           onCreateSubResource={(className) => {
             onSelectCell?.();
             onChange((draftDoc) => {
@@ -3089,7 +3606,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               );
               return { kind: "sub_resource", id: created.id };
             });
-            onOpenSubResourceDrawer?.();
+            if (!suppressSubResourceDrawerOnCreate) {
+              onOpenSubResourceDrawer?.();
+            }
           }}
           onSelect={(resPath) => {
             if (!resPath) {
@@ -3335,15 +3854,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     );
   }
 
-  // 12. ARRAY[ENUM / STRING / INT / FLOAT / VECTOR2I] (anchored + path picker + Pointer Events reorder)
-  if (
-    field.kind === "array" &&
-    (field.elementKind === "enum" ||
-      field.elementKind === "String" ||
-      field.elementKind === "int" ||
-      field.elementKind === "float" ||
-      field.elementKind === "Vector2i")
-  ) {
+  // 12. SIMPLE ARRAY[T] (anchored popover + path/resource picker + Pointer Events reorder)
+  if (isFlattenableSimpleArrayField(field)) {
     const items =
       effective?.kind === "typed_array" || effective?.kind === "array"
         ? effective.items
@@ -3357,9 +3869,22 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             enumOpts.find((o) => o.value === it.value)?.name ?? String(it.value)
           );
         }
-        if (it.kind === "string") return it.value.split("/").pop() || it.value;
+        if (it.kind === "string" || it.kind === "string_name") {
+          return it.value.split("/").pop() || it.value || '""';
+        }
+        if (it.kind === "bool") return it.value ? "true" : "false";
         if (it.kind === "int" || it.kind === "float") return String(it.value);
-        if (it.kind === "vector2i") return `(${it.x},${it.y})`;
+        if (it.kind === "vector2" || it.kind === "vector2i") {
+          return `(${it.x},${it.y})`;
+        }
+        if (it.kind === "color") {
+          return rgbaToHex(it.r, it.g, it.b).toUpperCase();
+        }
+        if (it.kind === "ext_resource") {
+          const ext = doc.extResources.find((e) => e.id === it.id);
+          return ext ? ext.path.split("/").pop() || ext.path : `Ext(${it.id})`;
+        }
+        if (it.kind === "null") return "null";
         return formatTresValue(it);
       };
       return (
@@ -3396,21 +3921,26 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       );
     }
     const updateItems = (nextItems: TresValue[]) => {
-      const elemName =
-        field.elementKind === "enum"
-          ? "int"
-          : field.elementRawType || "Variant";
-      onChange({
-        kind: "typed_array",
-        elementType: { kind: "builtin", name: elemName },
-        items: nextItems,
+      onChange((draftDoc) =>
+        buildTypedArrayValue(draftDoc, field, nextItems, index)
+      );
+    };
+    const updateItemWithDraft = (idx: number, updater: CellValueUpdater) => {
+      onChange((draftDoc) => {
+        const nextItems = items.map((it) => structuredClone(it));
+        const nextVal =
+          typeof updater === "function" ? updater(draftDoc) : updater;
+        nextItems[idx] = nextVal;
+        return buildTypedArrayValue(draftDoc, field, nextItems, index);
       });
     };
 
     return (
       <PrimitiveOrPathArrayEditor
+        projectRoot={projectRoot}
         field={field}
         items={items}
+        doc={doc}
         index={index}
         columnSamplePaths={columnSamplePaths}
         compact={compact}
@@ -3419,7 +3949,16 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         onUpdateItems={updateItems}
+        onUpdateItemWithDraft={updateItemWithDraft}
         isDefaultValue={isDefaultValue}
+        selectOnlyOnClick={arraySelectOnlyOnClick}
+        isSelected={isSelected}
+        autoOpenOnMount={isBlankTriggered}
+        onOpenChange={(open) => {
+          if (blankVirtual && !open) {
+            onEditComplete?.("blur");
+          }
+        }}
       />
     );
   }

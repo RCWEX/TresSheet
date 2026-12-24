@@ -1,10 +1,16 @@
 import { BatchPasteRowUpdate } from "./cellClipboard";
 import { getImplicitFieldFallback, tresValuesDeepEqual } from "./dirtyState";
 import {
+  buildTypedArrayValue,
   cloneTresDocument,
   deletePropertyInList,
   setPropertyInList,
 } from "./subResourceOps";
+import {
+  getArrayElementDefaultValue,
+  getArrayElementScriptDefaultAt,
+  getEffectiveArrayItems,
+} from "./flattenedArrayOps";
 import {
   collectSubResourceRefsInValue,
   gcAndTopoSortSubResources,
@@ -86,6 +92,29 @@ export interface BatchResetTargetCell {
   rowResPath: string;
   field: GdFieldDef;
   parentSubField?: GdFieldDef;
+  parentArrayField?: GdFieldDef;
+  arrayIndex?: number;
+}
+
+function collectTopLevelTargetKeys(
+  targets: readonly BatchResetTargetCell[]
+): Set<string> {
+  const keys = new Set<string>();
+  for (const t of targets) {
+    if (!t.parentSubField && !t.parentArrayField) {
+      keys.add(`${t.rowResPath}::${t.field.name}`);
+    }
+  }
+  return keys;
+}
+
+function isSubsumedByParentTarget(
+  target: BatchResetTargetCell,
+  topLevelKeys: ReadonlySet<string>
+): boolean {
+  const parentName = target.parentSubField?.name ?? target.parentArrayField?.name;
+  if (!parentName) return false;
+  return topLevelKeys.has(`${target.rowResPath}::${parentName}`);
 }
 
 export interface BatchResetResult {
@@ -110,16 +139,21 @@ export interface BatchResetResult {
 export function executeBatchReset(
   docsByResPath: Map<string, TresDocument>,
   targets: BatchResetTargetCell[],
-  _index?: GdProjectIndex
+  index?: GdProjectIndex | null
 ): BatchResetResult {
   const workingDrafts = new Map<string, TresDocument>();
   const dirtyFieldsByRow = new Map<string, Set<string>>();
   const rowsNeedingSubGc = new Set<string>();
+  const topLevelKeys = collectTopLevelTargetKeys(targets);
   let resetCount = 0;
   let skippedCount = 0;
   let alreadyDefaultCount = 0;
 
   for (const target of targets) {
+    if (isSubsumedByParentTarget(target, topLevelKeys)) {
+      continue;
+    }
+
     const baseDoc = docsByResPath.get(target.rowResPath);
     if (!baseDoc) continue;
 
@@ -130,6 +164,69 @@ export function executeBatchReset(
 
     const existingDraft = workingDrafts.get(target.rowResPath);
     const probeDoc = existingDraft ?? baseDoc;
+
+    // Flattened Array[T] element slot: non-shifting reset to script/type default (never removes index)
+    if (target.parentArrayField && target.arrayIndex !== undefined) {
+      const idxPos = target.arrayIndex;
+      const curItems = getEffectiveArrayItems(probeDoc, target.parentArrayField);
+      if (idxPos < 0 || idxPos >= curItems.length) {
+        alreadyDefaultCount++;
+        continue;
+      }
+      const targetDefault = getArrayElementScriptDefaultAt(
+        target.parentArrayField,
+        idxPos,
+        index
+      );
+      if (
+        tresValuesDeepEqual(
+          curItems[idxPos],
+          probeDoc,
+          targetDefault,
+          probeDoc,
+          index
+        )
+      ) {
+        alreadyDefaultCount++;
+        continue;
+      }
+
+      const draft = existingDraft ?? cloneTresDocument(baseDoc);
+      if (!existingDraft) {
+        workingDrafts.set(target.rowResPath, draft);
+      }
+      const nextItems = getEffectiveArrayItems(draft, target.parentArrayField).map(
+        (it) => structuredClone(it)
+      );
+      nextItems[idxPos] = targetDefault;
+      const typedVal = index
+        ? buildTypedArrayValue(draft, target.parentArrayField, nextItems, index)
+        : ({
+            kind: "typed_array",
+            elementType: {
+              kind: "builtin",
+              name:
+                target.parentArrayField.elementKind === "enum"
+                  ? "int"
+                  : target.parentArrayField.elementRawType || "Variant",
+            },
+            items: nextItems,
+          } as TresValue);
+      setPropertyInList(
+        draft.resource.properties,
+        target.parentArrayField.name,
+        typedVal
+      );
+
+      resetCount++;
+      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+      if (!dirtySet) {
+        dirtySet = new Set<string>();
+        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+      }
+      dirtySet.add(target.parentArrayField.name);
+      continue;
+    }
 
     // Check key existence before cloning so untouched docs produce no updates/undo.
     let existingProp: TresProperty | undefined;
@@ -311,11 +408,16 @@ export function executeBatchClear(
   const workingDrafts = new Map<string, TresDocument>();
   const dirtyFieldsByRow = new Map<string, Set<string>>();
   const rowsNeedingSubGc = new Set<string>();
+  const topLevelKeys = collectTopLevelTargetKeys(targets);
   let clearedCount = 0;
   let skippedCount = 0;
   let alreadyClearedCount = 0;
 
   for (const target of targets) {
+    if (isSubsumedByParentTarget(target, topLevelKeys)) {
+      continue;
+    }
+
     const baseDoc = docsByResPath.get(target.rowResPath);
     if (!baseDoc) continue;
 
@@ -326,6 +428,68 @@ export function executeBatchClear(
 
     const existingDraft = workingDrafts.get(target.rowResPath);
     const probeDoc = existingDraft ?? baseDoc;
+
+    // Flattened Array[T] element slot: non-shifting clear to type T's default (never removes index!)
+    if (target.parentArrayField && target.arrayIndex !== undefined) {
+      const idxPos = target.arrayIndex;
+      const curItems = getEffectiveArrayItems(probeDoc, target.parentArrayField);
+      if (idxPos < 0 || idxPos >= curItems.length) {
+        alreadyClearedCount++;
+        continue;
+      }
+      const typeDefault = getArrayElementDefaultValue(
+        target.parentArrayField,
+        index
+      );
+      if (
+        tresValuesDeepEqual(
+          curItems[idxPos],
+          probeDoc,
+          typeDefault,
+          probeDoc,
+          index
+        )
+      ) {
+        alreadyClearedCount++;
+        continue;
+      }
+
+      const draft = existingDraft ?? cloneTresDocument(baseDoc);
+      if (!existingDraft) {
+        workingDrafts.set(target.rowResPath, draft);
+      }
+      const nextItems = getEffectiveArrayItems(draft, target.parentArrayField).map(
+        (it) => structuredClone(it)
+      );
+      nextItems[idxPos] = typeDefault;
+      const typedVal = index
+        ? buildTypedArrayValue(draft, target.parentArrayField, nextItems, index)
+        : ({
+            kind: "typed_array",
+            elementType: {
+              kind: "builtin",
+              name:
+                target.parentArrayField.elementKind === "enum"
+                  ? "int"
+                  : target.parentArrayField.elementRawType || "Variant",
+            },
+            items: nextItems,
+          } as TresValue);
+      setPropertyInList(
+        draft.resource.properties,
+        target.parentArrayField.name,
+        typedVal
+      );
+
+      clearedCount++;
+      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+      if (!dirtySet) {
+        dirtySet = new Set<string>();
+        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+      }
+      dirtySet.add(target.parentArrayField.name);
+      continue;
+    }
 
     // Locate target property container (root [resource] or flattened [sub_resource])
     let existingProp: TresProperty | undefined;

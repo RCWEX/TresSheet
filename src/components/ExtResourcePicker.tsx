@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { GdProjectIndex } from "../godot/types";
 import { isSubclassOrSame } from "../godot/gdParser";
+import { isResourceTypeCompatible } from "../godot/cellClipboard";
 import {
   computeFixedPopoverLayout,
   shouldDismissPopoverOnScroll,
@@ -53,6 +54,12 @@ interface ExtResourcePickerProps {
   isSelected?: boolean;
   /** Whether the current value equals the script-declared default value (renders muted gray text) */
   isDefaultValue?: boolean;
+  /** Immediately open the popover when mounted (used for triggered blank virtual cells) */
+  autoOpenOnMount?: boolean;
+  /** Notified whenever the popover opens or closes */
+  onOpenChange?: (open: boolean) => void;
+  /** Optional parent popover ID so nested portals inside another popover are not dismissed */
+  ownerPopoverId?: string;
 }
 
 const TEXTURE_EXTS = [".png", ".svg", ".webp", ".jpg", ".jpeg", ".bmp", ".gif"];
@@ -78,7 +85,30 @@ function matchesFilters(resPath: string, filters: string[]): boolean {
   });
 }
 
-function filterProjectFiles(
+function matchesTresResourceType(
+  index: GdProjectIndex,
+  resPath: string,
+  resourceType: string
+): boolean {
+  if (!resPath.toLowerCase().endsWith(".tres")) return false;
+  const sc = index.tresScriptClasses[resPath];
+  if (sc) {
+    return isResourceTypeCompatible(sc, resourceType, index);
+  }
+  const rt = index.tresResourceTypes?.[resPath];
+  return rt ? isResourceTypeCompatible(rt, resourceType, index) : false;
+}
+
+/**
+ * Strictly filters project files matching the declared `resourceType` (or `fileFilters`).
+ * - Only returns all `.tres` files when `resourceType` is omitted or generic `"Resource"`.
+ * - For custom GDScript Resource classes, returns ONLY `.tres` files whose `script_class`
+ *   matches the target class or its subclasses (never falls back to unrelated `.tres` files).
+ * - For built-in resource types (`Texture2D`, `AudioStream*`, `Shader`, `*Font*`, `PackedScene`,
+ *   `Theme`, `TileSet`, `Material`, etc.), matches native file extensions AND `.tres` files whose
+ *   `tresResourceTypes` is compatible with `resourceType`.
+ */
+export function filterProjectFiles(
   index: GdProjectIndex,
   resourceType?: string,
   fileFilters?: string[]
@@ -93,28 +123,57 @@ function filterProjectFiles(
   if (
     resourceType === "Texture2D" ||
     resourceType === "Texture" ||
-    resourceType === "CompressedTexture2D"
+    resourceType === "CompressedTexture2D" ||
+    resourceType === "AtlasTexture" ||
+    resourceType === "ImageTexture"
   ) {
-    return files.filter((f) => isImageResPath(f));
+    const allowRawImages =
+      resourceType === "Texture2D" ||
+      resourceType === "Texture" ||
+      resourceType === "CompressedTexture2D";
+    return files.filter(
+      (f) =>
+        (allowRawImages && isImageResPath(f)) ||
+        matchesTresResourceType(index, f, resourceType)
+    );
   }
   if (resourceType === "PackedScene") {
-    return files.filter((f) =>
-      SCENE_EXTS.some((ext) => f.toLowerCase().endsWith(ext))
+    return files.filter(
+      (f) =>
+        SCENE_EXTS.some((ext) => f.toLowerCase().endsWith(ext)) ||
+        matchesTresResourceType(index, f, resourceType)
     );
   }
   if (resourceType.startsWith("AudioStream")) {
-    return files.filter((f) =>
-      AUDIO_EXTS.some((ext) => f.toLowerCase().endsWith(ext))
-    );
+    return files.filter((f) => {
+      const lower = f.toLowerCase();
+      if (resourceType === "AudioStream") {
+        if (AUDIO_EXTS.some((ext) => lower.endsWith(ext))) return true;
+      } else if (resourceType === "AudioStreamWAV") {
+        if (lower.endsWith(".wav")) return true;
+      } else if (resourceType === "AudioStreamOggVorbis") {
+        if (lower.endsWith(".ogg")) return true;
+      } else if (resourceType === "AudioStreamMP3") {
+        if (lower.endsWith(".mp3")) return true;
+      }
+      return matchesTresResourceType(index, f, resourceType);
+    });
   }
-  if (resourceType === "Shader") {
-    return files.filter((f) =>
-      SHADER_EXTS.some((ext) => f.toLowerCase().endsWith(ext))
+  if (resourceType === "Shader" || resourceType === "VisualShader") {
+    return files.filter(
+      (f) =>
+        (resourceType === "Shader" &&
+          SHADER_EXTS.some((ext) => f.toLowerCase().endsWith(ext))) ||
+        matchesTresResourceType(index, f, resourceType)
     );
   }
   if (resourceType.includes("Font")) {
-    return files.filter((f) =>
-      FONT_EXTS.some((ext) => f.toLowerCase().endsWith(ext))
+    const allowRawFonts = resourceType === "Font" || resourceType === "FontFile";
+    return files.filter(
+      (f) =>
+        (allowRawFonts &&
+          FONT_EXTS.some((ext) => f.toLowerCase().endsWith(ext))) ||
+        matchesTresResourceType(index, f, resourceType)
     );
   }
   if (resourceType === "Script" || resourceType === "GDScript") {
@@ -122,16 +181,14 @@ function filterProjectFiles(
   }
 
   if (index.classes[resourceType]) {
-    const matching = files.filter((f) => {
+    return files.filter((f) => {
       if (!f.toLowerCase().endsWith(".tres")) return false;
       const sc = index.tresScriptClasses[f];
       return sc ? isSubclassOrSame(index, sc, resourceType) : false;
     });
-    if (matching.length > 0) return matching;
-    return files.filter((f) => f.toLowerCase().endsWith(".tres"));
   }
 
-  return files;
+  return files.filter((f) => matchesTresResourceType(index, f, resourceType));
 }
 
 export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
@@ -154,8 +211,18 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   selectOnlyOnClick = false,
   isSelected = false,
   isDefaultValue = false,
+  autoOpenOnMount = false,
+  onOpenChange,
+  ownerPopoverId,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(autoOpenOnMount));
+  const prevOpenRef = useRef(Boolean(autoOpenOnMount));
+  useEffect(() => {
+    if (open !== prevOpenRef.current) {
+      prevOpenRef.current = open;
+      onOpenChange?.(open);
+    }
+  }, [open, onOpenChange]);
   const deferredOnMouseDownRef = useRef(false);
   const lastTriggerTokenRef = useRef(triggerOpenToken);
   useEffect(() => {
@@ -188,14 +255,21 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
     Boolean(onCreateSubResource) &&
     Boolean(inlineSubResourceChoices && inlineSubResourceChoices.length > 0);
 
+  const baseCandidates = useMemo(
+    () =>
+      showAllFiles
+        ? index.projectFiles
+        : filterProjectFiles(index, resourceType, fileFilters),
+    [index, resourceType, fileFilters, showAllFiles]
+  );
+
   const candidates = useMemo(() => {
-    const base = showAllFiles
-      ? index.projectFiles
-      : filterProjectFiles(index, resourceType, fileFilters);
     const q = query.trim().toLowerCase();
-    if (!q) return base.slice(0, 160);
-    return base.filter((p) => p.toLowerCase().includes(q)).slice(0, 160);
-  }, [index, resourceType, fileFilters, query, showAllFiles]);
+    if (!q) return baseCandidates.slice(0, 160);
+    return baseCandidates
+      .filter((p) => p.toLowerCase().includes(q))
+      .slice(0, 160);
+  }, [baseCandidates, query]);
 
   const filteredSubChoices = useMemo(() => {
     const list = inlineSubResourceChoices ?? [];
@@ -251,6 +325,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   useEffect(() => {
     if (!open) {
       setQuery("");
+      setShowAllFiles(false);
       setPanelMode("ext");
       return;
     }
@@ -478,6 +553,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           <div
             ref={popoverRef}
             data-popover-open="true"
+            data-owner-popover={ownerPopoverId}
             data-placement={pos.placement}
             style={{
               top: pos.top,
@@ -486,7 +562,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
               height: pos.height,
               maxHeight: pos.height,
             }}
-            className="fixed z-50 rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 overflow-hidden overscroll-contain flex flex-col"
+            className="fixed z-[60] rounded-md border border-[#3a3a42] bg-[#1e1e21] shadow-xl shadow-black/60 overflow-hidden overscroll-contain flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="shrink-0 p-2 border-b border-[#303036] flex items-center gap-1.5 bg-[#242428] min-w-0">
@@ -575,8 +651,21 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
                 )}
 
                 {candidates.length === 0 ? (
-                  <div className="pl-[2.625rem] pr-2.5 py-1.5 min-h-[2.25rem] flex items-center text-left text-xs text-[#71717a] select-none shrink-0">
-                    无匹配资源
+                  <div className="px-3 py-4 flex items-center justify-center text-center text-xs text-[#71717a] leading-relaxed select-none shrink-0">
+                    {!showAllFiles &&
+                    baseCandidates.length === 0 &&
+                    resourceType &&
+                    resourceType !== "Resource" ? (
+                      <span>
+                        项目中未找到{" "}
+                        <span className="font-mono text-[#9494a2]">
+                          {resourceType}
+                        </span>{" "}
+                        类型的外部资源
+                      </span>
+                    ) : (
+                      <span>未找到匹配的外部资源</span>
+                    )}
                   </div>
                 ) : (
                   candidates.map((resPath) => {

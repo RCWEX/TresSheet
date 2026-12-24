@@ -32,6 +32,9 @@ export interface DraftParsedInputProps<T> {
   deferFocusUntilSelected?: boolean;
   /** Called when a deferred single click intercepts mousedown to select the outer cell */
   onDeferSelectCell?: () => void;
+  /** When true (e.g. blank virtual cell), commit valid parsed value even if it equals `value` once edited */
+  commitWhenDirtyEvenIfEqual?: boolean;
+  /** Optional external blur handler invoked when blur completes */
   className?: string;
   tooltip?: string;
   placeholder?: string;
@@ -62,6 +65,7 @@ export function DraftParsedInput<T>({
   interceptTab = false,
   deferFocusUntilSelected = false,
   onDeferSelectCell,
+  commitWhenDirtyEvenIfEqual = false,
   className,
   tooltip,
   placeholder,
@@ -81,6 +85,9 @@ export function DraftParsedInput<T>({
   const skipNextBlurRef = useRef(false);
   const composingRef = useRef(false);
   const preserveInitialDraftOnFocusRef = useRef(Boolean(autoFocus));
+  const didEditRef = useRef(
+    Boolean(autoFocus && initialDraft !== undefined && initialDraft.length > 0)
+  );
 
   const eq = isEqual ?? ((a: T, b: T) => Object.is(a, b));
   const displayValue = editing ? draft : format(value);
@@ -105,8 +112,10 @@ export function DraftParsedInput<T>({
   const commitDraft = () => {
     const parsed = parse(draftRef.current);
     setEditing(false);
-    if (parsed !== null && !eq(parsed, value)) {
-      onCommit(parsed);
+    if (parsed !== null) {
+      if (!eq(parsed, value) || (commitWhenDirtyEvenIfEqual && didEditRef.current)) {
+        onCommit(parsed);
+      }
     }
   };
 
@@ -164,6 +173,7 @@ export function DraftParsedInput<T>({
         onFocusEdit?.();
       }}
       onChange={(e) => {
+        didEditRef.current = true;
         draftRef.current = e.target.value;
         setDraft(e.target.value);
       }}

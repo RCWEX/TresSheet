@@ -6,10 +6,12 @@ import {
   createSubResourceForClass,
   exportSubResourceBundle,
   importSubResourceBundle,
+  isSubResourceClassDirectlyInstantiable,
   PortableSubResourceBundle,
   resolveSubResourceClass,
   setPropertyInList,
 } from "./subResourceOps";
+import { setFlattenedArrayElement } from "./flattenedArrayOps";
 import {
   GdEnumOption,
   GdFieldDef,
@@ -22,28 +24,57 @@ import {
 const BUILTIN_RESOURCE_PARENTS: Record<string, string> = {
   Texture2D: "Texture",
   CompressedTexture2D: "Texture2D",
+  PortableCompressedTexture2D: "Texture2D",
   AtlasTexture: "Texture2D",
   ImageTexture: "Texture2D",
+  AnimatedTexture: "Texture2D",
+  NoiseTexture2D: "Texture2D",
+  ViewportTexture: "Texture2D",
+  PlaceholderTexture2D: "Texture2D",
+  CameraTexture: "Texture2D",
+  CurveTexture: "Texture2D",
+  CurveXYZTexture: "Texture2D",
+  MeshTexture: "Texture2D",
   Texture: "Resource",
   PackedScene: "Resource",
   AudioStreamWAV: "AudioStream",
   AudioStreamOggVorbis: "AudioStream",
   AudioStreamMP3: "AudioStream",
+  AudioStreamRandomizer: "AudioStream",
+  AudioStreamPlaylist: "AudioStream",
+  AudioStreamInteractive: "AudioStream",
+  AudioStreamSynchronized: "AudioStream",
+  AudioStreamPolyphonic: "AudioStream",
+  AudioStreamGenerator: "AudioStream",
+  AudioStreamMicrophone: "AudioStream",
   AudioStream: "Resource",
   FontFile: "Font",
   SystemFont: "Font",
+  FontVariation: "Font",
+  BitmapFont: "Font",
   Font: "Resource",
   Theme: "Resource",
   TileSet: "Resource",
+  VisualShader: "Shader",
   Shader: "Resource",
   ShaderMaterial: "Material",
   CanvasItemMaterial: "Material",
+  BaseMaterial3D: "Material",
+  StandardMaterial3D: "BaseMaterial3D",
+  ORMMaterial3D: "BaseMaterial3D",
+  ParticleProcessMaterial: "Material",
+  ProceduralSkyMaterial: "Material",
+  PhysicalSkyMaterial: "Material",
+  PanoramaSkyMaterial: "Material",
+  FogMaterial: "Material",
   Material: "Resource",
   GDScript: "Script",
+  CSharpScript: "Script",
   Script: "Resource",
   StyleBoxFlat: "StyleBox",
   StyleBoxTexture: "StyleBox",
   StyleBoxEmpty: "StyleBox",
+  StyleBoxLine: "StyleBox",
   StyleBox: "Resource",
   Curve: "Resource",
   Curve2D: "Resource",
@@ -491,6 +522,8 @@ export interface BatchPasteTargetCell {
   rowResPath: string;
   field: GdFieldDef;
   parentSubField?: GdFieldDef;
+  parentArrayField?: GdFieldDef;
+  arrayIndex?: number;
   entry: CellClipboardEntry;
 }
 
@@ -633,8 +666,43 @@ function applyEntryIntoDraftDoc(
   entry: CellClipboardEntry,
   compat: PasteCompatibilityResult,
   index: GdProjectIndex,
-  parentSubField?: GdFieldDef
+  parentSubField?: GdFieldDef,
+  parentArrayField?: GdFieldDef,
+  arrayIndex?: number
 ): { ok: boolean; reason?: string; dirtyFieldName?: string } {
+  // Validate parent SubResource target BEFORE importing any ext/sub resources into `draft`
+  let resolvedParentSubId: string | undefined;
+  let needCreateParentSub = false;
+  if (parentSubField) {
+    const parentProp = draft.resource.properties.find(
+      (p) => p.key === parentSubField.name
+    );
+    resolvedParentSubId =
+      parentProp?.value.kind === "sub_resource"
+        ? parentProp.value.id
+        : undefined;
+    if (
+      resolvedParentSubId &&
+      !draft.subResources.some((s) => s.id === resolvedParentSubId)
+    ) {
+      resolvedParentSubId = undefined;
+    }
+    if (!resolvedParentSubId) {
+      if (
+        !isSubResourceClassDirectlyInstantiable(
+          parentSubField.resourceType,
+          index
+        )
+      ) {
+        return {
+          ok: false,
+          reason: "该 SubResource 类型不可直接实例化，请从分组标题格创建",
+        };
+      }
+      needCreateParentSub = true;
+    }
+  }
+
   let importedVal = importSubResourceBundle(draft, entry.bundle, index);
 
   if (compat.promoteIntToFloat && importedVal.kind === "int") {
@@ -655,17 +723,21 @@ function applyEntryIntoDraftDoc(
     importedVal = buildTypedArrayValue(draft, targetField, items, index);
   }
 
+  if (parentArrayField && arrayIndex !== undefined) {
+    setFlattenedArrayElement(
+      draft,
+      parentArrayField,
+      arrayIndex,
+      importedVal,
+      index
+    );
+    return { ok: true, dirtyFieldName: parentArrayField.name };
+  }
+
   if (parentSubField) {
     const parentName = parentSubField.name;
-    const parentProp = draft.resource.properties.find(
-      (p) => p.key === parentName
-    );
-    let subId: string | undefined =
-      parentProp?.value.kind === "sub_resource"
-        ? parentProp.value.id
-        : undefined;
-
-    if (!subId && parentSubField.resourceType) {
+    let subId = resolvedParentSubId;
+    if (needCreateParentSub && parentSubField.resourceType) {
       const created = createSubResourceForClass(
         draft,
         parentSubField.resourceType,
@@ -699,7 +771,9 @@ export function pasteCellFromClipboard(
   targetField: GdFieldDef,
   entry: CellClipboardEntry,
   index: GdProjectIndex,
-  parentSubField?: GdFieldDef
+  parentSubField?: GdFieldDef,
+  parentArrayField?: GdFieldDef,
+  arrayIndex?: number
 ): PasteCellResult {
   const compat = checkCellPasteCompatibility(entry, targetField, index);
   if (!compat.compatible) {
@@ -716,7 +790,9 @@ export function pasteCellFromClipboard(
     entry,
     compat,
     index,
-    parentSubField
+    parentSubField,
+    parentArrayField,
+    arrayIndex
   );
   if (!applied.ok || !applied.dirtyFieldName) {
     return {
@@ -780,7 +856,9 @@ export function executeBatchPaste(
       target.entry,
       compat,
       index,
-      target.parentSubField
+      target.parentSubField,
+      target.parentArrayField,
+      target.arrayIndex
     );
     if (!applied.ok || !applied.dirtyFieldName) {
       skippedCount++;

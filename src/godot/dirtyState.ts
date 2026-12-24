@@ -9,6 +9,7 @@ import {
   resolveRootResourceClass,
   resolveSubResourceClass,
 } from "./subResourceOps";
+import { getEffectiveArrayItems } from "./flattenedArrayOps";
 
 function numsEqual(a: number, b: number): boolean {
   const na = Object.is(a, -0) ? 0 : a;
@@ -524,14 +525,46 @@ export function isFlattenedSubResourceHeaderDirty(
   return dirtyFields.includes(parentSubFieldName);
 }
 
+/**
+ * Checks whether a single flattened `Array[T]` index cell (`[arrayIndex]`) is dirty
+ * relative to `baselineDoc`:
+ * - Out-of-bounds blank slot (`arrayIndex >= currItems.length`) -> `false`
+ *   (length shrinkage is indicated on the group header cell).
+ * - Newly expanded slot (`arrayIndex >= baseItems.length`) -> `true`.
+ * - Existing slot in both snapshots -> deep semantic inequality check.
+ */
+export function isFlattenedArrayElementDirty(
+  baselineDoc: TresDocument,
+  currentDoc: TresDocument,
+  parentArrayField: GdFieldDef,
+  arrayIndex: number,
+  index?: GdProjectIndex | null
+): boolean {
+  if (arrayIndex < 0) return false;
+  const currItems = getEffectiveArrayItems(currentDoc, parentArrayField);
+  if (arrayIndex >= currItems.length) return false;
+
+  const baseItems = getEffectiveArrayItems(baselineDoc, parentArrayField);
+  if (arrayIndex >= baseItems.length) return true;
+
+  return !tresValuesDeepEqual(
+    baseItems[arrayIndex],
+    baselineDoc,
+    currItems[arrayIndex],
+    currentDoc,
+    index
+  );
+}
+
 export interface DirtyGroupRowCheckInput {
   parentSubFieldName?: string;
+  parentArrayFieldName?: string;
   fieldNames: string[];
 }
 
 /**
- * Checks whether a collapsible field group (`@export_group` or flattened SubResource group)
- * contains any unsaved dirty field for a given row.
+ * Checks whether a collapsible field group (`@export_group`, flattened SubResource,
+ * or flattened Array[T] group) contains any unsaved dirty field for a given row.
  */
 export function isGroupDirtyForRow(
   dirtyFields: readonly string[],
@@ -540,6 +573,9 @@ export function isGroupDirtyForRow(
   if (dirtyFields.length === 0) return false;
   if (group.parentSubFieldName) {
     return dirtyFields.includes(group.parentSubFieldName);
+  }
+  if (group.parentArrayFieldName) {
+    return dirtyFields.includes(group.parentArrayFieldName);
   }
   return group.fieldNames.some((name) => dirtyFields.includes(name));
 }
