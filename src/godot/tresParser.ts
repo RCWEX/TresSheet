@@ -4,7 +4,7 @@ import {
   TresHeader,
   TresProperty,
   TresSubResource,
-  TresTypedArrayElement,
+  TresTypedElement,
   TresValue,
 } from "./types";
 
@@ -186,6 +186,11 @@ class ValueParser {
       return this.parseTypedArray();
     }
 
+    // Typed Dictionary (Godot 4.4+): Dictionary[K, V]({...})
+    if (this.src.startsWith("Dictionary[", this.pos)) {
+      return this.parseTypedDict();
+    }
+
     // Constructors / Calls: ExtResource(...), SubResource(...), Vector2(...), Vector2i(...), Color(...)
     const idStart = this.pos;
     while (this.pos < this.src.length && /[A-Za-z0-9_]/.test(this.src[this.pos])) {
@@ -359,29 +364,39 @@ class ValueParser {
     return { kind: "array", items };
   }
 
-  private parseTypedArray(): TresValue {
-    // Array[TypeName]([...]) or Array[ExtResource("id")]([...])
-    this.pos += "Array[".length;
+  private parseTypedElement(stopChars: string[]): TresTypedElement {
     this.skipWs();
-    let elementType: TresTypedArrayElement;
-
     if (this.src.startsWith("ExtResource", this.pos)) {
       const val = this.parseValue();
       if (val.kind !== "ext_resource") {
-        throw new Error("Invalid typed array ExtResource");
+        throw new Error("Invalid typed collection ExtResource");
       }
-      elementType = { kind: "ext_resource", id: val.id };
-    } else {
-      const start = this.pos;
-      while (this.pos < this.src.length && this.src[this.pos] !== "]") {
-        this.pos++;
-      }
-      elementType = {
-        kind: "builtin",
-        name: this.src.slice(start, this.pos).trim(),
-      };
+      return { kind: "ext_resource", id: val.id };
     }
+    const start = this.pos;
+    let depth = 0;
+    while (this.pos < this.src.length) {
+      const c = this.src[this.pos];
+      if (c === "[" || c === "(") {
+        depth++;
+      } else if (depth > 0 && (c === "]" || c === ")")) {
+        depth--;
+      } else if (depth === 0 && stopChars.includes(c)) {
+        break;
+      }
+      this.pos++;
+    }
+    const name = this.src.slice(start, this.pos).trim();
+    if (!name) {
+      throw new Error(`Expected typed element name at ${start}`);
+    }
+    return { kind: "builtin", name };
+  }
 
+  private parseTypedArray(): TresValue {
+    // Array[TypeName]([...]) or Array[ExtResource("id")]([...])
+    this.pos += "Array[".length;
+    const elementType = this.parseTypedElement(["]"]);
     this.skipWs();
     this.expect("]");
     this.skipWs();
@@ -392,6 +407,32 @@ class ValueParser {
     this.skipWs();
     this.expect(")");
     return { kind: "typed_array", elementType, items: arrVal.items };
+  }
+
+  private parseTypedDict(): TresValue {
+    // Dictionary[KeyType, ValueType]({...})
+    this.pos += "Dictionary[".length;
+    const keyType = this.parseTypedElement([","]);
+    this.skipWs();
+    this.expect(",");
+    const valueType = this.parseTypedElement(["]"]);
+    this.skipWs();
+    this.expect("]");
+    this.skipWs();
+    this.expect("(");
+    this.skipWs();
+    const dictVal = this.parseDict();
+    if (dictVal.kind !== "dict") {
+      throw new Error("Expected dict inside typed dictionary");
+    }
+    this.skipWs();
+    this.expect(")");
+    return {
+      kind: "typed_dict",
+      keyType,
+      valueType,
+      entries: dictVal.entries,
+    };
   }
 
   private parseDict(): TresValue {

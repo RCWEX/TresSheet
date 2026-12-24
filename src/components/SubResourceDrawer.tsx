@@ -27,16 +27,28 @@ import {
 } from "../godot/types";
 import {
   buildTypedArrayValue,
+  buildTypedDictValue,
   cloneTresDocument,
   createSubResourceForClass,
   duplicateSubResourceInDoc,
   ensureExtResource,
+  getSubResourceClassChoices,
   inferExtResourceType,
   resolveSubResourceClass,
   setPropertyInList,
 } from "../godot/subResourceOps";
+import {
+  collectSubResourceRefsInValue,
+  gcAndTopoSortSubResources,
+} from "../godot/tresSerializer";
+import {
+  createDictValueFieldDef,
+  generateNextUniqueDictKey,
+  getDictEntryDefaultValue,
+} from "../godot/typedDictOps";
 import { CellEditor, CellValueUpdater, summarizeSubResource } from "./CellEditor";
 import { ExtResourcePicker } from "./ExtResourcePicker";
+import { TypedDictKeyControl } from "./TypedDictEditor";
 
 import { AliasDisplayMode } from "../types/workspace";
 
@@ -154,7 +166,8 @@ const SubResourceCardEditor: React.FC<SubResourceCardEditorProps> = ({
         const prop = sub.properties.find((p) => p.key === f.name);
         const isNestedSub =
           f.kind === "sub_resource" ||
-          (f.kind === "array" && f.elementKind === "sub_resource");
+          (f.kind === "array" && f.elementKind === "sub_resource") ||
+          (f.kind === "dictionary" && f.valueKind === "sub_resource");
 
         if (isNestedSub) {
           const isExpanded = expandedNested[f.name] ?? true;
@@ -162,6 +175,10 @@ const SubResourceCardEditor: React.FC<SubResourceCardEditorProps> = ({
             f.kind === "array"
               ? prop?.value.kind === "typed_array" || prop?.value.kind === "array"
                 ? prop.value.items
+                : []
+              : f.kind === "dictionary"
+              ? prop?.value.kind === "typed_dict" || prop?.value.kind === "dict"
+                ? prop.value.entries
                 : []
               : prop?.value && prop.value.kind !== "null"
               ? [prop.value]
@@ -323,6 +340,391 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
     if (!ownerSubId) return draft.resource.properties;
     return draft.subResources.find((s) => s.id === ownerSubId)?.properties;
   };
+
+  // --- STRONGLY-TYPED DICTIONARY[K, V] (Complex Value Drawer Editor) ---
+  if (field.kind === "dictionary") {
+    const entries: { key: TresValue; value: TresValue }[] =
+      prop?.value.kind === "typed_dict" || prop?.value.kind === "dict"
+        ? prop.value.entries
+        : field.defaultValue?.kind === "typed_dict" ||
+          field.defaultValue?.kind === "dict"
+        ? field.defaultValue.entries
+        : [];
+    const valueField = createDictValueFieldDef(field);
+    const valSubChoices =
+      field.valueKind === "sub_resource"
+        ? getSubResourceClassChoices(field.valueResourceType, index)
+        : [];
+    const nextKeyCandidate = generateNextUniqueDictKey(field, entries, doc, index);
+    const canAddEntry = nextKeyCandidate.key !== null;
+
+    const getCurEntriesInDraft = (
+      draft: TresDocument
+    ): { key: TresValue; value: TresValue }[] => {
+      const curProp = getTargetProps(draft)?.find((p) => p.key === field.name);
+      const val = curProp?.value ?? field.defaultValue;
+      if (val && (val.kind === "typed_dict" || val.kind === "dict")) {
+        return val.entries.map((e) => ({
+          key: structuredClone(e.key),
+          value: structuredClone(e.value),
+        }));
+      }
+      return [];
+    };
+
+    const setDictEntries = (
+      draft: TresDocument,
+      nextEntries: { key: TresValue; value: TresValue }[],
+      gcSubResources = false
+    ) => {
+      const tp = getTargetProps(draft);
+      if (!tp) return;
+      const typedVal = buildTypedDictValue(draft, field, nextEntries, index);
+      setPropertyInList(tp, field.name, typedVal);
+      if (gcSubResources) {
+        draft.subResources = gcAndTopoSortSubResources(draft);
+      }
+    };
+
+    const gcIfRemovedHasSubRefs = (
+      draft: TresDocument,
+      removedVals: TresValue[]
+    ) => {
+      const refs = new Set<string>();
+      for (const rv of removedVals) {
+        collectSubResourceRefsInValue(rv, refs);
+      }
+      if (refs.size > 0) {
+        draft.subResources = gcAndTopoSortSubResources(draft);
+      }
+    };
+
+    const handleAddDictEntry = () => {
+      if (!nextKeyCandidate.key) return;
+      onMutateDoc((draft) => {
+        const cur = getCurEntriesInDraft(draft);
+        cur.push({
+          key: structuredClone(nextKeyCandidate.key!),
+          value: getDictEntryDefaultValue(field, index),
+        });
+        setDictEntries(draft, cur);
+      });
+    };
+
+    const handleDeleteDictEntry = (idx: number) => {
+      onMutateDoc((draft) => {
+        const cur = getCurEntriesInDraft(draft);
+        if (idx < 0 || idx >= cur.length) return;
+        const [removed] = cur.splice(idx, 1);
+        setDictEntries(draft, cur);
+        gcIfRemovedHasSubRefs(draft, [removed.key, removed.value]);
+      });
+    };
+
+    return (
+      <div className="flex flex-col gap-2.5">
+        {entries.length === 0 && (
+          <div className="rounded-md border border-[#303036] bg-[#1a1a1e] py-5 text-center text-xs text-[#71717a] font-mono">
+            {"{}"}（空字典）
+          </div>
+        )}
+
+        {entries.map((entry, idx) => {
+          const isCollapsed = !!collapsedCards[idx];
+          const isSubValue = field.valueKind === "sub_resource";
+          const entryVal = entry.value;
+          const sub =
+            isSubValue && entryVal.kind === "sub_resource"
+              ? doc.subResources.find((s) => s.id === entryVal.id)
+              : undefined;
+          const ext =
+            isSubValue && entryVal.kind === "ext_resource"
+              ? doc.extResources.find((e) => e.id === entryVal.id)
+              : undefined;
+          const subInfo = sub
+            ? summarizeSubResource(doc, sub, index)
+            : undefined;
+
+          return (
+            <div
+              key={idx}
+              className="rounded-md border border-[#32323a] bg-[#212126] overflow-hidden"
+            >
+              {/* Entry Card Header: Key control | : | summary | delete */}
+              <div className="px-2.5 py-2 bg-[#26262c] border-b border-[#303036] flex items-center gap-1.5">
+                {isSubValue && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedCards((p) => ({ ...p, [idx]: !p[idx] }))
+                    }
+                    className="text-[#8a8a96] hover:text-[#e4e4e7] shrink-0"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                )}
+
+                <div className="w-[46%] min-w-0">
+                  <TypedDictKeyControl
+                    projectRoot={projectRoot}
+                    field={field}
+                    entries={entries}
+                    rowIdx={idx}
+                    currentKey={entry.key}
+                    doc={doc}
+                    index={index}
+                    onCommitKey={(nextKey) => {
+                      onMutateDoc((draft) => {
+                        const cur = getCurEntriesInDraft(draft);
+                        if (!cur[idx]) return;
+                        cur[idx].key = nextKey;
+                        setDictEntries(draft, cur);
+                      });
+                    }}
+                    onCommitKeyWithDraft={(updater) => {
+                      onMutateDoc((draft) => {
+                        const cur = getCurEntriesInDraft(draft);
+                        if (!cur[idx]) return;
+                        cur[idx].key = updater(draft);
+                        setDictEntries(draft, cur);
+                      });
+                    }}
+                  />
+                </div>
+
+                <span className="text-xs font-mono text-[#63636e] shrink-0 select-none">
+                  :
+                </span>
+
+                <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-hidden">
+                  {isSubValue ? (
+                    sub ? (
+                      <span className="text-xs font-medium text-[#d4d4d8] truncate">
+                        {subInfo?.className}
+                        {subInfo?.summary ? (
+                          <span className="text-[#8a8a96] font-normal">
+                            {" "}
+                            · {subInfo.summary}
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : ext ? (
+                      <span className="text-xs text-[#a1a1aa] truncate">
+                        {ext.path.split("/").pop() || ext.path}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-mono text-[#63636e]">
+                        null
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-[11px] font-mono text-[#71717a] truncate">
+                      {field.valueRawType}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  data-tooltip="删除键值对"
+                  onClick={() => handleDeleteDictEntry(idx)}
+                  className="p-1 rounded text-[#8a8a96] hover:text-[#e58585] hover:bg-[#32323a] shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Entry Card Value Body */}
+              {(!isSubValue || !isCollapsed) && (
+                <div className="p-3">
+                  {isSubValue ? (
+                    sub ? (
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center justify-between text-[11px] text-[#71717a] pb-1.5 border-b border-[#2e2e36]">
+                          <span className="font-mono truncate">{sub.id}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onMutateDoc((draft) => {
+                                const cur = getCurEntriesInDraft(draft);
+                                if (!cur[idx]) return;
+                                const prevVal = cur[idx].value;
+                                cur[idx].value = { kind: "null" };
+                                setDictEntries(draft, cur);
+                                gcIfRemovedHasSubRefs(draft, [prevVal]);
+                              })
+                            }
+                            className="text-[#8a8a96] hover:text-[#e58585] transition-colors shrink-0"
+                          >
+                            清空为 null
+                          </button>
+                        </div>
+                        <SubResourceCardEditor
+                          projectRoot={projectRoot}
+                          sub={sub}
+                          doc={doc}
+                          index={index}
+                          fieldAliases={fieldAliases}
+                          aliasDisplayMode={aliasDisplayMode}
+                          depth={depth + 1}
+                          onMutateDoc={onMutateDoc}
+                        />
+                      </div>
+                    ) : ext ? (
+                      <div className="flex flex-col gap-2">
+                        <div className="text-xs text-[#a1a1aa] font-medium flex items-center gap-1.5">
+                          <FileCode2 className="w-3.5 h-3.5" />
+                          外部资源引用 (ExtResource)
+                        </div>
+                        <ExtResourcePicker
+                          projectRoot={projectRoot}
+                          currentPath={ext.path}
+                          resourceType={field.valueResourceType}
+                          index={index}
+                          compact={false}
+                          onSelect={(resPath) =>
+                            onMutateDoc((draft) => {
+                              const cur = getCurEntriesInDraft(draft);
+                              if (!cur[idx]) return;
+                              const prevVal = cur[idx].value;
+                              if (!resPath) {
+                                cur[idx].value = { kind: "null" };
+                              } else {
+                                const extId = ensureExtResource(
+                                  draft,
+                                  resPath,
+                                  inferExtResourceType(resPath, "Resource"),
+                                  index
+                                );
+                                cur[idx].value = {
+                                  kind: "ext_resource",
+                                  id: extId,
+                                };
+                              }
+                              setDictEntries(draft, cur);
+                              gcIfRemovedHasSubRefs(draft, [prevVal]);
+                            })
+                          }
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+                          {valSubChoices.map((clsName) => (
+                            <button
+                              key={clsName}
+                              type="button"
+                              onClick={() =>
+                                onMutateDoc((draft) => {
+                                  const created = createSubResourceForClass(
+                                    draft,
+                                    clsName,
+                                    index
+                                  );
+                                  const cur = getCurEntriesInDraft(draft);
+                                  if (!cur[idx]) return;
+                                  cur[idx].value = {
+                                    kind: "sub_resource",
+                                    id: created.id,
+                                  };
+                                  setDictEntries(draft, cur);
+                                })
+                              }
+                              className="px-2.5 py-1 rounded bg-[#2a2a2f] border border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] text-xs flex items-center gap-1"
+                            >
+                              <Plus className="w-3 h-3" />
+                              {clsName}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="pt-2 border-t border-[#303036]">
+                          <ExtResourcePicker
+                            projectRoot={projectRoot}
+                            currentPath=""
+                            resourceType={field.valueResourceType}
+                            index={index}
+                            compact={false}
+                            placeholder="外部 .tres 引用…"
+                            onSelect={(resPath) => {
+                              if (!resPath) return;
+                              onMutateDoc((draft) => {
+                                const extId = ensureExtResource(
+                                  draft,
+                                  resPath,
+                                  inferExtResourceType(resPath, "Resource"),
+                                  index
+                                );
+                                const cur = getCurEntriesInDraft(draft);
+                                if (!cur[idx]) return;
+                                cur[idx].value = {
+                                  kind: "ext_resource",
+                                  id: extId,
+                                };
+                                setDictEntries(draft, cur);
+                              });
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  ) : (
+                    <CellEditor
+                      projectRoot={projectRoot}
+                      field={valueField}
+                      value={entry.value}
+                      doc={doc}
+                      index={index}
+                      compact={false}
+                      onChange={(updater) =>
+                        onMutateDoc((draft) => {
+                          const cur = getCurEntriesInDraft(draft);
+                          if (!cur[idx]) return;
+                          const prevVal = cur[idx].value;
+                          const nextVal =
+                            typeof updater === "function"
+                              ? updater(draft)
+                              : updater;
+                          cur[idx].value = nextVal;
+                          setDictEntries(draft, cur);
+                          gcIfRemovedHasSubRefs(draft, [prevVal]);
+                        })
+                      }
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Add Key-Value Footer */}
+        <button
+          type="button"
+          disabled={!canAddEntry}
+          data-tooltip={
+            !canAddEntry ? nextKeyCandidate.exhaustedReason : undefined
+          }
+          onClick={handleAddDictEntry}
+          className={`w-full h-8 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+            canAddEntry
+              ? "bg-[#2a2a2f] border-[#3a3a44] text-[#e4e4e7] hover:bg-[#32323a] cursor-pointer"
+              : "bg-[#222227] border-[#2e2e36] text-[#63636e] cursor-not-allowed"
+          }`}
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>
+            {canAddEntry
+              ? "添加键值对"
+              : nextKeyCandidate.exhaustedReason ?? "无法继续添加"}
+          </span>
+        </button>
+      </div>
+    );
+  }
 
   // --- SINGLE SUB_RESOURCE ---
   if (field.kind === "sub_resource") {

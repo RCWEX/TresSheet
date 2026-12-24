@@ -34,6 +34,8 @@ export interface DraftParsedInputProps<T> {
   onDeferSelectCell?: () => void;
   /** When true (e.g. blank virtual cell), commit valid parsed value even if it equals `value` once edited */
   commitWhenDirtyEvenIfEqual?: boolean;
+  /** When true (e.g. blank virtual String cell), explicit Enter/Tab commits even without typing */
+  commitOnExplicitConfirm?: boolean;
   /** Optional external blur handler invoked when blur completes */
   className?: string;
   tooltip?: string;
@@ -66,6 +68,7 @@ export function DraftParsedInput<T>({
   deferFocusUntilSelected = false,
   onDeferSelectCell,
   commitWhenDirtyEvenIfEqual = false,
+  commitOnExplicitConfirm = false,
   className,
   tooltip,
   placeholder,
@@ -109,11 +112,15 @@ export function DraftParsedInput<T>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const commitDraft = () => {
+  const commitDraft = (explicitConfirm = false) => {
     const parsed = parse(draftRef.current);
     setEditing(false);
     if (parsed !== null) {
-      if (!eq(parsed, value) || (commitWhenDirtyEvenIfEqual && didEditRef.current)) {
+      if (
+        !eq(parsed, value) ||
+        (commitWhenDirtyEvenIfEqual && didEditRef.current) ||
+        (commitOnExplicitConfirm && explicitConfirm)
+      ) {
         onCommit(parsed);
       }
     }
@@ -190,7 +197,7 @@ export function DraftParsedInput<T>({
           e.stopPropagation();
           e.nativeEvent.stopImmediatePropagation();
           skipNextBlurRef.current = true;
-          commitDraft();
+          commitDraft(true);
           inputRef.current?.blur();
           onEditComplete?.(e.shiftKey ? "shift-enter" : "enter");
         } else if (e.key === "Tab" && (interceptTab || onEditComplete)) {
@@ -199,7 +206,7 @@ export function DraftParsedInput<T>({
           e.stopPropagation();
           e.nativeEvent.stopImmediatePropagation();
           skipNextBlurRef.current = true;
-          commitDraft();
+          commitDraft(true);
           inputRef.current?.blur();
           onEditComplete?.(e.shiftKey ? "shift-tab" : "tab");
         } else if (e.key === "Escape") {

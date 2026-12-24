@@ -2,6 +2,7 @@ import { isSubclassOrSame } from "./gdParser";
 import { getImplicitFieldFallback } from "./dirtyState";
 import {
   buildTypedArrayValue,
+  buildTypedDictValue,
   cloneTresDocument,
   createSubResourceForClass,
   exportSubResourceBundle,
@@ -12,6 +13,7 @@ import {
   setPropertyInList,
 } from "./subResourceOps";
 import { setFlattenedArrayElement } from "./flattenedArrayOps";
+import { setFlattenedDictEntry } from "./typedDictOps";
 import {
   GdEnumOption,
   GdFieldDef,
@@ -164,6 +166,24 @@ function resolveValueResourceClasses(
     for (const item of val.items) {
       classes.push(...resolveValueResourceClasses(doc, item, index));
     }
+  } else if (val.kind === "dict" || val.kind === "typed_dict") {
+    for (const entry of val.entries) {
+      classes.push(...resolveValueResourceClasses(doc, entry.value, index));
+    }
+  }
+  return classes;
+}
+
+function resolveDictKeyResourceClasses(
+  doc: TresDocument,
+  val: TresValue,
+  index: GdProjectIndex
+): string[] {
+  const classes: string[] = [];
+  if (val.kind === "dict" || val.kind === "typed_dict") {
+    for (const entry of val.entries) {
+      classes.push(...resolveValueResourceClasses(doc, entry.key, index));
+    }
   }
   return classes;
 }
@@ -173,12 +193,22 @@ export interface CellClipboardMetadata {
   rawType: string;
   elementKind?: GdFieldKind;
   elementRawType?: string;
+  keyKind?: GdFieldKind;
+  keyRawType?: string;
+  keyEnumRef?: string;
+  keyResourceType?: string;
+  valueKind?: GdFieldKind;
+  valueRawType?: string;
+  valueEnumRef?: string;
+  valueResourceType?: string;
   resourceType?: string;
   enumRef?: string;
   inlineEnumSignature?: string;
-  valueKind: TresValue["kind"];
-  /** Resolved concrete class(es) for sub_resource / ext_resource / array[resource] */
+  valueKindTag: TresValue["kind"];
+  /** Resolved concrete class(es) for sub_resource / ext_resource / array[resource] / dict values */
   actualResourceClasses: string[];
+  /** Resolved concrete class(es) for dict resource keys */
+  actualKeyResourceClasses?: string[];
   hasNullValue: boolean;
 }
 
@@ -212,7 +242,7 @@ export function copyCellToClipboard(
         meta: {
           fieldKind: field.kind,
           rawType: field.rawType,
-          valueKind: "dict",
+          valueKindTag: "dict",
           actualResourceClasses: [],
           hasNullValue: false,
         },
@@ -227,7 +257,7 @@ export function copyCellToClipboard(
         meta: {
           fieldKind: field.kind,
           rawType: field.rawType,
-          valueKind: "array",
+          valueKindTag: "array",
           actualResourceClasses: [],
           hasNullValue: false,
         },
@@ -250,6 +280,10 @@ export function copyCellToClipboard(
     effectiveVal,
     index
   );
+  const actualKeyResourceClasses =
+    field.kind === "dictionary"
+      ? resolveDictKeyResourceClasses(doc, effectiveVal, index)
+      : undefined;
 
   return {
     meta: {
@@ -257,11 +291,20 @@ export function copyCellToClipboard(
       rawType: field.rawType,
       elementKind: field.elementKind,
       elementRawType: field.elementRawType,
+      keyKind: field.keyKind,
+      keyRawType: field.keyRawType,
+      keyEnumRef: field.keyEnumRef,
+      keyResourceType: field.keyResourceType,
+      valueKind: field.valueKind,
+      valueRawType: field.valueRawType,
+      valueEnumRef: field.valueEnumRef,
+      valueResourceType: field.valueResourceType,
       resourceType: field.resourceType,
       enumRef: field.enumRef,
       inlineEnumSignature: getInlineEnumSignature(field.inlineEnumOptions),
-      valueKind: effectiveVal.kind,
+      valueKindTag: effectiveVal.kind,
       actualResourceClasses,
+      actualKeyResourceClasses,
       hasNullValue: effectiveVal.kind === "null",
     },
     bundle,
@@ -275,6 +318,7 @@ export interface PasteCompatibilityResult {
   reason?: string;
   promoteIntToFloat?: boolean;
   promoteArrayIntToFloat?: boolean;
+  promoteDictValueIntToFloat?: boolean;
 }
 
 function isSameEnumType(
@@ -439,6 +483,111 @@ export function checkCellPasteCompatibility(
     return { compatible: true };
   }
 
+  // 4b. Typed Dictionaries (Godot 4.4+: Dictionary[K, V])
+  if (src.fieldKind === "dictionary" || targetKind === "dictionary") {
+    if (src.fieldKind !== "dictionary" || targetKind !== "dictionary") {
+      return {
+        compatible: false,
+        reason: `类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      };
+    }
+
+    // Validate key compatibility (exact key kind / enum / compatible resource)
+    if (src.keyKind !== targetField.keyKind) {
+      return {
+        compatible: false,
+        reason: `字典键类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      };
+    }
+    if (src.keyKind === "enum") {
+      if (!src.keyEnumRef || src.keyEnumRef !== targetField.keyEnumRef) {
+        return {
+          compatible: false,
+          reason: `字典键枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        };
+      }
+    } else if (src.keyKind === "sub_resource" || src.keyKind === "ext_resource") {
+      const keyClasses = src.actualKeyResourceClasses ?? [];
+      if (keyClasses.length > 0) {
+        const allOk = keyClasses.every((c) =>
+          isResourceTypeCompatible(c, targetField.keyResourceType, index)
+        );
+        if (!allOk) {
+          return {
+            compatible: false,
+            reason: `字典键资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          };
+        }
+      } else if (
+        !isResourceTypeCompatible(
+          src.keyResourceType,
+          targetField.keyResourceType,
+          index
+        )
+      ) {
+        return {
+          compatible: false,
+          reason: `字典键资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        };
+      }
+    }
+
+    // Validate value compatibility (supports int -> float safe promotion)
+    const promoteDictValueIntToFloat =
+      src.valueKind === "int" && targetField.valueKind === "float";
+    if (!promoteDictValueIntToFloat && src.valueKind !== targetField.valueKind) {
+      return {
+        compatible: false,
+        reason: `字典值类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      };
+    }
+    if (src.valueKind === "enum") {
+      if (!src.valueEnumRef || src.valueEnumRef !== targetField.valueEnumRef) {
+        return {
+          compatible: false,
+          reason: `字典值枚举类型不一致，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        };
+      }
+    } else if (
+      src.valueKind === "sub_resource" ||
+      src.valueKind === "ext_resource"
+    ) {
+      if (src.actualResourceClasses.length > 0) {
+        const allOk = src.actualResourceClasses.every((c) =>
+          isResourceTypeCompatible(c, targetField.valueResourceType, index)
+        );
+        if (!allOk) {
+          return {
+            compatible: false,
+            reason: `字典值资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+          };
+        }
+      } else if (
+        !isResourceTypeCompatible(
+          src.valueResourceType,
+          targetField.valueResourceType,
+          index
+        )
+      ) {
+        return {
+          compatible: false,
+          reason: `字典值资源类型不兼容，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+        };
+      }
+    } else if (
+      src.valueKind === "readonly" &&
+      normalizeRawType(src.valueRawType ?? "") !==
+        normalizeRawType(targetField.valueRawType ?? "")
+    ) {
+      return {
+        compatible: false,
+        reason: `字典值类型不匹配，无法粘贴（${src.rawType} → ${targetField.rawType}）`,
+      };
+    }
+
+    return { compatible: true, promoteDictValueIntToFloat };
+  }
+
   // 5. Resources: sub_resource & ext_resource
   if (src.fieldKind === "sub_resource" && targetKind === "sub_resource") {
     const candidateClasses =
@@ -524,6 +673,8 @@ export interface BatchPasteTargetCell {
   parentSubField?: GdFieldDef;
   parentArrayField?: GdFieldDef;
   arrayIndex?: number;
+  parentDictField?: GdFieldDef;
+  dictEnumKey?: number;
   entry: CellClipboardEntry;
 }
 
@@ -668,7 +819,9 @@ function applyEntryIntoDraftDoc(
   index: GdProjectIndex,
   parentSubField?: GdFieldDef,
   parentArrayField?: GdFieldDef,
-  arrayIndex?: number
+  arrayIndex?: number,
+  parentDictField?: GdFieldDef,
+  dictEnumKey?: number
 ): { ok: boolean; reason?: string; dirtyFieldName?: string } {
   // Validate parent SubResource target BEFORE importing any ext/sub resources into `draft`
   let resolvedParentSubId: string | undefined;
@@ -723,6 +876,33 @@ function applyEntryIntoDraftDoc(
     importedVal = buildTypedArrayValue(draft, targetField, items, index);
   }
 
+  if (
+    targetField.kind === "dictionary" &&
+    (importedVal.kind === "dict" || importedVal.kind === "typed_dict")
+  ) {
+    const entries = compat.promoteDictValueIntToFloat
+      ? importedVal.entries.map((e) => ({
+          key: e.key,
+          value:
+            e.value.kind === "int"
+              ? ({ kind: "float", value: e.value.value } as TresValue)
+              : e.value,
+        }))
+      : importedVal.entries;
+    importedVal = buildTypedDictValue(draft, targetField, entries, index);
+  }
+
+  if (parentDictField && dictEnumKey !== undefined) {
+    setFlattenedDictEntry(
+      draft,
+      parentDictField,
+      dictEnumKey,
+      importedVal,
+      index
+    );
+    return { ok: true, dirtyFieldName: parentDictField.name };
+  }
+
   if (parentArrayField && arrayIndex !== undefined) {
     setFlattenedArrayElement(
       draft,
@@ -773,7 +953,9 @@ export function pasteCellFromClipboard(
   index: GdProjectIndex,
   parentSubField?: GdFieldDef,
   parentArrayField?: GdFieldDef,
-  arrayIndex?: number
+  arrayIndex?: number,
+  parentDictField?: GdFieldDef,
+  dictEnumKey?: number
 ): PasteCellResult {
   const compat = checkCellPasteCompatibility(entry, targetField, index);
   if (!compat.compatible) {
@@ -792,7 +974,9 @@ export function pasteCellFromClipboard(
     index,
     parentSubField,
     parentArrayField,
-    arrayIndex
+    arrayIndex,
+    parentDictField,
+    dictEnumKey
   );
   if (!applied.ok || !applied.dirtyFieldName) {
     return {
@@ -858,7 +1042,9 @@ export function executeBatchPaste(
       index,
       target.parentSubField,
       target.parentArrayField,
-      target.arrayIndex
+      target.arrayIndex,
+      target.parentDictField,
+      target.dictEnumKey
     );
     if (!applied.ok || !applied.dirtyFieldName) {
       skippedCount++;

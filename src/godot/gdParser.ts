@@ -147,6 +147,59 @@ function splitTopLevelArgs(input: string): string[] {
   return result;
 }
 
+function countBracketDelta(input: string): number {
+  let delta = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (!inSingle && !inDouble) {
+      if (ch === "(" || ch === "[" || ch === "{") delta++;
+      else if (ch === ")" || ch === "]" || ch === "}") delta--;
+    }
+  }
+  return delta;
+}
+
+function splitTopLevelColonPair(input: string): [string, string] | null {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (!inSingle && !inDouble) {
+      if (ch === "(" || ch === "[" || ch === "{") depth++;
+      else if (ch === ")" || ch === "]" || ch === "}") depth--;
+      else if (ch === ":" && depth === 0) {
+        return [input.slice(0, i).trim(), input.slice(i + 1).trim()];
+      }
+    }
+  }
+  return null;
+}
+
 function unquoteString(s: string): string {
   const trimmed = s.trim();
   if (
@@ -523,18 +576,18 @@ export function parseSingleGdScript(input: GdScriptFileInput): ParsedScriptRaw {
           rawType = rawType.slice(0, -1).trim();
         }
 
-        // Handle multi-line array/dict default if brackets unclosed
+        // Handle multi-line array/dict default if brackets unclosed (string-aware)
         if (defaultExpr) {
-          let openCount =
-            (defaultExpr.match(/[\[\(\{]/g)?.length ?? 0) -
-            (defaultExpr.match(/[\]\)\}]/g)?.length ?? 0);
+          let openCount = countBracketDelta(defaultExpr);
           while (openCount > 0 && i + 1 < lines.length) {
             i++;
             const nextCode = stripInlineComment(lines[i]).trim();
+            if (!nextCode) continue;
             defaultExpr += " " + nextCode;
-            openCount +=
-              (nextCode.match(/[\[\(\{]/g)?.length ?? 0) -
-              (nextCode.match(/[\]\)\}]/g)?.length ?? 0);
+            openCount += countBracketDelta(nextCode);
+          }
+          if (defaultExpr.endsWith(":")) {
+            defaultExpr = defaultExpr.slice(0, -1).trim();
           }
         }
 
@@ -613,13 +666,24 @@ function inferTypeFromDefault(expr: string): string {
   return "Variant";
 }
 
+interface ParseDefaultDictContext {
+  keyKind?: GdFieldKind;
+  keyRawType?: string;
+  keyEnumDef?: GdEnumDef;
+  valueKind?: GdFieldKind;
+  valueRawType?: string;
+  valueEnumDef?: GdEnumDef;
+  valueElementKind?: GdFieldKind;
+}
+
 function parseDefaultValue(
   expr: string | undefined,
   kind: GdFieldKind,
   enumDef?: GdEnumDef,
   inlineEnumOptions?: GdEnumOption[],
   elementKind?: GdFieldKind,
-  rawType?: string
+  rawType?: string,
+  dictCtx?: ParseDefaultDictContext
 ): TresValue | undefined {
   const normRaw = rawType ? rawType.replace(/\s+/g, "").trim() : "";
 
@@ -647,6 +711,8 @@ function parseDefaultValue(
         return { kind: "color", r: 0, g: 0, b: 0, a: 1 };
       case "array":
         return { kind: "array", items: [] };
+      case "dictionary":
+        return { kind: "dict", entries: [] };
       case "ext_resource":
       case "sub_resource":
         return { kind: "null" };
@@ -780,6 +846,49 @@ function parseDefaultValue(
           items.push(parsedItem);
         }
         return { kind: "array", items };
+      }
+    }
+  }
+
+  if (kind === "dictionary") {
+    let dictLiteral = t;
+    const typedMatch =
+      /^Dictionary\s*\[[^\]]+\]\s*\(\s*(\{[\s\S]*\})\s*\)$/.exec(t);
+    if (typedMatch) {
+      dictLiteral = typedMatch[1].trim();
+    }
+    if (dictLiteral.startsWith("{") && dictLiteral.endsWith("}")) {
+      const inner = dictLiteral.slice(1, -1).trim();
+      if (!inner) {
+        return { kind: "dict", entries: [] };
+      }
+      if (dictCtx?.keyKind && dictCtx?.valueKind) {
+        const parts = splitTopLevelArgs(inner);
+        const entries: { key: TresValue; value: TresValue }[] = [];
+        for (const part of parts) {
+          const pair = splitTopLevelColonPair(part);
+          if (!pair) return undefined;
+          const [keyExpr, valExpr] = pair;
+          const parsedKey = parseDefaultValue(
+            keyExpr,
+            dictCtx.keyKind,
+            dictCtx.keyEnumDef,
+            undefined,
+            undefined,
+            dictCtx.keyRawType
+          );
+          const parsedVal = parseDefaultValue(
+            valExpr,
+            dictCtx.valueKind,
+            dictCtx.valueEnumDef,
+            undefined,
+            dictCtx.valueElementKind,
+            dictCtx.valueRawType
+          );
+          if (!parsedKey || !parsedVal) return undefined;
+          entries.push({ key: parsedKey, value: parsedVal });
+        }
+        return { kind: "dict", entries };
       }
     }
   }
@@ -938,6 +1047,16 @@ export function buildGdProjectIndex(
     kind: GdFieldKind;
     elementKind?: GdFieldKind;
     elementRawType?: string;
+    keyKind?: GdFieldKind;
+    keyRawType?: string;
+    keyEnumRef?: string;
+    keyResourceType?: string;
+    valueKind?: GdFieldKind;
+    valueRawType?: string;
+    valueEnumRef?: string;
+    valueResourceType?: string;
+    valueElementKind?: GdFieldKind;
+    valueElementRawType?: string;
     resourceType?: string;
     enumRef?: string;
     inlineEnumOptions?: GdEnumOption[];
@@ -988,6 +1107,32 @@ export function buildGdProjectIndex(
       };
     }
     if (t === "Array") {
+      return { kind: "readonly" };
+    }
+
+    // Typed Dictionary (Godot 4.4+): Dictionary[K, V]
+    const dictMatch = /^Dictionary\s*\[\s*(.+)\s*\]$/.exec(t);
+    if (dictMatch) {
+      const args = splitTopLevelArgs(dictMatch[1]);
+      if (args.length === 2) {
+        const keyRaw = args[0].trim();
+        const valRaw = args[1].trim();
+        const keyInfo = classifyType(keyRaw, owner);
+        const valInfo = classifyType(valRaw, owner);
+        return {
+          kind: "dictionary",
+          keyKind: keyInfo.kind,
+          keyRawType: keyRaw,
+          keyEnumRef: keyInfo.enumRef,
+          keyResourceType: keyInfo.resourceType,
+          valueKind: valInfo.kind,
+          valueRawType: valRaw,
+          valueEnumRef: valInfo.enumRef,
+          valueResourceType: valInfo.resourceType,
+          valueElementKind: valInfo.elementKind,
+          valueElementRawType: valInfo.elementRawType,
+        };
+      }
       return { kind: "readonly" };
     }
 
@@ -1042,13 +1187,30 @@ export function buildGdProjectIndex(
         rf.exportArgs
       );
       const enumDef = info.enumRef ? globalEnums[info.enumRef] : undefined;
+      const keyEnumDef = info.keyEnumRef
+        ? globalEnums[info.keyEnumRef]
+        : undefined;
+      const valueEnumDef = info.valueEnumRef
+        ? globalEnums[info.valueEnumRef]
+        : undefined;
       const defaultValue = parseDefaultValue(
         rf.defaultExpr,
         info.kind,
         enumDef,
         info.inlineEnumOptions,
         info.elementKind,
-        rf.rawType
+        rf.rawType,
+        info.kind === "dictionary"
+          ? {
+              keyKind: info.keyKind,
+              keyRawType: info.keyRawType,
+              keyEnumDef,
+              valueKind: info.valueKind,
+              valueRawType: info.valueRawType,
+              valueEnumDef,
+              valueElementKind: info.valueElementKind,
+            }
+          : undefined
       );
       return {
         name: rf.name,
@@ -1056,6 +1218,16 @@ export function buildGdProjectIndex(
         kind: info.kind,
         elementKind: info.elementKind,
         elementRawType: info.elementRawType,
+        keyKind: info.keyKind,
+        keyRawType: info.keyRawType,
+        keyEnumRef: info.keyEnumRef,
+        keyResourceType: info.keyResourceType,
+        valueKind: info.valueKind,
+        valueRawType: info.valueRawType,
+        valueEnumRef: info.valueEnumRef,
+        valueResourceType: info.valueResourceType,
+        valueElementKind: info.valueElementKind,
+        valueElementRawType: info.valueElementRawType,
         resourceType: info.resourceType,
         enumRef: info.enumRef,
         inlineEnumOptions: info.inlineEnumOptions,

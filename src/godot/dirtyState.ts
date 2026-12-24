@@ -10,6 +10,11 @@ import {
   resolveSubResourceClass,
 } from "./subResourceOps";
 import { getEffectiveArrayItems } from "./flattenedArrayOps";
+import {
+  getFlattenedDictEntryValue,
+  getFlattenedDictScriptDefaultEntryValue,
+  hasFlattenedDictKey,
+} from "./typedDictOps";
 
 function numsEqual(a: number, b: number): boolean {
   const na = Object.is(a, -0) ? 0 : a;
@@ -81,6 +86,8 @@ export function getImplicitFieldFallback(
       return { kind: "null" };
     case "array":
       return { kind: "array", items: [] };
+    case "dictionary":
+      return { kind: "dict", entries: [] };
     case "readonly": {
       const norm = field.rawType.replace(/\s+/g, "").trim();
       if (norm === "Dictionary" || norm.startsWith("Dictionary[")) {
@@ -140,6 +147,45 @@ export function tresValuesDeepEqual(
       ) {
         return false;
       }
+    }
+    return true;
+  }
+
+  if (
+    (a.kind === "dict" || a.kind === "typed_dict") &&
+    (b.kind === "dict" || b.kind === "typed_dict")
+  ) {
+    if (a.entries.length !== b.entries.length) return false;
+    const matched = new Array<boolean>(b.entries.length).fill(false);
+    for (const entryA of a.entries) {
+      let found = false;
+      for (let j = 0; j < b.entries.length; j++) {
+        if (matched[j]) continue;
+        const entryB = b.entries[j];
+        if (
+          tresValuesDeepEqual(
+            entryA.key,
+            docA,
+            entryB.key,
+            docB,
+            index,
+            new Set(visitedSubPairs)
+          ) &&
+          tresValuesDeepEqual(
+            entryA.value,
+            docA,
+            entryB.value,
+            docB,
+            index,
+            new Set(visitedSubPairs)
+          )
+        ) {
+          matched[j] = true;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
     }
     return true;
   }
@@ -221,42 +267,6 @@ export function tresValuesDeepEqual(
         ) {
           return false;
         }
-      }
-      return true;
-    }
-    case "dict": {
-      if (b.kind !== "dict") return false;
-      if (a.entries.length !== b.entries.length) return false;
-      const matched = new Array<boolean>(b.entries.length).fill(false);
-      for (const entryA of a.entries) {
-        let found = false;
-        for (let j = 0; j < b.entries.length; j++) {
-          if (matched[j]) continue;
-          const entryB = b.entries[j];
-          if (
-            tresValuesDeepEqual(
-              entryA.key,
-              docA,
-              entryB.key,
-              docB,
-              index,
-              new Set(visitedSubPairs)
-            ) &&
-            tresValuesDeepEqual(
-              entryA.value,
-              docA,
-              entryB.value,
-              docB,
-              index,
-              new Set(visitedSubPairs)
-            )
-          ) {
-            matched[j] = true;
-            found = true;
-            break;
-          }
-        }
-        if (!found) return false;
       }
       return true;
     }
@@ -556,15 +566,70 @@ export function isFlattenedArrayElementDirty(
   );
 }
 
+/**
+ * Checks whether an existing flattened `Dictionary[Enum, Simple]` cell value should render
+ * muted gray (ONLY when the script's default dictionary ALSO contains `enumKeyInt` with an equal value).
+ * When the script default dictionary does not contain `enumKeyInt`, explicit values such as `0`,
+ * `false`, or `""` render bright white so they are immediately distinguishable from absent keys.
+ */
+export function isFlattenedDictValueEqualToScriptDefault(
+  doc: TresDocument,
+  parentDictField: GdFieldDef,
+  enumKeyInt: number,
+  currentValue: TresValue | undefined,
+  index?: GdProjectIndex | null
+): boolean {
+  if (currentValue === undefined) return true;
+  const scriptDefVal = getFlattenedDictScriptDefaultEntryValue(
+    parentDictField,
+    enumKeyInt
+  );
+  if (scriptDefVal === undefined) return false;
+  return tresValuesDeepEqual(currentValue, doc, scriptDefVal, doc, index);
+}
+
+/**
+ * Checks whether a single flattened `Dictionary[Enum, Simple]` key cell (`enumKeyInt`) is dirty
+ * relative to `baselineDoc`:
+ * - Key added (absent in baseline, present in current) -> `true`.
+ * - Key deleted (present in baseline, absent in current) -> `true`.
+ * - Key absent in both -> `false`.
+ * - Key present in both -> deep semantic inequality check on value.
+ */
+export function isFlattenedDictEntryDirty(
+  baselineDoc: TresDocument,
+  currentDoc: TresDocument,
+  parentDictField: GdFieldDef,
+  enumKeyInt: number,
+  index?: GdProjectIndex | null
+): boolean {
+  const inBase = hasFlattenedDictKey(baselineDoc, parentDictField, enumKeyInt);
+  const inCurr = hasFlattenedDictKey(currentDoc, parentDictField, enumKeyInt);
+  if (!inBase && !inCurr) return false;
+  if (inBase !== inCurr) return true;
+  const baseVal = getFlattenedDictEntryValue(
+    baselineDoc,
+    parentDictField,
+    enumKeyInt
+  );
+  const currVal = getFlattenedDictEntryValue(
+    currentDoc,
+    parentDictField,
+    enumKeyInt
+  );
+  return !tresValuesDeepEqual(baseVal, baselineDoc, currVal, currentDoc, index);
+}
+
 export interface DirtyGroupRowCheckInput {
   parentSubFieldName?: string;
   parentArrayFieldName?: string;
+  parentDictFieldName?: string;
   fieldNames: string[];
 }
 
 /**
  * Checks whether a collapsible field group (`@export_group`, flattened SubResource,
- * or flattened Array[T] group) contains any unsaved dirty field for a given row.
+ * flattened Array[T], or flattened Dictionary[Enum, Simple] group) contains any unsaved dirty field for a given row.
  */
 export function isGroupDirtyForRow(
   dirtyFields: readonly string[],
@@ -576,6 +641,9 @@ export function isGroupDirtyForRow(
   }
   if (group.parentArrayFieldName) {
     return dirtyFields.includes(group.parentArrayFieldName);
+  }
+  if (group.parentDictFieldName) {
+    return dirtyFields.includes(group.parentDictFieldName);
   }
   return group.fieldNames.some((name) => dirtyFields.includes(name));
 }

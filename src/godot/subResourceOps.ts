@@ -1,11 +1,13 @@
 import {
   GdClassDef,
   GdFieldDef,
+  GdFieldKind,
   GdProjectIndex,
   TresDocument,
   TresExtResource,
   TresProperty,
   TresSubResource,
+  TresTypedElement,
   TresValue,
 } from "./types";
 import {
@@ -198,6 +200,45 @@ export function createSubResourceForClass(
 }
 
 /**
+ * Resolves a Godot 4 typed collection element (`Array[T]` or `Dictionary[K, V]`)
+ * into a `TresTypedElement`, ensuring custom Resource script `[ext_resource]` registration.
+ */
+export function resolveTypedElement(
+  doc: TresDocument,
+  kind: GdFieldKind | undefined,
+  rawType: string | undefined,
+  resourceType: string | undefined,
+  index?: GdProjectIndex | null
+): TresTypedElement {
+  if (kind === "sub_resource" && resourceType) {
+    const baseCls = index?.classes[resourceType];
+    if (baseCls && index) {
+      const baseExtId = ensureExtResource(doc, baseCls.resPath, "Script", index);
+      return { kind: "ext_resource", id: baseExtId };
+    }
+    return { kind: "builtin", name: resourceType };
+  }
+
+  if (kind === "ext_resource" && resourceType) {
+    return { kind: "builtin", name: resourceType };
+  }
+
+  if (kind === "enum" || kind === "flags" || kind === "int") {
+    return { kind: "builtin", name: "int" };
+  }
+
+  if (kind === "file") {
+    return { kind: "builtin", name: "String" };
+  }
+
+  if (rawType && rawType.trim()) {
+    return { kind: "builtin", name: rawType.trim() };
+  }
+
+  return { kind: "builtin", name: "Variant" };
+}
+
+/**
  * Wraps an array of `TresValue` items into the proper Godot 4 typed array
  * (`Array[ExtResource("baseId")]([...])`, `Array[int]([...])`, etc.) based on `GdFieldDef`.
  */
@@ -207,48 +248,56 @@ export function buildTypedArrayValue(
   items: TresValue[],
   index: GdProjectIndex
 ): TresValue {
-  if (field.elementKind === "sub_resource" && field.resourceType) {
-    const baseCls = index.classes[field.resourceType];
-    if (baseCls) {
-      const baseExtId = ensureExtResource(doc, baseCls.resPath, "Script", index);
-      return {
-        kind: "typed_array",
-        elementType: { kind: "ext_resource", id: baseExtId },
-        items,
-      };
-    }
-    return {
-      kind: "typed_array",
-      elementType: { kind: "builtin", name: field.resourceType },
-      items,
-    };
+  if (!field.elementKind && !field.elementRawType) {
+    return { kind: "array", items };
   }
+  const elementType = resolveTypedElement(
+    doc,
+    field.elementKind,
+    field.elementRawType,
+    field.resourceType,
+    index
+  );
+  return {
+    kind: "typed_array",
+    elementType,
+    items,
+  };
+}
 
-  if (field.elementKind === "ext_resource" && field.resourceType) {
-    return {
-      kind: "typed_array",
-      elementType: { kind: "builtin", name: field.resourceType },
-      items,
-    };
+/**
+ * Wraps dictionary entries into a Godot 4.4+ strongly-typed dictionary
+ * (`Dictionary[KType, VType]({...})`), registering custom Resource scripts as `ext_resource`s.
+ */
+export function buildTypedDictValue(
+  doc: TresDocument,
+  field: GdFieldDef,
+  entries: { key: TresValue; value: TresValue }[],
+  index?: GdProjectIndex | null
+): TresValue {
+  if (!field.keyKind && !field.keyRawType && !field.valueKind && !field.valueRawType) {
+    return { kind: "dict", entries };
   }
-
-  if (field.elementKind === "enum" || field.elementKind === "int") {
-    return {
-      kind: "typed_array",
-      elementType: { kind: "builtin", name: "int" },
-      items,
-    };
-  }
-
-  if (field.elementRawType) {
-    return {
-      kind: "typed_array",
-      elementType: { kind: "builtin", name: field.elementRawType },
-      items,
-    };
-  }
-
-  return { kind: "array", items };
+  const keyType = resolveTypedElement(
+    doc,
+    field.keyKind,
+    field.keyRawType,
+    field.keyResourceType,
+    index
+  );
+  const valueType = resolveTypedElement(
+    doc,
+    field.valueKind,
+    field.valueRawType,
+    field.valueResourceType,
+    index
+  );
+  return {
+    kind: "typed_dict",
+    keyType,
+    valueType,
+    entries,
+  };
 }
 
 /**
@@ -309,6 +358,22 @@ export function exportSubResourceBundle(
         for (const item of v.items) collectVal(item);
         break;
       case "dict":
+        for (const entry of v.entries) {
+          collectVal(entry.key);
+          collectVal(entry.value);
+        }
+        break;
+      case "typed_dict":
+        if (v.keyType.kind === "ext_resource") {
+          const keyExtId = v.keyType.id;
+          const ext = doc.extResources.find((e) => e.id === keyExtId);
+          if (ext) extMap[ext.id] = structuredClone(ext);
+        }
+        if (v.valueType.kind === "ext_resource") {
+          const valExtId = v.valueType.id;
+          const ext = doc.extResources.find((e) => e.id === valExtId);
+          if (ext) extMap[ext.id] = structuredClone(ext);
+        }
         for (const entry of v.entries) {
           collectVal(entry.key);
           collectVal(entry.value);
@@ -385,6 +450,28 @@ export function importSubResourceBundle(
       case "dict":
         return {
           kind: "dict",
+          entries: v.entries.map((e) => ({
+            key: remapValue(e.key),
+            value: remapValue(e.value),
+          })),
+        };
+      case "typed_dict":
+        return {
+          kind: "typed_dict",
+          keyType:
+            v.keyType.kind === "ext_resource"
+              ? {
+                  kind: "ext_resource",
+                  id: extIdMap.get(v.keyType.id) ?? v.keyType.id,
+                }
+              : v.keyType,
+          valueType:
+            v.valueType.kind === "ext_resource"
+              ? {
+                  kind: "ext_resource",
+                  id: extIdMap.get(v.valueType.id) ?? v.valueType.id,
+                }
+              : v.valueType,
           entries: v.entries.map((e) => ({
             key: remapValue(e.key),
             value: remapValue(e.value),

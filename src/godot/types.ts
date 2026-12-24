@@ -33,6 +33,7 @@ export type GdFieldKind =
   | "ext_resource"
   | "sub_resource"
   | "array"
+  | "dictionary"
   | "readonly";
 
 export interface GdFieldDef {
@@ -41,6 +42,18 @@ export interface GdFieldDef {
   kind: GdFieldKind;
   elementKind?: GdFieldKind;
   elementRawType?: string;
+  /** Resolved key metadata for Godot 4.4+ typed `Dictionary[K, V]` */
+  keyKind?: GdFieldKind;
+  keyRawType?: string;
+  keyEnumRef?: string;
+  keyResourceType?: string;
+  /** Resolved value metadata for Godot 4.4+ typed `Dictionary[K, V]` */
+  valueKind?: GdFieldKind;
+  valueRawType?: string;
+  valueEnumRef?: string;
+  valueResourceType?: string;
+  valueElementKind?: GdFieldKind;
+  valueElementRawType?: string;
   /** Resolved class name for sub_resource / ext_resource (or array element) */
   resourceType?: string;
   /** Resolved enum fullName (e.g. "ResourceDefinitions.ResourceType") */
@@ -97,9 +110,11 @@ export interface GdProjectIndex {
 
 // ---------------- Lossless .tres AST ----------------
 
-export type TresTypedArrayElement =
-  | { kind: "builtin"; name: string } // e.g. int, String, Vector2i, Array
+export type TresTypedElement =
+  | { kind: "builtin"; name: string } // e.g. int, String, Vector2i, Array, Texture2D, Resource, Variant
   | { kind: "ext_resource"; id: string }; // e.g. ExtResource("2_l4goe")
+
+export type TresTypedArrayElement = TresTypedElement;
 
 export type TresValue =
   | { kind: "null" }
@@ -116,6 +131,12 @@ export type TresValue =
   | { kind: "array"; items: TresValue[] }
   | { kind: "typed_array"; elementType: TresTypedArrayElement; items: TresValue[] }
   | { kind: "dict"; entries: { key: TresValue; value: TresValue }[] }
+  | {
+      kind: "typed_dict";
+      keyType: TresTypedElement;
+      valueType: TresTypedElement;
+      entries: { key: TresValue; value: TresValue }[];
+    }
   | { kind: "raw"; text: string };
 
 export interface TresProperty {

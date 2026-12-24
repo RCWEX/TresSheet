@@ -5,7 +5,11 @@ import {
   TresDocument,
   TresValue,
 } from "./types";
-import { buildTypedArrayValue, setPropertyInList } from "./subResourceOps";
+import {
+  buildTypedArrayValue,
+  cloneTresDocument,
+  setPropertyInList,
+} from "./subResourceOps";
 
 /**
  * Single-cell editable element kinds eligible for simple `Array[T]` flattening.
@@ -180,6 +184,58 @@ export function setFlattenedArrayElement(
   }
   const typedVal = buildTypedArrayValue(draft, parentArrayField, curItems, index);
   setPropertyInList(draft.resource.properties, parentArrayField.name, typedVal);
+}
+
+/**
+ * Removes the element at `indexPos` of `parentArrayField` inside a mutable `draft` document,
+ * shifting subsequent items forward. Returns `true` if an element existed and was removed.
+ */
+export function removeFlattenedArrayElement(
+  draft: TresDocument,
+  parentArrayField: GdFieldDef,
+  indexPos: number,
+  index: GdProjectIndex
+): boolean {
+  const curItems = getEffectiveArrayItems(draft, parentArrayField).map((it) =>
+    structuredClone(it)
+  );
+  if (indexPos < 0 || indexPos >= curItems.length) return false;
+  curItems.splice(indexPos, 1);
+  const typedVal = buildTypedArrayValue(draft, parentArrayField, curItems, index);
+  setPropertyInList(draft.resource.properties, parentArrayField.name, typedVal);
+  return true;
+}
+
+/**
+ * Removes element at `indexPos` of `parentArrayField` across every loaded document that has
+ * an element at `indexPos`, returning atomic per-file document updates for single Undo/Redo.
+ */
+export function removeFlattenedArrayIndexAcrossDocs(
+  docsByResPath: Map<string, TresDocument>,
+  parentArrayField: GdFieldDef,
+  indexPos: number,
+  index: GdProjectIndex
+): { rowResPath: string; nextDoc: TresDocument; dirtyFieldNames: string[] }[] {
+  if (indexPos < 0) return [];
+  const updates: {
+    rowResPath: string;
+    nextDoc: TresDocument;
+    dirtyFieldNames: string[];
+  }[] = [];
+
+  for (const [rowResPath, doc] of docsByResPath.entries()) {
+    const curItems = getEffectiveArrayItems(doc, parentArrayField);
+    if (indexPos >= curItems.length) continue;
+    const draft = cloneTresDocument(doc);
+    if (removeFlattenedArrayElement(draft, parentArrayField, indexPos, index)) {
+      updates.push({
+        rowResPath,
+        nextDoc: draft,
+        dirtyFieldNames: [parentArrayField.name],
+      });
+    }
+  }
+  return updates;
 }
 
 /**

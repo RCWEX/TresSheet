@@ -2,6 +2,7 @@ import { BatchPasteRowUpdate } from "./cellClipboard";
 import { getImplicitFieldFallback, tresValuesDeepEqual } from "./dirtyState";
 import {
   buildTypedArrayValue,
+  buildTypedDictValue,
   cloneTresDocument,
   deletePropertyInList,
   setPropertyInList,
@@ -11,6 +12,13 @@ import {
   getArrayElementScriptDefaultAt,
   getEffectiveArrayItems,
 } from "./flattenedArrayOps";
+import {
+  deleteFlattenedDictEntry,
+  getFlattenedDictEntryValue,
+  getFlattenedDictScriptDefaultEntryValue,
+  hasFlattenedDictKey,
+  setFlattenedDictEntry,
+} from "./typedDictOps";
 import {
   collectSubResourceRefsInValue,
   gcAndTopoSortSubResources,
@@ -74,6 +82,7 @@ export function isResettableField(field: GdFieldDef): boolean {
     case "Vector2i":
     case "Color":
     case "array":
+    case "dictionary":
       return true;
     case "readonly": {
       const norm = normalizeRawType(field.rawType);
@@ -94,6 +103,8 @@ export interface BatchResetTargetCell {
   parentSubField?: GdFieldDef;
   parentArrayField?: GdFieldDef;
   arrayIndex?: number;
+  parentDictField?: GdFieldDef;
+  dictEnumKey?: number;
 }
 
 function collectTopLevelTargetKeys(
@@ -101,7 +112,7 @@ function collectTopLevelTargetKeys(
 ): Set<string> {
   const keys = new Set<string>();
   for (const t of targets) {
-    if (!t.parentSubField && !t.parentArrayField) {
+    if (!t.parentSubField && !t.parentArrayField && !t.parentDictField) {
       keys.add(`${t.rowResPath}::${t.field.name}`);
     }
   }
@@ -112,7 +123,10 @@ function isSubsumedByParentTarget(
   target: BatchResetTargetCell,
   topLevelKeys: ReadonlySet<string>
 ): boolean {
-  const parentName = target.parentSubField?.name ?? target.parentArrayField?.name;
+  const parentName =
+    target.parentSubField?.name ??
+    target.parentArrayField?.name ??
+    target.parentDictField?.name;
   if (!parentName) return false;
   return topLevelKeys.has(`${target.rowResPath}::${parentName}`);
 }
@@ -225,6 +239,61 @@ export function executeBatchReset(
         dirtyFieldsByRow.set(target.rowResPath, dirtySet);
       }
       dirtySet.add(target.parentArrayField.name);
+      continue;
+    }
+
+    // Flattened Dictionary[Enum, Simple] key cell: restore script-declared key default or delete key
+    if (target.parentDictField && target.dictEnumKey !== undefined) {
+      const enumKey = target.dictEnumKey;
+      const scriptDefVal = getFlattenedDictScriptDefaultEntryValue(
+        target.parentDictField,
+        enumKey
+      );
+      const hasCur = hasFlattenedDictKey(
+        probeDoc,
+        target.parentDictField,
+        enumKey
+      );
+      const curVal = getFlattenedDictEntryValue(
+        probeDoc,
+        target.parentDictField,
+        enumKey
+      );
+
+      if (scriptDefVal === undefined) {
+        if (!hasCur) {
+          alreadyDefaultCount++;
+          continue;
+        }
+        const draft = existingDraft ?? cloneTresDocument(baseDoc);
+        if (!existingDraft) workingDrafts.set(target.rowResPath, draft);
+        deleteFlattenedDictEntry(draft, target.parentDictField, enumKey, index);
+      } else {
+        if (
+          hasCur &&
+          tresValuesDeepEqual(curVal, probeDoc, scriptDefVal, probeDoc, index)
+        ) {
+          alreadyDefaultCount++;
+          continue;
+        }
+        const draft = existingDraft ?? cloneTresDocument(baseDoc);
+        if (!existingDraft) workingDrafts.set(target.rowResPath, draft);
+        setFlattenedDictEntry(
+          draft,
+          target.parentDictField,
+          enumKey,
+          structuredClone(scriptDefVal),
+          index
+        );
+      }
+
+      resetCount++;
+      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+      if (!dirtySet) {
+        dirtySet = new Set<string>();
+        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+      }
+      dirtySet.add(target.parentDictField.name);
       continue;
     }
 
@@ -358,6 +427,7 @@ export function isClearableField(field: GdFieldDef): boolean {
 type FieldClearRule =
   | { mode: "empty_string"; targetValue: TresValue }
   | { mode: "null"; targetValue: TresValue }
+  | { mode: "empty_dict"; targetValue: TresValue }
   | { mode: "reset_default" };
 
 function resolveFieldClearRule(field: GdFieldDef): FieldClearRule {
@@ -378,6 +448,9 @@ function resolveFieldClearRule(field: GdFieldDef): FieldClearRule {
   }
   if (field.kind === "ext_resource" || field.kind === "sub_resource") {
     return { mode: "null", targetValue: { kind: "null" } };
+  }
+  if (field.kind === "dictionary") {
+    return { mode: "empty_dict", targetValue: { kind: "dict", entries: [] } };
   }
   return { mode: "reset_default" };
 }
@@ -413,7 +486,32 @@ export function executeBatchClear(
   let skippedCount = 0;
   let alreadyClearedCount = 0;
 
-  for (const target of targets) {
+  // Process flattened Array[T] child targets per (rowResPath, parentArrayField) from highest index
+  // to lowest index so contiguous selections reaching the array tail pop cleanly one by one.
+  const orderedTargets: BatchResetTargetCell[] = [];
+  const arrayTargetsByGroup = new Map<string, BatchResetTargetCell[]>();
+  const arrayGroupOrder: string[] = [];
+  for (const t of targets) {
+    if (t.parentArrayField && t.arrayIndex !== undefined) {
+      const gk = `${t.rowResPath}::${t.parentArrayField.name}`;
+      let list = arrayTargetsByGroup.get(gk);
+      if (!list) {
+        list = [];
+        arrayTargetsByGroup.set(gk, list);
+        arrayGroupOrder.push(gk);
+      }
+      list.push(t);
+    } else {
+      orderedTargets.push(t);
+    }
+  }
+  for (const gk of arrayGroupOrder) {
+    const list = arrayTargetsByGroup.get(gk)!;
+    list.sort((a, b) => (b.arrayIndex ?? 0) - (a.arrayIndex ?? 0));
+    for (const t of list) orderedTargets.push(t);
+  }
+
+  for (const target of orderedTargets) {
     if (isSubsumedByParentTarget(target, topLevelKeys)) {
       continue;
     }
@@ -429,7 +527,9 @@ export function executeBatchClear(
     const existingDraft = workingDrafts.get(target.rowResPath);
     const probeDoc = existingDraft ?? baseDoc;
 
-    // Flattened Array[T] element slot: non-shifting clear to type T's default (never removes index!)
+    // Flattened Array[T] element slot:
+    // - Trailing slot (idxPos === curItems.length - 1): pop from tail (shortens array -> blankVirtual)
+    // - Middle slot (idxPos < curItems.length - 1): non-shifting reset to type T default
     if (target.parentArrayField && target.arrayIndex !== undefined) {
       const idxPos = target.arrayIndex;
       const curItems = getEffectiveArrayItems(probeDoc, target.parentArrayField);
@@ -437,6 +537,46 @@ export function executeBatchClear(
         alreadyClearedCount++;
         continue;
       }
+
+      const isTailSlot = idxPos === curItems.length - 1;
+      if (isTailSlot) {
+        const draft = existingDraft ?? cloneTresDocument(baseDoc);
+        if (!existingDraft) {
+          workingDrafts.set(target.rowResPath, draft);
+        }
+        const nextItems = getEffectiveArrayItems(draft, target.parentArrayField).map(
+          (it) => structuredClone(it)
+        );
+        nextItems.pop();
+        const typedVal = index
+          ? buildTypedArrayValue(draft, target.parentArrayField, nextItems, index)
+          : ({
+              kind: "typed_array",
+              elementType: {
+                kind: "builtin",
+                name:
+                  target.parentArrayField.elementKind === "enum"
+                    ? "int"
+                    : target.parentArrayField.elementRawType || "Variant",
+              },
+              items: nextItems,
+            } as TresValue);
+        setPropertyInList(
+          draft.resource.properties,
+          target.parentArrayField.name,
+          typedVal
+        );
+
+        clearedCount++;
+        let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+        if (!dirtySet) {
+          dirtySet = new Set<string>();
+          dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+        }
+        dirtySet.add(target.parentArrayField.name);
+        continue;
+      }
+
       const typeDefault = getArrayElementDefaultValue(
         target.parentArrayField,
         index
@@ -491,6 +631,39 @@ export function executeBatchClear(
       continue;
     }
 
+    // Flattened Dictionary[Enum, Simple] key slot: Delete / Ctrl+X directly REMOVES the key
+    if (target.parentDictField && target.dictEnumKey !== undefined) {
+      const enumKey = target.dictEnumKey;
+      if (!hasFlattenedDictKey(probeDoc, target.parentDictField, enumKey)) {
+        alreadyClearedCount++;
+        continue;
+      }
+
+      const draft = existingDraft ?? cloneTresDocument(baseDoc);
+      if (!existingDraft) {
+        workingDrafts.set(target.rowResPath, draft);
+      }
+      const removed = deleteFlattenedDictEntry(
+        draft,
+        target.parentDictField,
+        enumKey,
+        index
+      );
+      if (!removed) {
+        alreadyClearedCount++;
+        continue;
+      }
+
+      clearedCount++;
+      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
+      if (!dirtySet) {
+        dirtySet = new Set<string>();
+        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
+      }
+      dirtySet.add(target.parentDictField.name);
+      continue;
+    }
+
     // Locate target property container (root [resource] or flattened [sub_resource])
     let existingProp: TresProperty | undefined;
     let probeSubFound = true;
@@ -528,7 +701,11 @@ export function executeBatchClear(
     let action: "skip" | "delete" | "set" = "skip";
     let valueToSet: TresValue | undefined;
 
-    if (rule.mode === "empty_string" || rule.mode === "null") {
+    if (
+      rule.mode === "empty_string" ||
+      rule.mode === "null" ||
+      rule.mode === "empty_dict"
+    ) {
       const currentEffective = existingProp?.value ?? scriptDefault;
       if (
         tresValuesDeepEqual(
@@ -627,7 +804,11 @@ export function executeBatchClear(
     if (action === "delete") {
       deletePropertyInList(targetProps, target.field.name);
     } else if (action === "set" && valueToSet) {
-      setPropertyInList(targetProps, target.field.name, valueToSet);
+      const finalVal =
+        rule.mode === "empty_dict"
+          ? buildTypedDictValue(draft, target.field, [], index)
+          : valueToSet;
+      setPropertyInList(targetProps, target.field.name, finalVal);
     }
 
     clearedCount++;

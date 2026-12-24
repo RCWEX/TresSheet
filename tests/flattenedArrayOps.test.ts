@@ -8,6 +8,8 @@ import {
   getArrayElementDefaultValue,
   getEffectiveArrayItems,
   isFlattenableSimpleArrayField,
+  removeFlattenedArrayElement,
+  removeFlattenedArrayIndexAcrossDocs,
   setFlattenedArrayElement,
 } from "../src/godot/flattenedArrayOps";
 import {
@@ -405,5 +407,149 @@ tex_arr = Array[Texture2D]([ExtResource("9_src")])
       b: 0,
       a: 1,
     });
+  });
+
+  it("pops trailing slots on Delete (even when already default/empty/null) and pops contiguous tail ranges back-to-front", () => {
+    const intField = getField("int_arr");
+    const strField = getField("str_arr");
+    const texField = getField("tex_arr");
+
+    // 1. Single trailing slot pop on int_arr
+    const doc1 = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([10, 20, 30])\n`
+    );
+    const tailRes = executeBatchClear(
+      new Map([["res://a.tres", doc1]]),
+      [
+        {
+          rowResPath: "res://a.tres",
+          field: createArrayElementFieldDef(intField, 2),
+          parentArrayField: intField,
+          arrayIndex: 2,
+        },
+      ],
+      ARRAY_INDEX
+    );
+    expect(tailRes.clearedCount).toBe(1);
+    expect(getEffectiveArrayItems(tailRes.updates[0].nextDoc, intField)).toEqual([
+      { kind: "int", value: 10 },
+      { kind: "int", value: 20 },
+    ]);
+
+    // 2. Trailing slot pop even when value is already empty string "" or null
+    const docStr = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nstr_arr = Array[String](["hero", ""])\ntex_arr = Array[Texture2D]([null])\n`
+    );
+    const tailEmptyRes = executeBatchClear(
+      new Map([["res://s.tres", docStr]]),
+      [
+        {
+          rowResPath: "res://s.tres",
+          field: createArrayElementFieldDef(strField, 1),
+          parentArrayField: strField,
+          arrayIndex: 1,
+        },
+        {
+          rowResPath: "res://s.tres",
+          field: createArrayElementFieldDef(texField, 0),
+          parentArrayField: texField,
+          arrayIndex: 0,
+        },
+      ],
+      ARRAY_INDEX
+    );
+    expect(tailEmptyRes.clearedCount).toBe(2);
+    expect(
+      getEffectiveArrayItems(tailEmptyRes.updates[0].nextDoc, strField)
+    ).toEqual([{ kind: "string", value: "hero" }]);
+    expect(
+      getEffectiveArrayItems(tailEmptyRes.updates[0].nextDoc, texField)
+    ).toEqual([]);
+
+    // 3. Contiguous selection reaching tail [1, 2, 3] passed in ascending order still pops 3 -> 2 -> 1
+    const docRange = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([10, 20, 30, 40])\n`
+    );
+    const rangeRes = executeBatchClear(
+      new Map([["res://r.tres", docRange]]),
+      [1, 2, 3].map((idx) => ({
+        rowResPath: "res://r.tres",
+        field: createArrayElementFieldDef(intField, idx),
+        parentArrayField: intField,
+        arrayIndex: idx,
+      })),
+      ARRAY_INDEX
+    );
+    expect(rangeRes.clearedCount).toBe(3);
+    expect(
+      getEffectiveArrayItems(rangeRes.updates[0].nextDoc, intField)
+    ).toEqual([{ kind: "int", value: 10 }]);
+
+    // 4. Non-contiguous selection [0, 2] on [10, 20, 30]: pops 2 (tail), resets 0 (middle) without shifting 1
+    const docMixed = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([10, 20, 30])\n`
+    );
+    const mixedRes = executeBatchClear(
+      new Map([["res://m.tres", docMixed]]),
+      [0, 2].map((idx) => ({
+        rowResPath: "res://m.tres",
+        field: createArrayElementFieldDef(intField, idx),
+        parentArrayField: intField,
+        arrayIndex: idx,
+      })),
+      ARRAY_INDEX
+    );
+    expect(mixedRes.clearedCount).toBe(2);
+    expect(
+      getEffectiveArrayItems(mixedRes.updates[0].nextDoc, intField)
+    ).toEqual([
+      { kind: "int", value: 0 },
+      { kind: "int", value: 20 },
+    ]);
+  });
+
+  it("removes single array element and removes an index across all files atomically", () => {
+    const intField = getField("int_arr");
+    const docA = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([10, 20, 30])\n`
+    );
+    const docB = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([99])\n`
+    );
+    const docC = parseTres(
+      `[gd_resource type="Resource" script_class="CurveSheet" format=3]\n\n[resource]\nint_arr = Array[int]([1, 2])\n`
+    );
+
+    // Single cell middle removal shifts subsequent items forward
+    const singleDraft = cloneTresDocument(docA);
+    expect(removeFlattenedArrayElement(singleDraft, intField, 1, ARRAY_INDEX)).toBe(true);
+    expect(getEffectiveArrayItems(singleDraft, intField)).toEqual([
+      { kind: "int", value: 10 },
+      { kind: "int", value: 30 },
+    ]);
+    expect(removeFlattenedArrayElement(singleDraft, intField, 5, ARRAY_INDEX)).toBe(false);
+
+    // Whole-row index [1] removal affects docA & docC, skips shorter docB
+    const updates = removeFlattenedArrayIndexAcrossDocs(
+      new Map([
+        ["res://a.tres", docA],
+        ["res://b.tres", docB],
+        ["res://c.tres", docC],
+      ]),
+      intField,
+      1,
+      ARRAY_INDEX
+    );
+    expect(updates.map((u) => u.rowResPath)).toEqual([
+      "res://a.tres",
+      "res://c.tres",
+    ]);
+    expect(getEffectiveArrayItems(updates[0].nextDoc, intField)).toEqual([
+      { kind: "int", value: 10 },
+      { kind: "int", value: 30 },
+    ]);
+    expect(getEffectiveArrayItems(updates[1].nextDoc, intField)).toEqual([
+      { kind: "int", value: 1 },
+    ]);
   });
 });

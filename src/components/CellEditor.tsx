@@ -61,6 +61,7 @@ import {
 import { CellEditCompleteAction, DraftParsedInput } from "./DraftParsedInput";
 import { ExtResourcePicker } from "./ExtResourcePicker";
 import { ProjectImageThumb } from "./ProjectImageThumb";
+import { TypedDictCell } from "./TypedDictEditor";
 
 const IMAGE_EXTS = [".png", ".svg", ".webp", ".jpg", ".jpeg", ".bmp", ".gif"];
 function isImagePath(p: string): boolean {
@@ -125,6 +126,8 @@ interface CellEditorProps {
   arraySelectOnlyOnClick?: boolean;
   /** When true, creating a SubResource via ExtResourcePicker does not automatically open the right drawer */
   suppressSubResourceDrawerOnCreate?: boolean;
+  /** Optional explicit override for muted default-value text color (used by flattened Dictionary[Enum, Simple] cells) */
+  isDefaultValueOverride?: boolean;
 }
 
 const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
@@ -142,7 +145,7 @@ const MUTED_DOT_COLORS = [
   "bg-[#6c9fb0]",
 ];
 
-function mutedDotClass(name: string): string {
+export function mutedDotClass(name: string): string {
   let h = 0;
   for (let i = 0; i < name.length; i++) {
     h = (h * 31 + name.charCodeAt(i)) | 0;
@@ -150,7 +153,7 @@ function mutedDotClass(name: string): string {
   return MUTED_DOT_COLORS[Math.abs(h) % MUTED_DOT_COLORS.length];
 }
 
-function getEnumOptions(
+export function getEnumOptions(
   field: GdFieldDef,
   index: GdProjectIndex
 ): GdEnumOption[] {
@@ -165,7 +168,7 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, n));
 }
 
-function rgbaToHex(r: number, g: number, b: number): string {
+export function rgbaToHex(r: number, g: number, b: number): string {
   const toHex = (v: number) =>
     Math.round(clamp01(v) * 255)
       .toString(16)
@@ -173,7 +176,7 @@ function rgbaToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-function hexToRgb(hex: string): [number, number, number] {
+export function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "");
   const r = parseInt(clean.slice(0, 2), 16) / 255;
   const g = parseInt(clean.slice(2, 4), 16) / 255;
@@ -185,7 +188,7 @@ function hexToRgb(hex: string): [number, number, number] {
   ];
 }
 
-function shortenClassNameForChip(className: string): string {
+export function shortenClassNameForChip(className: string): string {
   const stripped = className.replace(
     /(SkillAction|Condition|Feature|Modifier)$/,
     ""
@@ -290,7 +293,7 @@ function getCompactHeightClass(rowDensity: RowDensity): string {
  * - Closed trigger displays ONLY the clean enum name (e.g. `WOOD`)
  * - Open dropdown menu lists every option with name on left and numeric value on right
  */
-interface CompactEnumSelectProps {
+export interface CompactEnumSelectProps {
   options: GdEnumOption[];
   value: number;
   isImplicitDefault: boolean;
@@ -308,9 +311,11 @@ interface CompactEnumSelectProps {
   autoOpenOnMount?: boolean;
   /** Notified whenever the dropdown opens or closes */
   onOpenChange?: (open: boolean) => void;
+  /** Enum integer values that are disabled (e.g. already-used dictionary keys) */
+  disabledValues?: ReadonlySet<number>;
 }
 
-const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
+export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   options,
   value,
   isImplicitDefault,
@@ -325,6 +330,7 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   ownerPopoverId,
   autoOpenOnMount = false,
   onOpenChange,
+  disabledValues,
 }) => {
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
@@ -429,8 +435,10 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
         e.stopPropagation();
         e.stopImmediatePropagation();
         const picked = options[highlightIdxRef.current];
-        if (picked) onChange(picked.value);
-        setOpen(false);
+        if (picked && !disabledValues?.has(picked.value)) {
+          onChange(picked.value);
+          setOpen(false);
+        }
       }
     };
     window.addEventListener("mousedown", onDown);
@@ -439,7 +447,7 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, options, value, onChange]);
+  }, [open, options, value, onChange, disabledValues]);
 
   const currentOpt = options.find((o) => o.value === value);
   const displayLabel = currentOpt ? currentOpt.name : String(value);
@@ -513,18 +521,27 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
           >
             {options.map((opt, idx) => {
               const selected = opt.value === value;
-              const highlighted = idx === highlightIdx;
+              const isDisabled = Boolean(
+                !selected && disabledValues?.has(opt.value)
+              );
+              const highlighted = !isDisabled && idx === highlightIdx;
               return (
                 <button
                   key={`${opt.name}_${opt.value}`}
                   type="button"
-                  onMouseEnter={() => setHighlightIdx(idx)}
+                  disabled={isDisabled}
+                  onMouseEnter={() => {
+                    if (!isDisabled) setHighlightIdx(idx);
+                  }}
                   onClick={() => {
+                    if (isDisabled) return;
                     onChange(opt.value);
                     setOpen(false);
                   }}
                   className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-3 transition-colors ${
-                    highlighted
+                    isDisabled
+                      ? "text-[#5c5c68] cursor-not-allowed opacity-55"
+                      : highlighted
                       ? "bg-[#2e3444] text-[#f4f4f5]"
                       : selected
                       ? "bg-[#2b2f3a] text-[#f4f4f5] font-medium"
@@ -533,7 +550,7 @@ const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
                 >
                   <span className="truncate">{opt.name}</span>
                   <span className="text-[10px] font-mono tabular-nums text-[#71717a] shrink-0">
-                    ({opt.value})
+                    {isDisabled ? "已用" : `(${opt.value})`}
                   </span>
                 </button>
               );
@@ -2212,10 +2229,13 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   onBlankReadOnlyAttempt,
   arraySelectOnlyOnClick = false,
   suppressSubResourceDrawerOnCreate = false,
+  isDefaultValueOverride,
 }) => {
   const effective = blankVirtual ? undefined : value ?? field.defaultValue;
   const isDefaultValue = blankVirtual
     ? true
+    : isDefaultValueOverride !== undefined
+    ? isDefaultValueOverride
     : isFieldValueEqualToDefault(field, value, doc, index);
   const defaultTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
   const compositeDefer = Boolean(
@@ -2423,6 +2443,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               field.kind === "file" ||
               field.kind === "ext_resource" ||
               field.kind === "sub_resource" ||
+              field.kind === "dictionary" ||
               (field.kind === "array" && isFlattenableSimpleArrayField(field))
             ) {
               onRequestEdit?.("trigger");
@@ -2791,6 +2812,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
                 : undefined
             }
             commitWhenDirtyEvenIfEqual={Boolean(blankVirtual)}
+            commitOnExplicitConfirm={Boolean(blankVirtual)}
             caretAtEnd
             interceptTab
             onEditComplete={onEditComplete}
@@ -3963,6 +3985,39 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     );
   }
 
+  // 12b. STRONGLY-TYPED DICTIONARY[K, V] (Godot 4.4+)
+  if (field.kind === "dictionary") {
+    const entries =
+      effective?.kind === "typed_dict" || effective?.kind === "dict"
+        ? effective.entries
+        : [];
+    return (
+      <TypedDictCell
+        projectRoot={projectRoot}
+        field={field}
+        entries={entries}
+        doc={doc}
+        index={index}
+        compact={compact}
+        controlH={controlH}
+        fontCls={fontCls}
+        readOnly={readOnly}
+        isSelected={isSelected}
+        isDefaultValue={isDefaultValue}
+        triggerOpenToken={triggerOpenToken}
+        onTriggerClick={onSelectCell}
+        onChange={onChange}
+        onOpenSubResourceDrawer={onOpenSubResourceDrawer}
+        autoOpenOnMount={isBlankTriggered}
+        onOpenChange={(open) => {
+          if (blankVirtual && !open) {
+            onEditComplete?.("blur");
+          }
+        }}
+      />
+    );
+  }
+
   // 13. READONLY COMPLEX BUILT-IN TYPES
   if (!effective || effective.kind === "null") {
     return <div className={controlH} />;
@@ -3980,7 +4035,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     readonlyLabel = sub ? sub.type : `SubResource(${effective.id})`;
   } else if (effective.kind === "typed_array" || effective.kind === "array") {
     readonlyLabel = `${field.rawType} [${effective.items.length}]`;
-  } else if (effective.kind === "dict") {
+  } else if (effective.kind === "dict" || effective.kind === "typed_dict") {
     readonlyLabel = `${field.rawType} {${effective.entries.length}}`;
   }
 

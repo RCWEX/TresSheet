@@ -3,6 +3,7 @@ import {
   TresExtResource,
   TresProperty,
   TresSubResource,
+  TresTypedElement,
   TresValue,
 } from "./types";
 
@@ -95,6 +96,21 @@ export function formatTresValue(val: TresValue): string {
         .join(", ");
       return `{${body}}`;
     }
+    case "typed_dict": {
+      const formatElem = (el: TresTypedElement) =>
+        el.kind === "ext_resource"
+          ? `ExtResource("${escapeGodotString(el.id)}")`
+          : el.name;
+      const keyTypeStr = formatElem(val.keyType);
+      const valTypeStr = formatElem(val.valueType);
+      if (val.entries.length === 0) {
+        return `Dictionary[${keyTypeStr}, ${valTypeStr}]({})`;
+      }
+      const body = val.entries
+        .map((e) => `${formatTresValue(e.key)}: ${formatTresValue(e.value)}`)
+        .join(", ");
+      return `Dictionary[${keyTypeStr}, ${valTypeStr}]({${body}})`;
+    }
     case "raw":
       return val.text;
   }
@@ -116,6 +132,7 @@ export function collectSubResourceRefsInValue(
       for (const item of val.items) collectSubResourceRefsInValue(item, out);
       break;
     case "dict":
+    case "typed_dict":
       for (const entry of val.entries) {
         collectSubResourceRefsInValue(entry.key, out);
         collectSubResourceRefsInValue(entry.value, out);
@@ -164,6 +181,18 @@ export function collectExtResourceRefsInValue(
       for (const item of val.items) collectExtResourceRefsInValue(item, out);
       break;
     case "dict":
+      for (const entry of val.entries) {
+        collectExtResourceRefsInValue(entry.key, out);
+        collectExtResourceRefsInValue(entry.value, out);
+      }
+      break;
+    case "typed_dict":
+      if (val.keyType.kind === "ext_resource") {
+        out.add(val.keyType.id);
+      }
+      if (val.valueType.kind === "ext_resource") {
+        out.add(val.valueType.id);
+      }
       for (const entry of val.entries) {
         collectExtResourceRefsInValue(entry.key, out);
         collectExtResourceRefsInValue(entry.value, out);
