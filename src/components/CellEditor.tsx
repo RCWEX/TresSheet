@@ -126,8 +126,6 @@ interface CellEditorProps {
   arraySelectOnlyOnClick?: boolean;
   /** When true, creating a SubResource via ExtResourcePicker does not automatically open the right drawer */
   suppressSubResourceDrawerOnCreate?: boolean;
-  /** Optional explicit override for muted default-value text color (used by flattened Dictionary[Enum, Simple] cells) */
-  isDefaultValueOverride?: boolean;
 }
 
 const CELL_FONT_CLS = "text-[length:var(--ts-font-size,12px)]";
@@ -482,7 +480,9 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
         data-tooltip={currentOpt ? `${currentOpt.name} (${currentOpt.value})` : String(value)}
         className={`group/enum relative w-full rounded ${fontCls} text-left flex items-center justify-between gap-1 cursor-pointer transition-colors ${controlH} ${
           compact
-            ? "px-1.5 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+            ? minimalChevron
+              ? "px-1 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+              : "px-1.5 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
             : "px-2 bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
         } ${
           open ? "border-[#5c85d6]" : ""
@@ -2229,13 +2229,10 @@ export const CellEditor: React.FC<CellEditorProps> = ({
   onBlankReadOnlyAttempt,
   arraySelectOnlyOnClick = false,
   suppressSubResourceDrawerOnCreate = false,
-  isDefaultValueOverride,
 }) => {
   const effective = blankVirtual ? undefined : value ?? field.defaultValue;
   const isDefaultValue = blankVirtual
     ? true
-    : isDefaultValueOverride !== undefined
-    ? isDefaultValueOverride
     : isFieldValueEqualToDefault(field, value, doc, index);
   const defaultTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
   const compositeDefer = Boolean(
@@ -2412,6 +2409,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
     const isBlankActive =
       isEditing || editRequest?.mode === "trigger";
     if (!isBlankActive) {
+      const showBlankResourceFolderShortcut =
+        field.kind === "ext_resource" || field.kind === "file";
       return (
         <div
           onClick={(e) => {
@@ -2449,8 +2448,33 @@ export const CellEditor: React.FC<CellEditorProps> = ({
               onRequestEdit?.("trigger");
             }
           }}
-          className={`w-full ${controlH} select-none cursor-default`}
-        />
+          className={`w-full ${controlH} flex items-center justify-end select-none cursor-default`}
+        >
+          {showBlankResourceFolderShortcut && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-no-cell-select="true"
+              data-tooltip={field.kind === "file" ? "选择文件" : "选择资源"}
+              aria-label={field.kind === "file" ? "选择文件" : "选择资源"}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                e.currentTarget.blur();
+                onSelectCell?.();
+                onRequestEdit?.("trigger");
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              className={`p-0.5 rounded shrink-0 transition-opacity cursor-pointer ${
+                isSelected
+                  ? "text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+                  : "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-0 group-hover/cell:opacity-100 hover:opacity-100 focus-visible:opacity-100"
+              }`}
+            >
+              <FolderOpen className="w-3 h-3" />
+            </button>
+          )}
+        </div>
       );
     }
   }
@@ -3017,7 +3041,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         ? effective.y
         : 0;
     const vecInputCls = `w-full min-w-0 ${controlH} ${
-      compact ? "px-1" : "px-1.5"
+      inlinePair ? "px-0.5" : compact ? "px-1" : "px-1.5"
     } rounded bg-[#25252a] border border-[#33333b] focus:border-[#5c85d6] ${fontCls} font-mono tabular-nums text-left ${defaultTextCls} focus:text-[#e4e4e7]`;
 
     if (readOnly) {
@@ -3068,7 +3092,9 @@ export const CellEditor: React.FC<CellEditorProps> = ({
             onEditComplete?.("blur");
           }
         }}
-        className="flex items-center justify-start gap-1 w-full min-w-0"
+        className={`flex items-center justify-start ${
+          inlinePair ? "gap-0.5" : "gap-1"
+        } w-full min-w-0`}
       >
         <div className="flex items-center gap-0.5 flex-1 min-w-0">
           <span
@@ -3359,6 +3385,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         fileFilters={field.fileFilters}
         index={index}
         compact={compact}
+        inlineCompact={inlinePair}
+        clearButtonMode={inlinePair ? "hover" : "always"}
         controlHeightClass={controlH}
         fontCls={fontCls}
         triggerOpenToken={triggerOpenToken}
@@ -3369,7 +3397,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         isDefaultValue={isDefaultValue}
         autoOpenOnMount={isBlankTriggered}
         onOpenChange={(open) => {
-          if (blankVirtual && !open) {
+          if ((blankVirtual || editRequest?.mode === "trigger") && !open) {
             onEditComplete?.("blur");
           }
         }}
@@ -3420,6 +3448,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         resourceType={field.resourceType}
         index={index}
         compact={compact}
+        inlineCompact={inlinePair}
+        clearButtonMode={inlinePair ? "hover" : "always"}
         controlHeightClass={controlH}
         fontCls={fontCls}
         triggerOpenToken={triggerOpenToken}
@@ -3430,7 +3460,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         isDefaultValue={isDefaultValue}
         autoOpenOnMount={isBlankTriggered}
         onOpenChange={(open) => {
-          if (blankVirtual && !open) {
+          if ((blankVirtual || editRequest?.mode === "trigger") && !open) {
             onEditComplete?.("blur");
           }
         }}

@@ -15,7 +15,6 @@ import {
 import { setFlattenedArrayElement } from "./flattenedArrayOps";
 import {
   getEffectiveDictEntries,
-  setFlattenedDictEntry,
   upsertFlattenedDictEntry,
 } from "./typedDictOps";
 import {
@@ -756,7 +755,6 @@ export interface BatchPasteTargetCell {
   parentArrayField?: GdFieldDef;
   arrayIndex?: number;
   parentDictField?: GdFieldDef;
-  dictEnumKey?: number;
   dictEntryIndex?: number;
   entry: CellClipboardEntry;
 }
@@ -904,7 +902,6 @@ function applyEntryIntoDraftDoc(
   parentArrayField?: GdFieldDef,
   arrayIndex?: number,
   parentDictField?: GdFieldDef,
-  dictEnumKey?: number,
   dictEntryIndex?: number
 ): { ok: boolean; reason?: string; dirtyFieldName?: string } {
   // Validate parent SubResource target BEFORE importing any ext/sub resources into `draft`
@@ -992,17 +989,6 @@ function applyEntryIntoDraftDoc(
     importedVal = buildTypedDictValue(draft, targetField, entries, index);
   }
 
-  if (parentDictField && dictEnumKey !== undefined) {
-    setFlattenedDictEntry(
-      draft,
-      parentDictField,
-      dictEnumKey,
-      importedVal,
-      index
-    );
-    return { ok: true, dirtyFieldName: parentDictField.name };
-  }
-
   if (parentArrayField && arrayIndex !== undefined) {
     setFlattenedArrayElement(
       draft,
@@ -1055,7 +1041,6 @@ export function pasteCellFromClipboard(
   parentArrayField?: GdFieldDef,
   arrayIndex?: number,
   parentDictField?: GdFieldDef,
-  dictEnumKey?: number,
   dictEntryIndex?: number
 ): PasteCellResult {
   const isDictEntryTarget = Boolean(
@@ -1083,7 +1068,6 @@ export function pasteCellFromClipboard(
     parentArrayField,
     arrayIndex,
     parentDictField,
-    dictEnumKey,
     dictEntryIndex
   );
   if (!applied.ok || !applied.dirtyFieldName) {
@@ -1159,7 +1143,6 @@ export function executeBatchPaste(
       target.parentArrayField,
       target.arrayIndex,
       target.parentDictField,
-      target.dictEnumKey,
       target.dictEntryIndex
     );
     if (!applied.ok || !applied.dirtyFieldName) {

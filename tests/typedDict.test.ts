@@ -12,22 +12,18 @@ import {
 import {
   appendFlattenedDictEntry,
   areDictKeysEqual,
+  computeDictEntryColumnTracks,
   computeFlattenedDictMaxLength,
   createDictEntryFieldDef,
-  createDictValueFieldDef,
-  deleteFlattenedDictEntry,
   deleteFlattenedDictEntryAtIndex,
   generateNextUniqueDictKey,
-  getDictFlattenMode,
+  getDictColumnWeightTier,
+  getDictKeyMaxCount,
   getEffectiveDictEntries,
-  getFlattenedDictEntryValue,
   hasDuplicateDictKey,
   hasDuplicateExtResourceDictKey,
-  hasFlattenedDictKey,
   isDrawerDictField,
   isFlattenableDictField,
-  isFlattenableEnumDictField,
-  setFlattenedDictEntry,
   truncateDictPreviewText,
   updateFlattenedDictEntryKey,
   updateFlattenedDictEntryValue,
@@ -35,9 +31,7 @@ import {
 } from "../src/godot/typedDictOps";
 import {
   computeRowDirtyState,
-  isFlattenedDictEntryDirty,
   isFlattenedDictSlotDirty,
-  isFlattenedDictValueEqualToScriptDefault,
   isGroupDirtyForRow,
 } from "../src/godot/dirtyState";
 import { executeBatchClear, executeBatchReset } from "../src/godot/cellReset";
@@ -332,7 +326,7 @@ script = ExtResource("1_ds")
     );
 
     // 3. Deleting the entry GCs the orphaned SubResource cleanly
-    expect(deleteFlattenedDictEntry(reparsed, enumBuffField, 0, DICT_INDEX)).toBe(true);
+    expect(deleteFlattenedDictEntryAtIndex(reparsed, enumBuffField, 0, DICT_INDEX)).toBe(true);
     expect(reparsed.subResources).toHaveLength(0);
     const outAfterDel = serializeTres(reparsed);
     expect(outAfterDel).toContain(
@@ -342,9 +336,9 @@ script = ExtResource("1_ds")
   });
 });
 
-describe("typedDictOps — flattening gate, uniqueness guards, flat editing, dirty state, clear & clipboard", () => {
-  it("opens flattening strictly for Dictionary[Enum, Simple] and rejects all other dictionaries", () => {
-    const allowed = [
+describe("typedDictOps — unified flattening gate, finite key caps, uniqueness guards, dynamic width tracks & clipboard", () => {
+  it("opens unified entry-by-entry flattening for ALL strongly-typed Dictionary[K, V] and computes finite key caps", () => {
+    const simpleDictNames = [
       "costs",
       "seeded_costs",
       "enum_float",
@@ -354,35 +348,91 @@ describe("typedDictOps — flattening gate, uniqueness guards, flat editing, dir
       "enum_enum",
       "parent_enum_dict",
       "inherited_stats",
-    ];
-    for (const name of allowed) {
-      expect(isFlattenableEnumDictField(getField(name), DICT_INDEX)).toBe(true);
-      expect(isDrawerDictField(getField(name))).toBe(false);
-    }
-
-    const rejected = [
       "str_int",
       "int_str",
       "bool_int",
       "item_key_dict",
       "tex_key_dict",
-      "enum_buff",
-      "str_buff",
-      "enum_arr",
-      "enum_vec3",
-      "untyped_dict",
     ];
-    for (const name of rejected) {
-      expect(isFlattenableEnumDictField(getField(name), DICT_INDEX)).toBe(false);
+    for (const name of simpleDictNames) {
+      expect(isFlattenableDictField(getField(name))).toBe(true);
+      expect(isDrawerDictField(getField(name))).toBe(false);
     }
 
-    // Complex values open in drawer
-    expect(isDrawerDictField(getField("enum_buff"))).toBe(true);
-    expect(isDrawerDictField(getField("str_buff"))).toBe(true);
-    expect(isDrawerDictField(getField("enum_arr"))).toBe(true);
-    expect(isDrawerDictField(getField("enum_vec3"))).toBe(true);
-    expect(isDrawerDictField(getField("str_int"))).toBe(false);
-    expect(isDrawerDictField(getField("item_key_dict"))).toBe(false);
+    const complexDictNames = ["enum_buff", "str_buff", "enum_arr", "enum_vec3"];
+    for (const name of complexDictNames) {
+      expect(isFlattenableDictField(getField(name))).toBe(true);
+      expect(isDrawerDictField(getField(name))).toBe(true);
+    }
+
+    // Untyped Dictionary stays readonly and is NOT flattenable
+    expect(isFlattenableDictField(getField("untyped_dict"))).toBe(false);
+
+    // Finite key space upper bounds: enum -> member count, bool -> 2, unbounded -> null
+    expect(getDictKeyMaxCount(getField("costs"), DICT_INDEX)).toBe(3);
+    expect(getDictKeyMaxCount(getField("enum_tex"), DICT_INDEX)).toBe(3);
+    expect(getDictKeyMaxCount(getField("enum_buff"), DICT_INDEX)).toBe(3);
+    expect(getDictKeyMaxCount(getField("parent_enum_dict"), DICT_INDEX)).toBe(2);
+    expect(getDictKeyMaxCount(getField("inherited_stats"), DICT_INDEX)).toBe(2);
+    expect(getDictKeyMaxCount(getField("bool_int"), DICT_INDEX)).toBe(2);
+    expect(getDictKeyMaxCount(getField("str_int"), DICT_INDEX)).toBeNull();
+    expect(getDictKeyMaxCount(getField("int_str"), DICT_INDEX)).toBeNull();
+    expect(getDictKeyMaxCount(getField("item_key_dict"), DICT_INDEX)).toBeNull();
+    expect(getDictKeyMaxCount(getField("untyped_dict"), DICT_INDEX)).toBeNull();
+  });
+
+  it("allocates dynamic dual-column width tracks by natural field type tiers", () => {
+    expect(getDictColumnWeightTier("bool")).toBe("bool");
+    expect(getDictColumnWeightTier("int")).toBe(1);
+    expect(getDictColumnWeightTier("float")).toBe(1);
+    expect(getDictColumnWeightTier("String")).toBe(2);
+    expect(getDictColumnWeightTier("enum")).toBe(2);
+    expect(getDictColumnWeightTier("Color")).toBe(2);
+    expect(getDictColumnWeightTier("Vector2")).toBe(3);
+    expect(getDictColumnWeightTier("ext_resource")).toBe(3);
+    expect(getDictColumnWeightTier("sub_resource")).toBe(3);
+
+    // bool takes shrink-0 auto width
+    expect(computeDictEntryColumnTracks("bool", "String")).toEqual([
+      "auto",
+      "minmax(0, 1fr)",
+    ]);
+    expect(computeDictEntryColumnTracks("enum", "bool")).toEqual([
+      "minmax(0, 1fr)",
+      "auto",
+    ]);
+    expect(computeDictEntryColumnTracks("bool", "bool")).toEqual([
+      "auto",
+      "auto",
+    ]);
+
+    // Same tier -> balanced 50% / 50%
+    expect(computeDictEntryColumnTracks("int", "int")).toEqual([
+      "minmax(0, 1fr)",
+      "minmax(0, 1fr)",
+    ]);
+    expect(computeDictEntryColumnTracks("enum", "String")).toEqual([
+      "minmax(0, 1fr)",
+      "minmax(0, 1fr)",
+    ]);
+
+    // Narrow + Wide (`int : Vector2`) tightens narrow side (~24%) and gives wide side 76%+
+    expect(computeDictEntryColumnTracks("int", "Vector2")).toEqual([
+      "clamp(34px, 24%, 56px)",
+      "minmax(0, 1fr)",
+    ]);
+
+    // Wide + Narrow (`EquipmentData : int`) tightens narrow value (~26%) and gives resource name 74%+
+    expect(computeDictEntryColumnTracks("sub_resource", "int")).toEqual([
+      "minmax(0, 1fr)",
+      "clamp(34px, 26%, 58px)",
+    ]);
+
+    // Medium + Wide (`UnitRole : Texture2D`) -> 2fr : 3fr
+    expect(computeDictEntryColumnTracks("enum", "ext_resource")).toEqual([
+      "minmax(0, 2fr)",
+      "minmax(0, 3fr)",
+    ]);
   });
 
   it("enforces key uniqueness by resolved res:// path (not local ID) and exhausts enum/bool keys cleanly", () => {
@@ -475,11 +525,9 @@ describe("typedDictOps — flattening gate, uniqueness guards, flat editing, dir
     ).toBe(true);
   });
 
-  it("distinguishes absent keys from explicit 0/false/\"\", tracks per-key dirty state, and deletes keys directly on Delete", () => {
+  it("handles entry-by-entry editing, exhaustion, deletion, dirty state, and whole-dict clear for Dictionary[Enum, Simple]", () => {
     const costsField = getField("costs");
     const seededField = getField("seeded_costs");
-    const boolField = getField("enum_bool");
-    const strField = getField("enum_str");
 
     const baseRaw = `[gd_resource type="Resource" script_class="DictSheet" format=3]
 
@@ -489,16 +537,30 @@ costs = Dictionary[int, int]({0: 10})
     const baseline = parseTres(baseRaw);
     const current = cloneTresDocument(baseline);
 
-    // Key 1 (WOOD) is absent; inserting explicit 0 makes it present and NOT equal to script default (white text!)
-    expect(hasFlattenedDictKey(current, costsField, 1)).toBe(false);
-    setFlattenedDictEntry(current, costsField, 1, { kind: "int", value: 0 }, DICT_INDEX);
-    expect(hasFlattenedDictKey(current, costsField, 1)).toBe(true);
-    expect(getFlattenedDictEntryValue(current, costsField, 1)).toEqual({
-      kind: "int",
-      value: 0,
+    // Appending auto-selects first unused enum keys (1 = WOOD, then 2 = STONE), then stops when exhausted
+    expect(appendFlattenedDictEntry(current, costsField, DICT_INDEX)).toEqual({
+      appended: true,
+      newIndex: 1,
     });
+    expect(appendFlattenedDictEntry(current, costsField, DICT_INDEX)).toEqual({
+      appended: true,
+      newIndex: 2,
+    });
+    expect(appendFlattenedDictEntry(current, costsField, DICT_INDEX)).toEqual({
+      appended: false,
+      newIndex: -1,
+      exhaustedReason: "已包含全部枚举项",
+    });
+
+    expect(getEffectiveDictEntries(current, costsField)).toEqual([
+      { key: { kind: "int", value: 0 }, value: { kind: "int", value: 10 } },
+      { key: { kind: "int", value: 1 }, value: { kind: "int", value: 0 } },
+      { key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } },
+    ]);
+
+    // Duplicate enum key update is rejected
     expect(
-      isFlattenedDictValueEqualToScriptDefault(
+      updateFlattenedDictEntryKey(
         current,
         costsField,
         1,
@@ -507,61 +569,27 @@ costs = Dictionary[int, int]({0: 10})
       )
     ).toBe(false);
 
-    // Script default seeded_costs = { GOLD: 100, WOOD: 50 }: GOLD=100 is gray (true), GOLD=0 is white (false), STONE=0 is white (false)
-    expect(
-      isFlattenedDictValueEqualToScriptDefault(
-        current,
-        seededField,
-        0,
-        { kind: "int", value: 100 },
-        DICT_INDEX
-      )
-    ).toBe(true);
-    expect(
-      isFlattenedDictValueEqualToScriptDefault(
-        current,
-        seededField,
-        0,
-        { kind: "int", value: 0 },
-        DICT_INDEX
-      )
-    ).toBe(false);
-    expect(
-      isFlattenedDictValueEqualToScriptDefault(
-        current,
-        seededField,
-        2,
-        { kind: "int", value: 0 },
-        DICT_INDEX
-      )
-    ).toBe(false);
+    // Per-slot dirty checks: slot 0 clean, slots 1 & 2 newly added (dirty), out-of-bounds slot 3 clean
+    expect(isFlattenedDictSlotDirty(baseline, current, costsField, 0, DICT_INDEX)).toBe(false);
+    expect(isFlattenedDictSlotDirty(baseline, current, costsField, 1, DICT_INDEX)).toBe(true);
+    expect(isFlattenedDictSlotDirty(baseline, current, costsField, 2, DICT_INDEX)).toBe(true);
+    expect(isFlattenedDictSlotDirty(baseline, current, costsField, 3, DICT_INDEX)).toBe(false);
 
-    // Inserting explicit false and "" on blank bool/String flattened dict cells
-    setFlattenedDictEntry(current, boolField, 0, { kind: "bool", value: false }, DICT_INDEX);
-    setFlattenedDictEntry(current, strField, 1, { kind: "string", value: "" }, DICT_INDEX);
-    expect(hasFlattenedDictKey(current, boolField, 0)).toBe(true);
-    expect(hasFlattenedDictKey(current, strField, 1)).toBe(true);
-
-    // Dirty checks: key 0 clean, key 1 added (dirty), key 2 absent in both (clean)
-    expect(isFlattenedDictEntryDirty(baseline, current, costsField, 0, DICT_INDEX)).toBe(false);
-    expect(isFlattenedDictEntryDirty(baseline, current, costsField, 1, DICT_INDEX)).toBe(true);
-    expect(isFlattenedDictEntryDirty(baseline, current, costsField, 2, DICT_INDEX)).toBe(false);
-
-    // Delete on flattened dict child directly REMOVES key 0 -> becomes absent & dirty!
+    // Delete on flattened entry slot directly REMOVES that entry
     const clearRes = executeBatchClear(
       new Map([["res://a.tres", current]]),
       [
         {
           rowResPath: "res://a.tres",
-          field: createDictValueFieldDef(costsField, "GOLD"),
+          field: createDictEntryFieldDef(costsField, 0),
           parentDictField: costsField,
-          dictEnumKey: 0,
+          dictEntryIndex: 0,
         },
         {
           rowResPath: "res://a.tres",
-          field: createDictValueFieldDef(costsField, "STONE"),
+          field: createDictEntryFieldDef(costsField, 5),
           parentDictField: costsField,
-          dictEnumKey: 2,
+          dictEntryIndex: 5,
         },
       ],
       DICT_INDEX
@@ -569,9 +597,10 @@ costs = Dictionary[int, int]({0: 10})
     expect(clearRes.clearedCount).toBe(1);
     expect(clearRes.alreadyClearedCount).toBe(1);
     const afterDel = clearRes.updates[0].nextDoc;
-    expect(hasFlattenedDictKey(afterDel, costsField, 0)).toBe(false);
-    // Deleted existing key is STILL dirty relative to baseline!
-    expect(isFlattenedDictEntryDirty(baseline, afterDel, costsField, 0, DICT_INDEX)).toBe(true);
+    expect(getEffectiveDictEntries(afterDel, costsField)).toEqual([
+      { key: { kind: "int", value: 1 }, value: { kind: "int", value: 0 } },
+      { key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } },
+    ]);
 
     const dirtyFields = computeRowDirtyState(
       baseline,
@@ -584,7 +613,7 @@ costs = Dictionary[int, int]({0: 10})
     expect(
       isGroupDirtyForRow(dirtyFields, {
         parentDictFieldName: "costs",
-        fieldNames: ["GOLD", "WOOD", "STONE"],
+        fieldNames: ["#1", "#2"],
       })
     ).toBe(true);
 
@@ -603,9 +632,9 @@ costs = Dictionary[int, int]({0: 10})
       [
         {
           rowResPath: "res://a.tres",
-          field: createDictValueFieldDef(costsField, "GOLD"),
+          field: createDictEntryFieldDef(costsField, 0),
           parentDictField: costsField,
-          dictEnumKey: 0,
+          dictEntryIndex: 0,
         },
         {
           rowResPath: "res://a.tres",
@@ -617,34 +646,21 @@ costs = Dictionary[int, int]({0: 10})
     expect(conflictRes.clearedCount).toBe(1);
     expect(getEffectiveDictEntries(conflictRes.updates[0].nextDoc, costsField)).toEqual([]);
 
-    // Reset on flattened dict child restores script default entry or removes key
-    const seededModified = parseTres(
-      `[gd_resource type="Resource" script_class="DictSheet" format=3]\n\n[resource]\nseeded_costs = Dictionary[int, int]({0: 999, 2: 77})\n`
-    );
+    // Reset on entry-flattened dictionary slot safely skips (no positional script default)
     const resetRes = executeBatchReset(
-      new Map([["res://sm.tres", seededModified]]),
+      new Map([["res://a.tres", baseline]]),
       [
         {
-          rowResPath: "res://sm.tres",
-          field: createDictValueFieldDef(seededField, "GOLD"),
-          parentDictField: seededField,
-          dictEnumKey: 0,
-        },
-        {
-          rowResPath: "res://sm.tres",
-          field: createDictValueFieldDef(seededField, "STONE"),
-          parentDictField: seededField,
-          dictEnumKey: 2,
+          rowResPath: "res://a.tres",
+          field: createDictEntryFieldDef(costsField, 0),
+          parentDictField: costsField,
+          dictEntryIndex: 0,
         },
       ],
       DICT_INDEX
     );
-    expect(resetRes.resetCount).toBe(2);
-    expect(getFlattenedDictEntryValue(resetRes.updates[0].nextDoc, seededField, 0)).toEqual({
-      kind: "int",
-      value: 100,
-    });
-    expect(hasFlattenedDictKey(resetRes.updates[0].nextDoc, seededField, 2)).toBe(false);
+    expect(resetRes.resetCount).toBe(0);
+    expect(resetRes.skippedCount).toBe(1);
   });
 
   it("deep-clones complex Dictionary[K, SubResource] across docs and validates strict dictionary clipboard compatibility", () => {
@@ -735,11 +751,17 @@ script = ExtResource("1_ds")
       { key: { kind: "int", value: 0 }, value: { kind: "float", value: 7 } },
     ]);
 
-    // Batch paste into flattened Dictionary[Enum, int] blank child inserts key
-    const intEntry = copyCellToClipboard(
+    // Single-entry copy & batch paste into flattened Dictionary[Enum, int] upserts cleanly
+    setPropertyInList(srcDoc.resource.properties, "costs", {
+      kind: "typed_dict",
+      keyType: { kind: "builtin", name: "int" },
+      valueType: { kind: "builtin", name: "int" },
+      entries: [{ key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } }],
+    });
+    const enumEntryClip = copyDictEntryToClipboard(
       srcDoc,
-      createDictValueFieldDef(costsField, "GOLD"),
-      { kind: "int", value: 0 },
+      costsField,
+      0,
       DICT_INDEX
     )!;
     const flatPaste = executeBatchPaste(
@@ -747,50 +769,22 @@ script = ExtResource("1_ds")
       [
         {
           rowResPath: "res://dst.tres",
-          field: createDictValueFieldDef(costsField, "STONE"),
+          field: createDictEntryFieldDef(costsField, 0),
           parentDictField: costsField,
-          dictEnumKey: 2,
-          entry: intEntry,
+          dictEntryIndex: 0,
+          entry: enumEntryClip,
         },
       ],
       DICT_INDEX
     );
     expect(flatPaste.pastedCount).toBe(1);
     expect(
-      getFlattenedDictEntryValue(flatPaste.updates[0].nextDoc, costsField, 2)
-    ).toEqual({ kind: "int", value: 0 });
+      getEffectiveDictEntries(flatPaste.updates[0].nextDoc, costsField)
+    ).toEqual([{ key: { kind: "int", value: 2 }, value: { kind: "int", value: 0 } }]);
   });
 });
 
-describe("Mode B (entry-by-entry) dictionary flattening — routing, editing, GC, dirty state & single-entry clipboard", () => {
-  it("opens flattening for ALL strongly-typed Dictionary[K, V] and routes enum-simple vs entry-by-entry cleanly", () => {
-    // Mode A: Dictionary[Enum, 12 Simple]
-    expect(isFlattenableDictField(getField("costs"))).toBe(true);
-    expect(getDictFlattenMode(getField("costs"), DICT_INDEX)).toBe("enum");
-
-    // Mode B: all other strongly-typed Dictionary[K, V]
-    const entryModeNames = [
-      "str_int",
-      "int_str",
-      "bool_int",
-      "item_key_dict",
-      "tex_key_dict",
-      "enum_buff",
-      "str_buff",
-      "enum_arr",
-      "enum_vec3",
-    ];
-    for (const name of entryModeNames) {
-      const f = getField(name);
-      expect(isFlattenableDictField(f)).toBe(true);
-      expect(getDictFlattenMode(f, DICT_INDEX)).toBe("entry");
-    }
-
-    // Untyped Dictionary remains readonly (not flattenable)
-    expect(isFlattenableDictField(getField("untyped_dict"))).toBe(false);
-    expect(getDictFlattenMode(getField("untyped_dict"), DICT_INDEX)).toBeNull();
-  });
-
+describe("Unified entry-by-entry dictionary flattening — editing, GC, dirty state & single-entry clipboard", () => {
   it("appends non-conflicting entries, rejects duplicate keys, deletes slots with SubResource GC, and computes max length", () => {
     const strIntField = getField("str_int");
     const strBuffField = getField("str_buff");

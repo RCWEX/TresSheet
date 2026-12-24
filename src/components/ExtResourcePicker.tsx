@@ -60,6 +60,10 @@ interface ExtResourcePickerProps {
   onOpenChange?: (open: boolean) => void;
   /** Optional parent popover ID so nested portals inside another popover are not dismissed */
   ownerPopoverId?: string;
+  /** Compact inline mode for dual-column dictionary cells: hides permanent folder icon, integrates thumbnail inside trigger button, and opens picker directly on click (when selected) or double-click */
+  inlineCompact?: boolean;
+  /** Controls inline clear (`×`) button behavior: "always" (default), "hover" (floating overlay on hover), or "hidden" (never shown) */
+  clearButtonMode?: "always" | "hover" | "hidden";
 }
 
 const TEXTURE_EXTS = [".png", ".svg", ".webp", ".jpg", ".jpeg", ".bmp", ".gif"];
@@ -214,6 +218,8 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   autoOpenOnMount = false,
   onOpenChange,
   ownerPopoverId,
+  inlineCompact = false,
+  clearButtonMode = "always",
 }) => {
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
@@ -374,12 +380,13 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   const hCls = controlHeightClass ?? (compact ? "h-6" : "h-7");
 
   const valueTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
+  const useSelectOnlyMode = selectOnlyOnClick && !inlineCompact;
 
   return (
     <div
       ref={triggerRef}
       onClick={
-        selectOnlyOnClick
+        useSelectOnlyMode
           ? (e) => {
               e.stopPropagation();
               if (e.shiftKey || e.ctrlKey || e.metaKey) return;
@@ -394,7 +401,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           : undefined
       }
       onDoubleClick={
-        selectOnlyOnClick
+        useSelectOnlyMode
           ? (e) => {
               e.stopPropagation();
               if (e.shiftKey || e.ctrlKey || e.metaKey) return;
@@ -403,21 +410,23 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
             }
           : undefined
       }
-      className="relative flex items-center w-full min-w-0 gap-1"
+      className={`group/picker relative flex items-center w-full min-w-0 ${
+        inlineCompact ? "gap-0.5" : "gap-1"
+      }`}
     >
-      {/* Real Thumbnail with Hover Preview (click lightbox disabled in grid select-only mode so single click selects cell) */}
-      {isTexture && currentPath && (
+      {/* Real Thumbnail with Hover Preview (in inlineCompact mode, thumbnail sits inside trigger button) */}
+      {!inlineCompact && isTexture && currentPath && (
         <ProjectImageThumb
           projectRoot={projectRoot}
           resPath={currentPath}
           size={compact ? 20 : 22}
           lazy={false}
           enablePreview={true}
-          enableClickLightbox={!selectOnlyOnClick}
+          enableClickLightbox={!useSelectOnlyMode}
         />
       )}
 
-      {selectOnlyOnClick ? (
+      {useSelectOnlyMode ? (
         <div
           data-tooltip={currentPath || undefined}
           className={`flex items-center justify-start gap-1.5 flex-1 min-w-0 text-left rounded border ${fontCls} select-none cursor-default transition-all ${hCls} ${
@@ -472,17 +481,30 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
             setOpen((v) => !v);
           }}
           data-tooltip={currentPath || undefined}
-          className={`flex items-center justify-start gap-1.5 flex-1 min-w-0 text-left rounded border ${fontCls} transition-all ${hCls} ${
-            compact ? "px-1.5" : "px-2"
-          } ${
+          className={`flex items-center justify-start ${
+            inlineCompact ? "gap-1 px-1" : compact ? "gap-1.5 px-1.5" : "gap-1.5 px-2"
+          } flex-1 min-w-0 text-left rounded border ${fontCls} transition-all cursor-pointer ${hCls} ${
             currentPath
               ? `bg-[#2a2a2f] border-[#383840] ${valueTextCls} hover:border-[#4b4b56]`
+              : inlineCompact
+              ? "bg-[#212127] border-dashed border-[#34343e] text-[#71717a] hover:bg-[#282830] hover:border-[#4b4b58] hover:text-[#d4d4d8]"
               : compact
               ? "bg-transparent border-transparent text-[#71717a] opacity-0 group-hover/cell:opacity-100 focus:opacity-100 hover:bg-[#26262c] hover:border-[#34343c]"
               : "bg-[#2a2a2f] border-[#36363e] text-[#71717a] hover:border-[#4b4b56]"
           }`}
         >
+          {inlineCompact && isTexture && currentPath && (
+            <ProjectImageThumb
+              projectRoot={projectRoot}
+              resPath={currentPath}
+              size={16}
+              lazy={false}
+              enablePreview={true}
+              enableClickLightbox={false}
+            />
+          )}
           {!currentPath &&
+            !inlineCompact &&
             (isTexture ? (
               <FileImage className="w-3.5 h-3.5 shrink-0 text-[#71717a]" />
             ) : (
@@ -492,16 +514,16 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
             !isTexture &&
             (leadingIndicator === "dot" ? (
               <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
-            ) : (
+            ) : !inlineCompact ? (
               <FileCode2 className="w-3.5 h-3.5 shrink-0 text-[#8a8a96]" />
-            ))}
+            ) : null)}
           <span className="truncate flex-1 min-w-0 text-left">
-            {fileName || placeholder}
+            {fileName || placeholder || (inlineCompact ? "选择…" : "")}
           </span>
         </button>
       )}
 
-      {selectOnlyOnClick && (
+      {useSelectOnlyMode && (
         <button
           type="button"
           tabIndex={-1}
@@ -529,7 +551,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
         </button>
       )}
 
-      {currentPath && (
+      {currentPath && clearButtonMode === "always" && (
         <button
           type="button"
           tabIndex={-1}
@@ -545,6 +567,27 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] shrink-0"
         >
           <X className="w-3 h-3" />
+        </button>
+      )}
+
+      {currentPath && clearButtonMode === "hover" && (
+        <button
+          type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
+          data-tooltip="清空"
+          aria-label="清空"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.blur();
+            onTriggerClick?.();
+            onSelect(null);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute right-0.5 top-1/2 -translate-y-1/2 z-[2] p-0.5 rounded bg-[#2a2a2f]/95 text-[#8a8a96] hover:text-[#f4f4f5] hover:bg-[#363640] shadow-sm opacity-0 pointer-events-none group-hover/picker:opacity-100 group-hover/picker:pointer-events-auto focus:opacity-100 focus:pointer-events-auto transition-opacity cursor-pointer"
+        >
+          <X className="w-2.5 h-2.5" />
         </button>
       )}
 
@@ -634,7 +677,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
               </div>
             ) : (
               <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-1 flex flex-col bg-[#1e1e21]">
-                {currentPath && (
+                {currentPath && clearButtonMode !== "hidden" && (
                   <button
                     type="button"
                     onClick={() => {

@@ -12,11 +12,14 @@ import {
 import { formatTresValue } from "../godot/tresSerializer";
 import {
   buildTypedDictValue,
+  createSubResourceForClass,
   ensureExtResource,
+  getSubResourceClassChoices,
   inferExtResourceType,
 } from "../godot/subResourceOps";
 import { isFlattenableSimpleArrayField } from "../godot/flattenedArrayOps";
 import {
+  computeDictEntryColumnTracks,
   createDictValueFieldDef,
   generateNextUniqueDictKey,
   getDictEntryDefaultValue,
@@ -297,6 +300,40 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
       { kind: "bool", value: !curBool },
       doc
     );
+    if (compact) {
+      return (
+        <div
+          data-tooltip={
+            otherUsed
+              ? `${curBool ? "true" : "false"}（另一布尔值已存在）`
+              : `${curBool ? "true" : "false"}（点击切换）`
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCell?.();
+          }}
+          className={`inline-flex items-center justify-center shrink-0 px-0.5 ${hCls}`}
+        >
+          <input
+            type="checkbox"
+            data-bool-checkbox="true"
+            tabIndex={-1}
+            checked={curBool}
+            disabled={otherUsed}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              onSelectCell?.();
+              if (otherUsed) return;
+              onCommitKey({ kind: "bool", value: e.target.checked });
+              e.currentTarget.blur();
+            }}
+            className={`w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] accent-[#5c85d6] shrink-0 ${
+              otherUsed ? "opacity-55 cursor-not-allowed" : "cursor-pointer"
+            }`}
+          />
+        </div>
+      );
+    }
     return (
       <button
         type="button"
@@ -309,18 +346,14 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
           if (otherUsed) return;
           onCommitKey({ kind: "bool", value: !curBool });
         }}
-        className={`w-full ${hCls} ${
-          compact ? "px-1.5" : "px-2"
-        } rounded border ${fCls} font-mono text-left flex items-center justify-between transition-colors ${
+        className={`w-full ${hCls} px-2 rounded border ${fCls} font-mono text-left flex items-center justify-between transition-colors ${
           otherUsed
             ? "bg-[#232328] border-[#303038] text-[#8a8a96] cursor-not-allowed"
             : "bg-[#2a2a2f] border-[#36363e] hover:border-[#4b4b56] text-[#e4e4e7] cursor-pointer"
         }`}
       >
         <span className="truncate">{curBool ? "true" : "false"}</span>
-        {otherUsed && !compact && (
-          <span className="text-[10px] text-[#63636e]">唯一</span>
-        )}
+        {otherUsed && <span className="text-[10px] text-[#63636e]">唯一</span>}
       </button>
     );
   }
@@ -584,10 +617,12 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             currentPath={curPath}
             index={index}
             compact={compact}
+            inlineCompact={compact}
+            clearButtonMode={compact ? "hidden" : "always"}
             controlHeightClass={hCls}
             fontCls={fCls}
             ownerPopoverId={ownerPopoverId}
-            selectOnlyOnClick={deferFocusUntilSelected}
+            deferOpenUntilSelected={deferFocusUntilSelected}
             onTriggerClick={onSelectCell}
             onSelect={(resPath) => {
               const candidate: TresValue = {
@@ -650,6 +685,8 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             resourceType={field.keyResourceType}
             index={index}
             compact={compact}
+            inlineCompact={compact}
+            clearButtonMode={compact ? "hidden" : "always"}
             controlHeightClass={hCls}
             fontCls={fCls}
             placeholder={
@@ -659,7 +696,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
             }
             leadingIndicator={keyKind === "sub_resource" ? "dot" : "icon"}
             ownerPopoverId={ownerPopoverId}
-            selectOnlyOnClick={deferFocusUntilSelected}
+            deferOpenUntilSelected={deferFocusUntilSelected}
             onTriggerClick={onSelectCell}
             onSelect={(resPath) => {
               if (!resPath) {
@@ -1749,7 +1786,8 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
     focusElementCleanly(focusables[0], false);
   }, [entry, editRequest]);
 
-  // 1. Appendable blank slot (`slotIndex === entries.length`): lightweight `+` on hover or single-selected
+  // 1. Appendable blank slot (`slotIndex === entries.length`): lightweight `+` on hover or single-selected.
+  //    For finite key spaces (Enum / bool), hide `+` completely once all keys are exhausted.
   if (isAppendSlot) {
     const nextCandidate = generateNextUniqueDictKey(
       parentDictField,
@@ -1758,6 +1796,12 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
       index
     );
     const canAdd = nextCandidate.key !== null;
+    const isFiniteKeyExhausted =
+      !canAdd &&
+      (parentDictField.keyKind === "enum" || parentDictField.keyKind === "bool");
+    if (isFiniteKeyExhausted) {
+      return <div className={controlH} />;
+    }
     return (
       <div
         className={`w-full ${controlH} flex items-center justify-center`}
@@ -1801,7 +1845,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
     return <div className={controlH} />;
   }
 
-  // 3. Populated entry slot (`slotIndex < entries.length`): `[Key Control] : [Value Control]` (~40% / 60%)
+  // 3. Populated entry slot (`slotIndex < entries.length`): dynamic type-weighted `[Key Control] : [Value Control]`
   const valueField = createDictValueFieldDef(
     parentDictField,
     `${parentDictField.name}#${slotIndex + 1}`
@@ -1810,6 +1854,10 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
   const isSimpleNestedArray =
     parentDictField.valueKind === "array" &&
     isFlattenableSimpleArrayField(valueField);
+  const [keyTrack, valueTrack] = computeDictEntryColumnTracks(
+    parentDictField.keyKind,
+    parentDictField.valueKind
+  );
 
   const focusValueFirst = () => {
     const focusables = getFocusableElements(valContainerRef.current);
@@ -1826,6 +1874,7 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
     const vk = parentDictField.valueKind;
 
     if (vk === "sub_resource") {
+      // Inline SubResource (purple dot) -> compact button opening single-entry drawer
       if (entryVal.kind === "sub_resource") {
         const sub = doc.subResources.find((s) => s.id === entryVal.id);
         const info = sub
@@ -1842,10 +1891,9 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
             }
             onClick={(e) => {
               e.stopPropagation();
-              onSelectCell();
               onOpenEntryDrawer();
             }}
-            className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} text-[#e4e4e7] flex items-center gap-1.5 text-left transition-colors cursor-pointer`}
+            className={`w-full min-w-0 ${controlH} px-1 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} text-[#e4e4e7] flex items-center gap-1 text-left transition-colors cursor-pointer`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-[#9a86c8] shrink-0" />
             <span className="truncate flex-1 min-w-0">{shortCls}</span>
@@ -1854,43 +1902,70 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
         );
       }
 
+      // null or external .tres ExtResource (green dot) -> direct strictly-filtered inline ExtResourcePicker
+      let curPath = "";
+      let missingExtPlaceholder = "";
       if (entryVal.kind === "ext_resource") {
         const ext = doc.extResources.find((e) => e.id === entryVal.id);
-        const fileName = ext
-          ? ext.path.split("/").pop() || ext.path
-          : `Ext(${entryVal.id})`;
-        return (
-          <button
-            type="button"
-            data-tooltip={`${ext?.path ?? fileName}\n点击在右侧抽屉编辑`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectCell();
-              onOpenEntryDrawer();
-            }}
-            className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#24242b] hover:bg-[#2c2c35] border border-[#34343e] hover:border-[#4a4a58] ${CELL_CHIP_FONT_CLS} text-[#d4d4d8] flex items-center gap-1.5 text-left transition-colors cursor-pointer`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-[#6ba587] shrink-0" />
-            <span className="truncate flex-1 min-w-0">{fileName}</span>
-            <ChevronRight className="w-3 h-3 text-[#71717a] shrink-0" />
-          </button>
-        );
+        if (ext) {
+          curPath = ext.path;
+        } else {
+          missingExtPlaceholder = `Ext(${entryVal.id})`;
+        }
       }
+      const subChoices = getSubResourceClassChoices(
+        parentDictField.valueResourceType,
+        index
+      );
 
       return (
-        <button
-          type="button"
-          data-tooltip="点击在右侧抽屉新建或选择资源"
-          onClick={(e) => {
-            e.stopPropagation();
-            onSelectCell();
+        <ExtResourcePicker
+          projectRoot={projectRoot}
+          currentPath={curPath}
+          resourceType={parentDictField.valueResourceType}
+          index={index}
+          compact
+          inlineCompact
+          clearButtonMode="hover"
+          controlHeightClass={controlH}
+          fontCls={fontCls}
+          placeholder={
+            missingExtPlaceholder ||
+            `${parentDictField.valueResourceType ?? "资源"}…`
+          }
+          leadingIndicator="dot"
+          inlineSubResourceChoices={subChoices}
+          deferOpenUntilSelected={compositeDefer}
+          isSelected={isSelected}
+          onTriggerClick={onSelectCell}
+          onCreateSubResource={(className) => {
+            onCommitValue((draftDoc) => {
+              const created = createSubResourceForClass(
+                draftDoc,
+                className,
+                index
+              );
+              return { kind: "sub_resource", id: created.id };
+            });
             onOpenEntryDrawer();
           }}
-          className={`w-full min-w-0 ${controlH} px-1.5 rounded bg-[#212127] hover:bg-[#2a2a33] border border-dashed border-[#363642] hover:border-[#525264] ${CELL_CHIP_FONT_CLS} text-[#71717a] hover:text-[#d4d4d8] flex items-center justify-between gap-1 text-left transition-colors cursor-pointer`}
-        >
-          <span className="truncate font-mono">null</span>
-          <Plus className="w-3 h-3 shrink-0" />
-        </button>
+          onSelect={(resPath) => {
+            if (!resPath) {
+              onCommitValue({ kind: "null" });
+              return;
+            }
+            const resType = inferExtResourceType(resPath, "Resource");
+            onCommitValue((draftDoc) => {
+              const extId = ensureExtResource(
+                draftDoc,
+                resPath,
+                resType,
+                index
+              );
+              return { kind: "ext_resource", id: extId };
+            });
+          }}
+        />
       );
     }
 
@@ -1983,12 +2058,17 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
 
   return (
     <div
-      className="grid grid-cols-[minmax(0,2fr)_auto_minmax(0,3fr)] items-center gap-1 w-full min-w-0"
+      style={{ gridTemplateColumns: `${keyTrack} auto ${valueTrack}` }}
+      className="grid items-center gap-0.5 w-full min-w-0"
     >
-      {/* Left 40%: Key Control */}
+      {/* Left: Key Control */}
       <div
         ref={keyContainerRef}
-        className="min-w-0 w-full"
+        className={
+          parentDictField.keyKind === "bool"
+            ? "shrink-0 flex items-center"
+            : "min-w-0 w-full"
+        }
         onKeyDownCapture={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Tab") {
@@ -2046,14 +2126,18 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
       </div>
 
       {/* Middle Separator */}
-      <span className="text-[#63636e] font-mono text-[0.9em] shrink-0 select-none">
+      <span className="text-[#63636e] font-mono text-[0.85em] leading-none shrink-0 select-none">
         :
       </span>
 
-      {/* Right 60%: Value Control */}
+      {/* Right: Value Control */}
       <div
         ref={valContainerRef}
-        className="min-w-0 w-full"
+        className={
+          parentDictField.valueKind === "bool"
+            ? "shrink-0 flex items-center"
+            : "min-w-0 w-full"
+        }
         onKeyDownCapture={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Tab") {
@@ -2094,7 +2178,34 @@ export const FlattenedDictEntryCell: React.FC<FlattenedDictEntryCellProps> = ({
           }
         }}
       >
-        {isSimpleVal ? (
+        {parentDictField.valueKind === "bool" ? (
+          <div
+            data-tooltip={
+              entry.value.kind === "bool" && entry.value.value
+                ? "true"
+                : "false"
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCell();
+            }}
+            className={`inline-flex items-center justify-center shrink-0 px-0.5 ${controlH}`}
+          >
+            <input
+              type="checkbox"
+              data-bool-checkbox="true"
+              tabIndex={-1}
+              checked={entry.value.kind === "bool" ? entry.value.value : false}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => {
+                onSelectCell();
+                onCommitValue({ kind: "bool", value: e.target.checked });
+                e.currentTarget.blur();
+              }}
+              className="w-3.5 h-3.5 rounded border-[#45454f] bg-[#2a2a2f] cursor-pointer accent-[#5c85d6] shrink-0"
+            />
+          </div>
+        ) : isSimpleVal ? (
           <CellEditor
             projectRoot={projectRoot}
             field={valueField}

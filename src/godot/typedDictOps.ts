@@ -17,7 +17,6 @@ import {
  * Single-cell editable value kinds for strongly-typed `Dictionary[K, V]`:
  * - Uses compact anchored popover editor when `valueKind` is in this set.
  * - Uses right drawer (`SubResourceDrawer`) for complex value kinds (`sub_resource`, `array`, `dictionary`, `readonly`).
- * - Eligible for conditional enum-key flattening strictly when `keyKind === "enum"` AND `valueKind` is in this set.
  */
 export const SIMPLE_DICT_VALUE_KINDS: ReadonlySet<GdFieldKind> =
   FLATTENABLE_ARRAY_ELEMENT_KINDS;
@@ -64,21 +63,101 @@ export function isFlattenableDictField(field: GdFieldDef): boolean {
   return field.kind === "dictionary";
 }
 
-export type DictFlattenMode = "enum" | "entry" | null;
-
 /**
- * Routes a `Dictionary[K, V]` field to either:
- * - `"enum"`: Enum-key aligned flattening (`Dictionary[Enum, 12 Simple]`)
- * - `"entry"`: Entry-by-entry slot flattening (all other `Dictionary[K, V]`)
- * - `null`: Not a strongly-typed dictionary
+ * Returns the finite maximum entry count for dictionaries with a bounded key space
+ * (`enum` -> enum member count, `bool` -> 2), or `null` for unbounded key types.
  */
-export function getDictFlattenMode(
+export function getDictKeyMaxCount(
   field: GdFieldDef,
   index?: GdProjectIndex | null
-): DictFlattenMode {
+): number | null {
   if (field.kind !== "dictionary") return null;
-  if (isFlattenableEnumDictField(field, index)) return "enum";
-  return "entry";
+  if (field.keyKind === "bool") return 2;
+  if (field.keyKind === "enum") {
+    if (!field.keyEnumRef || !index?.enums[field.keyEnumRef]) return null;
+    return index.enums[field.keyEnumRef].values.length;
+  }
+  return null;
+}
+
+export type DictColumnWeightTier = "bool" | 1 | 2 | 3;
+
+/**
+ * Classifies a dictionary key or value field kind into its natural dual-column width tier:
+ * - `"bool"`: ultra-narrow fixed checkbox width (`auto` / `shrink-0`)
+ * - `1` (narrow): `int`, `float`
+ * - `2` (medium): `String`, `StringName`, `enum`, `flags`, `Color` (and default fallback)
+ * - `3` (wide): `ext_resource`, `sub_resource`, `file`, `Vector2`, `Vector2i`, `array`, `dictionary`
+ */
+export function getDictColumnWeightTier(
+  kind: GdFieldKind | undefined
+): DictColumnWeightTier {
+  switch (kind) {
+    case "bool":
+      return "bool";
+    case "int":
+    case "float":
+      return 1;
+    case "ext_resource":
+    case "sub_resource":
+    case "file":
+    case "Vector2":
+    case "Vector2i":
+    case "array":
+    case "dictionary":
+      return 3;
+    case "String":
+    case "StringName":
+    case "enum":
+    case "flags":
+    case "Color":
+    default:
+      return 2;
+  }
+}
+
+/**
+ * Computes responsive CSS Grid `[keyTrack, valueTrack]` definitions for an entry-flattened
+ * `[Key Control] : [Value Control]` cell based on each side's natural field type weight.
+ */
+export function computeDictEntryColumnTracks(
+  keyKind: GdFieldKind | undefined,
+  valueKind: GdFieldKind | undefined
+): [string, string] {
+  const kTier = getDictColumnWeightTier(keyKind);
+  const vTier = getDictColumnWeightTier(valueKind);
+
+  if (kTier === "bool" && vTier === "bool") {
+    return ["auto", "auto"];
+  }
+  if (kTier === "bool") {
+    return ["auto", "minmax(0, 1fr)"];
+  }
+  if (vTier === "bool") {
+    return ["minmax(0, 1fr)", "auto"];
+  }
+
+  if (kTier === vTier) {
+    return ["minmax(0, 1fr)", "minmax(0, 1fr)"];
+  }
+
+  if (kTier === 1 && vTier === 3) {
+    return ["clamp(34px, 24%, 56px)", "minmax(0, 1fr)"];
+  }
+  if (kTier === 3 && vTier === 1) {
+    return ["minmax(0, 1fr)", "clamp(34px, 26%, 58px)"];
+  }
+  if (kTier === 1 && vTier === 2) {
+    return ["clamp(36px, 30%, 64px)", "minmax(0, 1fr)"];
+  }
+  if (kTier === 2 && vTier === 1) {
+    return ["minmax(0, 1fr)", "clamp(36px, 30%, 64px)"];
+  }
+  if (kTier === 2 && vTier === 3) {
+    return ["minmax(0, 2fr)", "minmax(0, 3fr)"];
+  }
+  // kTier === 3 && vTier === 2
+  return ["minmax(0, 3fr)", "minmax(0, 2fr)"];
 }
 
 /**
@@ -98,7 +177,7 @@ export function computeFlattenedDictMaxLength(
 
 /**
  * Synthesizes a `GdFieldDef` representing a 0-based entry slot (`#1`, `#2`, ...)
- * in Mode B (entry-by-entry) flattened dictionaries.
+ * in flattened `Dictionary[K, V]` rows/columns.
  */
 export function createDictEntryFieldDef(
   dictField: GdFieldDef,
@@ -120,22 +199,6 @@ export function createDictEntryFieldDef(
     valueElementRawType: dictField.valueElementRawType,
     definedIn: dictField.definedIn,
   };
-}
-
-/**
- * Strictly returns true ONLY when `field` is `Dictionary[Enum, Simple]` where:
- * - `field.kind === "dictionary"`
- * - `field.keyKind === "enum"` and its enum definition has at least 1 member
- * - `field.valueKind` is one of the 12 single-cell editable simple types
- */
-export function isFlattenableEnumDictField(
-  field: GdFieldDef,
-  index?: GdProjectIndex | null
-): boolean {
-  if (field.kind !== "dictionary") return false;
-  if (field.keyKind !== "enum") return false;
-  if (!isSimpleDictValueKind(field.valueKind)) return false;
-  return getDictKeyEnumOptions(field, index).length > 0;
 }
 
 /**
@@ -171,7 +234,7 @@ export function createDictKeyFieldDef(dictField: GdFieldDef): GdFieldDef {
 
 /**
  * Synthesizes a `GdFieldDef` representing the Value control of `dictField`
- * (used both inside the dictionary editor and for flattened `Dictionary[Enum, Simple]` child rows).
+ * (used inside the dictionary editor, flattened entry cells, and single-entry drawer).
  */
 export function createDictValueFieldDef(
   dictField: GdFieldDef,
@@ -502,145 +565,6 @@ export function generateNextUniqueDictKey(
     default:
       return { key: null, exhaustedReason: "该键类型暂不支持自动生成" };
   }
-}
-
-/**
- * Returns true if `doc`'s effective dictionary for `parentDictField` contains `enumKeyInt`.
- */
-export function hasFlattenedDictKey(
-  doc: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number
-): boolean {
-  const entries = getEffectiveDictEntries(doc, parentDictField);
-  return entries.some(
-    (e) =>
-      (e.key.kind === "int" || e.key.kind === "float") &&
-      Math.trunc(e.key.value) === enumKeyInt
-  );
-}
-
-/**
- * Returns the value associated with `enumKeyInt` in `doc`'s effective dictionary,
- * or `undefined` when the key does not exist in the dictionary.
- */
-export function getFlattenedDictEntryValue(
-  doc: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number
-): TresValue | undefined {
-  const entries = getEffectiveDictEntries(doc, parentDictField);
-  const hit = entries.find(
-    (e) =>
-      (e.key.kind === "int" || e.key.kind === "float") &&
-      Math.trunc(e.key.value) === enumKeyInt
-  );
-  return hit?.value;
-}
-
-/**
- * Returns the script-declared default value for `enumKeyInt` ONLY if the field's script
- * default dictionary explicitly contains `enumKeyInt`; otherwise returns `undefined`.
- */
-export function getFlattenedDictScriptDefaultEntryValue(
-  parentDictField: GdFieldDef,
-  enumKeyInt: number
-): TresValue | undefined {
-  const def = parentDictField.defaultValue;
-  if (!def || (def.kind !== "dict" && def.kind !== "typed_dict")) {
-    return undefined;
-  }
-  const hit = def.entries.find(
-    (e) =>
-      (e.key.kind === "int" || e.key.kind === "float") &&
-      Math.trunc(e.key.value) === enumKeyInt
-  );
-  return hit?.value;
-}
-
-/**
- * Inserts or updates `enumKeyInt -> nextVal` in `parentDictField` of a mutable `draft` document.
- * When inserting a new key, maintains key enum declaration order when possible.
- */
-export function setFlattenedDictEntry(
-  draft: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number,
-  nextVal: TresValue,
-  index?: GdProjectIndex | null
-): void {
-  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
-    key: structuredClone(e.key),
-    value: structuredClone(e.value),
-  }));
-  const existingIdx = curEntries.findIndex(
-    (e) =>
-      (e.key.kind === "int" || e.key.kind === "float") &&
-      Math.trunc(e.key.value) === enumKeyInt
-  );
-  if (existingIdx !== -1) {
-    curEntries[existingIdx].value = nextVal;
-  } else {
-    const newEntry = {
-      key: { kind: "int" as const, value: enumKeyInt },
-      value: nextVal,
-    };
-    const opts = getDictKeyEnumOptions(parentDictField, index);
-    const orderByVal = new Map(opts.map((o, i) => [o.value, i]));
-    const targetOrder = orderByVal.get(enumKeyInt);
-    if (targetOrder !== undefined) {
-      const insertAt = curEntries.findIndex((e) => {
-        if (e.key.kind !== "int" && e.key.kind !== "float") return false;
-        const ord = orderByVal.get(Math.trunc(e.key.value));
-        return ord !== undefined && ord > targetOrder;
-      });
-      if (insertAt !== -1) {
-        curEntries.splice(insertAt, 0, newEntry);
-      } else {
-        curEntries.push(newEntry);
-      }
-    } else {
-      curEntries.push(newEntry);
-    }
-  }
-
-  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
-  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
-}
-
-/**
- * Deletes `enumKeyInt` from `parentDictField` in a mutable `draft` document.
- * Runs orphan `SubResource` GC if the removed entry referenced any sub-resource.
- * Returns `true` if the key existed and was removed, `false` otherwise.
- */
-export function deleteFlattenedDictEntry(
-  draft: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number,
-  index?: GdProjectIndex | null
-): boolean {
-  const curEntries = getEffectiveDictEntries(draft, parentDictField).map((e) => ({
-    key: structuredClone(e.key),
-    value: structuredClone(e.value),
-  }));
-  const existingIdx = curEntries.findIndex(
-    (e) =>
-      (e.key.kind === "int" || e.key.kind === "float") &&
-      Math.trunc(e.key.value) === enumKeyInt
-  );
-  if (existingIdx === -1) return false;
-
-  const [removed] = curEntries.splice(existingIdx, 1);
-  const typedVal = buildTypedDictValue(draft, parentDictField, curEntries, index);
-  setPropertyInList(draft.resource.properties, parentDictField.name, typedVal);
-
-  const removedRefs = new Set<string>();
-  collectSubResourceRefsInValue(removed.key, removedRefs);
-  collectSubResourceRefsInValue(removed.value, removedRefs);
-  if (removedRefs.size > 0) {
-    draft.subResources = gcAndTopoSortSubResources(draft);
-  }
-  return true;
 }
 
 function gcDictRemovedValuesIfNeeded(

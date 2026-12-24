@@ -13,13 +13,8 @@ import {
   getEffectiveArrayItems,
 } from "./flattenedArrayOps";
 import {
-  deleteFlattenedDictEntry,
   deleteFlattenedDictEntryAtIndex,
   getEffectiveDictEntries,
-  getFlattenedDictEntryValue,
-  getFlattenedDictScriptDefaultEntryValue,
-  hasFlattenedDictKey,
-  setFlattenedDictEntry,
 } from "./typedDictOps";
 import {
   collectSubResourceRefsInValue,
@@ -106,7 +101,6 @@ export interface BatchResetTargetCell {
   parentArrayField?: GdFieldDef;
   arrayIndex?: number;
   parentDictField?: GdFieldDef;
-  dictEnumKey?: number;
   dictEntryIndex?: number;
 }
 
@@ -245,62 +239,7 @@ export function executeBatchReset(
       continue;
     }
 
-    // Flattened Dictionary[Enum, Simple] key cell: restore script-declared key default or delete key
-    if (target.parentDictField && target.dictEnumKey !== undefined) {
-      const enumKey = target.dictEnumKey;
-      const scriptDefVal = getFlattenedDictScriptDefaultEntryValue(
-        target.parentDictField,
-        enumKey
-      );
-      const hasCur = hasFlattenedDictKey(
-        probeDoc,
-        target.parentDictField,
-        enumKey
-      );
-      const curVal = getFlattenedDictEntryValue(
-        probeDoc,
-        target.parentDictField,
-        enumKey
-      );
-
-      if (scriptDefVal === undefined) {
-        if (!hasCur) {
-          alreadyDefaultCount++;
-          continue;
-        }
-        const draft = existingDraft ?? cloneTresDocument(baseDoc);
-        if (!existingDraft) workingDrafts.set(target.rowResPath, draft);
-        deleteFlattenedDictEntry(draft, target.parentDictField, enumKey, index);
-      } else {
-        if (
-          hasCur &&
-          tresValuesDeepEqual(curVal, probeDoc, scriptDefVal, probeDoc, index)
-        ) {
-          alreadyDefaultCount++;
-          continue;
-        }
-        const draft = existingDraft ?? cloneTresDocument(baseDoc);
-        if (!existingDraft) workingDrafts.set(target.rowResPath, draft);
-        setFlattenedDictEntry(
-          draft,
-          target.parentDictField,
-          enumKey,
-          structuredClone(scriptDefVal),
-          index
-        );
-      }
-
-      resetCount++;
-      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
-      if (!dirtySet) {
-        dirtySet = new Set<string>();
-        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
-      }
-      dirtySet.add(target.parentDictField.name);
-      continue;
-    }
-
-    // Flattened Mode B (entry-by-entry) Dictionary slot has no fixed positional script default
+    // Flattened entry-by-entry Dictionary slot has no fixed positional script default
     if (target.parentDictField && target.dictEntryIndex !== undefined) {
       skippedCount++;
       continue;
@@ -664,40 +603,7 @@ export function executeBatchClear(
       continue;
     }
 
-    // Flattened Dictionary[Enum, Simple] key slot: Delete / Ctrl+X directly REMOVES the key
-    if (target.parentDictField && target.dictEnumKey !== undefined) {
-      const enumKey = target.dictEnumKey;
-      if (!hasFlattenedDictKey(probeDoc, target.parentDictField, enumKey)) {
-        alreadyClearedCount++;
-        continue;
-      }
-
-      const draft = existingDraft ?? cloneTresDocument(baseDoc);
-      if (!existingDraft) {
-        workingDrafts.set(target.rowResPath, draft);
-      }
-      const removed = deleteFlattenedDictEntry(
-        draft,
-        target.parentDictField,
-        enumKey,
-        index
-      );
-      if (!removed) {
-        alreadyClearedCount++;
-        continue;
-      }
-
-      clearedCount++;
-      let dirtySet = dirtyFieldsByRow.get(target.rowResPath);
-      if (!dirtySet) {
-        dirtySet = new Set<string>();
-        dirtyFieldsByRow.set(target.rowResPath, dirtySet);
-      }
-      dirtySet.add(target.parentDictField.name);
-      continue;
-    }
-
-    // Flattened Mode B (entry-by-entry) Dictionary slot: Delete / Ctrl+X directly deletes the entry + GCs SubResources
+    // Flattened entry-by-entry Dictionary slot: Delete / Ctrl+X directly deletes the entry + GCs SubResources
     if (target.parentDictField && target.dictEntryIndex !== undefined) {
       const entryIdx = target.dictEntryIndex;
       const curEntries = getEffectiveDictEntries(

@@ -13,9 +13,6 @@ import { getEffectiveArrayItems } from "./flattenedArrayOps";
 import {
   areDictKeysEqual,
   getEffectiveDictEntries,
-  getFlattenedDictEntryValue,
-  getFlattenedDictScriptDefaultEntryValue,
-  hasFlattenedDictKey,
 } from "./typedDictOps";
 
 function numsEqual(a: number, b: number): boolean {
@@ -569,61 +566,7 @@ export function isFlattenedArrayElementDirty(
 }
 
 /**
- * Checks whether an existing flattened `Dictionary[Enum, Simple]` cell value should render
- * muted gray (ONLY when the script's default dictionary ALSO contains `enumKeyInt` with an equal value).
- * When the script default dictionary does not contain `enumKeyInt`, explicit values such as `0`,
- * `false`, or `""` render bright white so they are immediately distinguishable from absent keys.
- */
-export function isFlattenedDictValueEqualToScriptDefault(
-  doc: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number,
-  currentValue: TresValue | undefined,
-  index?: GdProjectIndex | null
-): boolean {
-  if (currentValue === undefined) return true;
-  const scriptDefVal = getFlattenedDictScriptDefaultEntryValue(
-    parentDictField,
-    enumKeyInt
-  );
-  if (scriptDefVal === undefined) return false;
-  return tresValuesDeepEqual(currentValue, doc, scriptDefVal, doc, index);
-}
-
-/**
- * Checks whether a single flattened `Dictionary[Enum, Simple]` key cell (`enumKeyInt`) is dirty
- * relative to `baselineDoc`:
- * - Key added (absent in baseline, present in current) -> `true`.
- * - Key deleted (present in baseline, absent in current) -> `true`.
- * - Key absent in both -> `false`.
- * - Key present in both -> deep semantic inequality check on value.
- */
-export function isFlattenedDictEntryDirty(
-  baselineDoc: TresDocument,
-  currentDoc: TresDocument,
-  parentDictField: GdFieldDef,
-  enumKeyInt: number,
-  index?: GdProjectIndex | null
-): boolean {
-  const inBase = hasFlattenedDictKey(baselineDoc, parentDictField, enumKeyInt);
-  const inCurr = hasFlattenedDictKey(currentDoc, parentDictField, enumKeyInt);
-  if (!inBase && !inCurr) return false;
-  if (inBase !== inCurr) return true;
-  const baseVal = getFlattenedDictEntryValue(
-    baselineDoc,
-    parentDictField,
-    enumKeyInt
-  );
-  const currVal = getFlattenedDictEntryValue(
-    currentDoc,
-    parentDictField,
-    enumKeyInt
-  );
-  return !tresValuesDeepEqual(baseVal, baselineDoc, currVal, currentDoc, index);
-}
-
-/**
- * Checks whether a single Mode B (entry-by-entry) flattened `Dictionary[K, V]` slot (`slotIndex`)
+ * Checks whether a single flattened `Dictionary[K, V]` entry slot (`slotIndex`)
  * is dirty relative to `baselineDoc`, comparing strictly by its current entry's semantic Key:
  * - Out-of-bounds blank slot (`slotIndex >= currEntries.length`) -> `false`.
  * - Key absent in `baselineDoc` (newly added or renamed key) -> `true`.
@@ -666,7 +609,7 @@ export interface DirtyGroupRowCheckInput {
 
 /**
  * Checks whether a collapsible field group (`@export_group`, flattened SubResource,
- * flattened Array[T], or flattened Dictionary[Enum, Simple] group) contains any unsaved dirty field for a given row.
+ * flattened Array[T], or flattened Dictionary[K, V] group) contains any unsaved dirty field for a given row.
  */
 export function isGroupDirtyForRow(
   dirtyFields: readonly string[],
