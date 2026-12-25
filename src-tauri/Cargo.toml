@@ -1,6 +1,6 @@
 [package]
 name = "tressheet"
-version = "1.0.3"
+version = "1.1.0"
 description = "Godot 4 .tres visual spreadsheet editor"
 authors = ["TresSheet"]
 edition = "2021"

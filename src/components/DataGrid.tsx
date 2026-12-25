@@ -4193,8 +4193,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           !isLocked &&
           effectiveSelectedKeys.size <= 1 &&
           (isExtResourcePickerCell(row, item) ||
-            (item.isFlattenedHeader &&
-              isFlattenableSimpleArrayField(item.field)) ||
+            isFlattenableSimpleArrayField(item.field) ||
             (item.field.kind === "dictionary" &&
               isSimpleDictValueKind(item.field.valueKind)) ||
             (isBlank && isSpaceTriggerPopoverCell(row, item)))
@@ -4207,6 +4206,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
           !isLocked &&
           effectiveSelectedKeys.size <= 1 &&
           ((item.isFlattenedHeader && isDrawerSubResourceCell(row, item)) ||
+            (item.field.kind === "array" &&
+              item.field.elementKind === "sub_resource" &&
+              isDrawerSubResourceCell(row, item)) ||
             isDrawerDictField(item.field))
         ) {
           onOpenSubResourceDrawer(row.resPath, item.field.name);
@@ -4692,8 +4694,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
     ) {
       requestEditCell(row, item, "edit");
     } else if (
+      item.field.kind === "enum" ||
       isExtResourcePickerCell(row, item) ||
-      (item.isFlattenedHeader && isFlattenableSimpleArrayField(item.field)) ||
+      isFlattenableSimpleArrayField(item.field) ||
       (item.field.kind === "dictionary" &&
         isSimpleDictValueKind(item.field.valueKind)) ||
       (isBlankVirtualCell(row, item) && isSpaceTriggerPopoverCell(row, item))
@@ -4701,6 +4704,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
       requestEditCell(row, item, "trigger");
     } else if (
       (item.isFlattenedHeader && isDrawerSubResourceCell(row, item)) ||
+      (item.field.kind === "array" &&
+        item.field.elementKind === "sub_resource" &&
+        isDrawerSubResourceCell(row, item)) ||
       isDrawerDictField(item.field)
     ) {
       onOpenSubResourceDrawer(row.resPath, item.field.name);

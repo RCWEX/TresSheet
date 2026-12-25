@@ -340,6 +340,10 @@ export interface CompactEnumSelectProps {
   triggerOpenToken?: number;
   onTriggerClick?: () => void;
   deferOpenUntilSelected?: boolean;
+  /** When true (main DataGrid enum cells), splits trigger into select-first text zone + quick-open w-6 arrow zone */
+  splitTrigger?: boolean;
+  /** Whether the hosting grid cell is currently single-selected (used with splitTrigger) */
+  isSelected?: boolean;
   /** Optional parent popover ID so nested portals are not treated as outside clicks */
   ownerPopoverId?: string;
   /** Immediately open the dropdown when mounted (used for triggered blank virtual cells) */
@@ -362,6 +366,8 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   triggerOpenToken = 0,
   onTriggerClick,
   deferOpenUntilSelected = false,
+  splitTrigger = false,
+  isSelected = false,
   ownerPopoverId,
   autoOpenOnMount = false,
   onOpenChange,
@@ -379,10 +385,11 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   const [highlightIdx, setHighlightIdx] = useState(0);
   const highlightIdxRef = useRef(0);
   highlightIdxRef.current = highlightIdx;
-  const btnRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const lastTriggerTokenRef = useRef(triggerOpenToken);
   const deferredOnMouseDownRef = useRef(false);
+  const wasSelectedOnMouseDownRef = useRef(false);
   const [pos, setPos] = useState<{
     top?: number;
     bottom?: number;
@@ -403,8 +410,8 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
   }, [triggerOpenToken, options, value]);
 
   useLayoutEffect(() => {
-    if (!open || !btnRef.current) return;
-    const r = btnRef.current.getBoundingClientRect();
+    if (!open || !triggerRef.current) return;
+    const r = triggerRef.current.getBoundingClientRect();
     const viewportW = document.documentElement.clientWidth || window.innerWidth;
     const viewportH =
       document.documentElement.clientHeight || window.innerHeight;
@@ -440,8 +447,8 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
       if (
         popRef.current &&
         !popRef.current.contains(e.target as Node) &&
-        btnRef.current &&
-        !btnRef.current.contains(e.target as Node)
+        triggerRef.current &&
+        !triggerRef.current.contains(e.target as Node)
       ) {
         setOpen(false);
       }
@@ -487,58 +494,154 @@ export const CompactEnumSelect: React.FC<CompactEnumSelectProps> = ({
 
   const currentOpt = options.find((o) => o.value === value);
   const displayLabel = currentOpt ? currentOpt.name : String(value);
+  const tooltipText = currentOpt
+    ? `${currentOpt.name} (${currentOpt.value})`
+    : String(value);
 
   return (
     <>
-      <button
-        ref={btnRef}
-        type="button"
-        onMouseDown={(e) => {
-          if (deferOpenUntilSelected && e.button === 0 && e.detail === 1) {
-            deferredOnMouseDownRef.current = true;
-            e.preventDefault();
+      {splitTrigger ? (
+        <div
+          ref={(el) => {
+            triggerRef.current = el;
+          }}
+          data-tooltip={tooltipText}
+          className={`group/enum relative w-full rounded ${fontCls} text-left flex items-stretch overflow-hidden transition-colors ${controlH} ${
+            compact
+              ? "bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+              : "bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
+          } ${
+            open ? "border-[#5c85d6]" : ""
+          } ${isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"}`}
+        >
+          {/* Main text hit zone: select-first on click (preserves box-drag & modifier selection); opens on second click / dblclick / F2 */}
+          <div
+            onMouseDown={(e) => {
+              if (
+                e.button === 0 &&
+                !e.shiftKey &&
+                !e.ctrlKey &&
+                !e.metaKey
+              ) {
+                wasSelectedOnMouseDownRef.current = isSelected;
+              } else {
+                wasSelectedOnMouseDownRef.current = false;
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              if (
+                document.activeElement instanceof HTMLElement &&
+                document.activeElement.dataset.imeProxy !== "true"
+              ) {
+                document.activeElement.blur();
+              }
+              const wasSelected = wasSelectedOnMouseDownRef.current;
+              wasSelectedOnMouseDownRef.current = false;
+              if (!wasSelected && e.detail < 2) {
+                onTriggerClick?.();
+                return;
+              }
+              onTriggerClick?.();
+              if (e.detail >= 2) {
+                setOpen(true);
+              } else {
+                setOpen((v) => !v);
+              }
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              onTriggerClick?.();
+              setOpen(true);
+            }}
+            className="flex-1 min-w-0 flex items-center pl-1.5 pr-1 select-none cursor-default"
+          >
+            <span className="truncate flex-1 min-w-0">{displayLabel}</span>
+          </div>
+
+          {/* Dedicated right arrow hot zone: selects cell & opens dropdown in one click even when unselected */}
+          <button
+            type="button"
+            tabIndex={-1}
+            data-no-cell-select="true"
+            aria-label={displayLabel}
+            aria-expanded={open}
+            onMouseDown={(e) => {
+              if (e.button === 0) {
+                e.stopPropagation();
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.currentTarget.blur();
+              onTriggerClick?.();
+              setOpen((v) => !v);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`w-6 h-full shrink-0 flex items-center justify-center border-l transition-colors cursor-pointer ${
+              open
+                ? "bg-[#2a2f3d] border-[#5c85d6]/50 text-[#7ea1e8]"
+                : "border-[#33333b]/70 text-[#71717a] hover:bg-[#32323c] hover:text-[#e4e4e7]"
+            }`}
+          >
+            <ChevronDown className="w-3 h-3 shrink-0" />
+          </button>
+        </div>
+      ) : (
+        <button
+          ref={(el) => {
+            triggerRef.current = el;
+          }}
+          type="button"
+          onMouseDown={(e) => {
+            if (deferOpenUntilSelected && e.button === 0 && e.detail === 1) {
+              deferredOnMouseDownRef.current = true;
+              e.preventDefault();
+              e.stopPropagation();
+              if (document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              onTriggerClick?.();
+            } else {
+              deferredOnMouseDownRef.current = false;
+            }
+          }}
+          onClick={(e) => {
             e.stopPropagation();
-            if (document.activeElement instanceof HTMLElement) {
-              document.activeElement.blur();
+            if (deferredOnMouseDownRef.current) {
+              deferredOnMouseDownRef.current = false;
+              return;
             }
             onTriggerClick?.();
-          } else {
-            deferredOnMouseDownRef.current = false;
-          }
-        }}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (deferredOnMouseDownRef.current) {
-            deferredOnMouseDownRef.current = false;
-            return;
-          }
-          onTriggerClick?.();
-          setOpen((v) => !v);
-        }}
-        data-tooltip={currentOpt ? `${currentOpt.name} (${currentOpt.value})` : String(value)}
-        className={`group/enum relative w-full rounded ${fontCls} text-left flex items-center justify-between gap-1 cursor-pointer transition-colors ${controlH} ${
-          compact
-            ? minimalChevron
-              ? "px-1 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
-              : "px-1.5 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
-            : "px-2 bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
-        } ${
-          open ? "border-[#5c85d6]" : ""
-        } ${isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"}`}
-      >
-        <span className="truncate flex-1 min-w-0">{displayLabel}</span>
-        {minimalChevron ? (
-          <ChevronDown
-            className={`w-2.5 h-2.5 text-[#8a8a96] pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 bg-[#25252a]/85 rounded-sm transition-opacity ${
-              open
-                ? "opacity-100"
-                : "opacity-0 group-hover/enum:opacity-100 group-focus-visible/enum:opacity-100"
-            }`}
-          />
-        ) : (
-          <ChevronDown className="w-3 h-3 text-[#71717a] shrink-0" />
-        )}
-      </button>
+            setOpen((v) => !v);
+          }}
+          data-tooltip={tooltipText}
+          className={`group/enum relative w-full rounded ${fontCls} text-left flex items-center justify-between gap-1 cursor-pointer transition-colors ${controlH} ${
+            compact
+              ? minimalChevron
+                ? "px-1 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+                : "px-1.5 bg-[#25252a] border border-[#33333b] hover:border-[#44444e]"
+              : "px-2 bg-[#2a2a2f] border border-[#36363e] hover:border-[#45454f]"
+          } ${
+            open ? "border-[#5c85d6]" : ""
+          } ${isImplicitDefault ? "text-[#71717a]" : "text-[#e4e4e7]"}`}
+        >
+          <span className="truncate flex-1 min-w-0">{displayLabel}</span>
+          {minimalChevron ? (
+            <ChevronDown
+              className={`w-2.5 h-2.5 text-[#8a8a96] pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 bg-[#25252a]/85 rounded-sm transition-opacity ${
+                open
+                  ? "opacity-100"
+                  : "opacity-0 group-hover/enum:opacity-100 group-focus-visible/enum:opacity-100"
+              }`}
+            />
+          ) : (
+            <ChevronDown className="w-3 h-3 text-[#71717a] shrink-0" />
+          )}
+        </button>
+      )}
 
       {open &&
         createPortal(
@@ -917,20 +1020,33 @@ const TwoFieldInlineArrayEditor: React.FC<TwoFieldInlineArrayEditorProps> = ({
       <div className={`w-full flex items-center justify-end gap-0.5 ${controlH} px-1`}>
         <button
           type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
           data-tooltip={t("common.add")}
+          onMouseDown={(e) => {
+            if (e.button === 0) e.stopPropagation();
+          }}
           onClick={handleQuickAppend}
+          onDoubleClick={(e) => e.stopPropagation()}
           className="p-0.5 rounded text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
         >
           <Plus className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
           data-tooltip={t("cell.inspectInDrawer")}
+          onMouseDown={(e) => {
+            if (e.button === 0) e.stopPropagation();
+          }}
           onClick={(e) => {
             e.stopPropagation();
+            e.currentTarget.blur();
             onSelectCell?.();
             onOpenSubResourceDrawer?.();
           }}
+          onDoubleClick={(e) => e.stopPropagation()}
           className="p-0.5 rounded text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#2f2f38] opacity-0 group-hover/cell:opacity-100 transition-opacity"
         >
           <ChevronRight className="w-3.5 h-3.5" />
@@ -1417,6 +1533,12 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
           ? (e) => {
               e.stopPropagation();
               if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+              if (
+                document.activeElement instanceof HTMLElement &&
+                document.activeElement.dataset.imeProxy !== "true"
+              ) {
+                document.activeElement.blur();
+              }
               onTriggerClick?.();
             }
           : undefined
@@ -1471,6 +1593,9 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
             data-no-cell-select="true"
             data-tooltip={t("cell.editArray")}
             aria-label={t("cell.editArray")}
+            onMouseDown={(e) => {
+              if (e.button === 0) e.stopPropagation();
+            }}
             onClick={(e) => {
               e.stopPropagation();
               e.currentTarget.blur();
@@ -3308,6 +3433,8 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         triggerOpenToken={triggerOpenToken}
         onTriggerClick={onSelectCell}
         deferOpenUntilSelected={deferSubEdit}
+        splitTrigger={Boolean(gridManaged && !inlinePair)}
+        isSelected={isSelected}
         autoOpenOnMount={isBlankTriggered}
         onOpenChange={(open) => {
           if (blankVirtual && !open) {
@@ -4218,6 +4345,126 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       );
     }
 
+    if (gridManaged) {
+      return (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+            if (
+              document.activeElement instanceof HTMLElement &&
+              document.activeElement.dataset.imeProxy !== "true"
+            ) {
+              document.activeElement.blur();
+            }
+            onSelectCell?.();
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+            onSelectCell?.();
+            onOpenSubResourceDrawer?.();
+          }}
+          className="relative flex items-center w-full min-w-0 gap-1"
+        >
+          <div
+            className={`flex-1 min-w-0 flex items-center justify-start gap-1 px-1 rounded overflow-hidden text-left select-none cursor-default ${controlH}`}
+          >
+            {items.length > 0 && (
+              <div className="flex items-center gap-1 overflow-hidden flex-1 min-w-0">
+                <span
+                  className={`px-1 py-0.2 rounded bg-[#2c2c33] ${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#a1a1aa] shrink-0`}
+                >
+                  {items.length}
+                </span>
+                {items.slice(0, 2).map((item, idx) => {
+                  if (item.kind === "sub_resource") {
+                    const sub = doc.subResources.find((s) => s.id === item.id);
+                    const info = sub
+                      ? summarizeSubResource(doc, sub, index)
+                      : { className: "Sub", summary: item.id };
+                    const shortCls = shortenClassNameForChip(info.className);
+                    return (
+                      <span
+                        key={idx}
+                        data-tooltip={`${info.className}${
+                          info.summary ? ": " + info.summary : ""
+                        }`}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[140px]`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${mutedDotClass(
+                            info.className
+                          )}`}
+                        />
+                        <span className="truncate">
+                          {info.summary
+                            ? `${shortCls}: ${info.summary}`
+                            : info.className}
+                        </span>
+                      </span>
+                    );
+                  }
+                  if (item.kind === "ext_resource") {
+                    const ext = doc.extResources.find((e) => e.id === item.id);
+                    const short = ext?.path.split("/").pop() ?? item.id;
+                    return (
+                      <span
+                        key={idx}
+                        data-tooltip={ext?.path || undefined}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-[#25252b] border border-[#34343c] text-[#d4d4d8] ${CELL_CHIP_FONT_CLS} leading-tight truncate min-w-0 max-w-[120px]`}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#6ba587]" />
+                        <span className="truncate">{short}</span>
+                      </span>
+                    );
+                  }
+                  return null;
+                })}
+                {items.length > 2 && (
+                  <span
+                    className={`${CELL_AUX_FONT_CLS} leading-none font-mono tabular-nums text-[#71717a] shrink-0`}
+                  >
+                    +{items.length - 2}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            tabIndex={-1}
+            data-no-cell-select="true"
+            data-tooltip={t("cell.inspectInDrawer")}
+            aria-label={t("cell.inspectInDrawer")}
+            onMouseDown={(e) => {
+              if (e.button === 0) e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.currentTarget.blur();
+              onSelectCell?.();
+              onOpenSubResourceDrawer?.();
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`p-0.5 rounded shrink-0 transition-opacity cursor-pointer ${
+              items.length > 0
+                ? "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+                : isSelected
+                ? "text-[#8a8a96] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-100"
+                : "text-[#71717a] hover:text-[#e4e4e7] hover:bg-[#303038] opacity-0 group-hover/cell:opacity-100"
+            }`}
+          >
+            {items.length === 0 ? (
+              <Plus className="w-3 h-3" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" />
+            )}
+          </button>
+        </div>
+      );
+    }
+
     if (items.length === 0) {
       return (
         <button
@@ -4404,7 +4651,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
         onUpdateItems={updateItems}
         onUpdateItemWithDraft={updateItemWithDraft}
         isDefaultValue={isDefaultValue}
-        selectOnlyOnClick={arraySelectOnlyOnClick}
+        selectOnlyOnClick={arraySelectOnlyOnClick || gridManaged}
         isSelected={isSelected}
         autoOpenOnMount={isBlankTriggered}
         onOpenChange={(open) => {

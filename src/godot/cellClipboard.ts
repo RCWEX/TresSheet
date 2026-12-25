@@ -17,6 +17,10 @@ import {
   getEffectiveDictEntries,
   upsertFlattenedDictEntry,
 } from "./typedDictOps";
+import {
+  collectSubResourceRefsInValue,
+  gcAndTopoSortSubResources,
+} from "./tresSerializer";
 import { t } from "../i18n";
 import {
   GdEnumOption,
@@ -164,7 +168,11 @@ function resolveValueResourceClasses(
     const ext = doc.extResources.find((e) => e.id === val.id);
     if (ext) {
       const sc = index.tresScriptClasses[ext.path];
-      classes.push(sc ?? ext.type);
+      const rt =
+        ext.type === "Resource"
+          ? index.tresResourceTypes?.[ext.path]
+          : undefined;
+      classes.push(sc ?? rt ?? ext.type);
     }
   } else if (val.kind === "array" || val.kind === "typed_array") {
     for (const item of val.items) {
@@ -531,33 +539,27 @@ export function checkCellPasteCompatibility(
       return { compatible: true, promoteArrayIntToFloat: true };
     }
 
-    if (src.elementKind !== targetField.elementKind) {
-      return {
-        compatible: false,
-        reason: t("clipboard.arrayElemMismatch", {
-          src: src.rawType,
-          target: targetField.rawType,
-        }),
-      };
-    }
+    const srcIsResElem =
+      src.elementKind === "sub_resource" || src.elementKind === "ext_resource";
+    const targetIsResElem =
+      targetField.elementKind === "sub_resource" ||
+      targetField.elementKind === "ext_resource";
 
-    if (src.elementKind === "enum") {
-      if (!isSameEnumType(src, targetField)) {
+    if (srcIsResElem && targetIsResElem) {
+      // Built-in ExtResource-only arrays (e.g. Array[Texture2D]) cannot hold inline SubResources
+      if (
+        targetField.elementKind === "ext_resource" &&
+        entry.bundle.subResources.length > 0
+      ) {
         return {
           compatible: false,
-          reason: t("clipboard.arrayEnumMismatch", {
+          reason: t("clipboard.arrayResourceIncompatible", {
             src: src.rawType,
             target: targetField.rawType,
           }),
         };
       }
-      return { compatible: true };
-    }
 
-    if (
-      src.elementKind === "sub_resource" ||
-      src.elementKind === "ext_resource"
-    ) {
       if (src.actualResourceClasses.length > 0) {
         const allOk = src.actualResourceClasses.every((clsName) =>
           isResourceTypeCompatible(clsName, targetField.resourceType, index)
@@ -587,6 +589,39 @@ export function checkCellPasteCompatibility(
             src: src.rawType,
             target: targetField.rawType,
           }),
+        };
+      }
+      return { compatible: true };
+    }
+
+    if (src.elementKind !== targetField.elementKind) {
+      return {
+        compatible: false,
+        reason: t("clipboard.arrayElemMismatch", {
+          src: src.rawType,
+          target: targetField.rawType,
+        }),
+      };
+    }
+
+    if (src.elementKind === "enum") {
+      if (!isSameEnumType(src, targetField)) {
+        return {
+          compatible: false,
+          reason: t("clipboard.arrayEnumMismatch", {
+            src: src.rawType,
+            target: targetField.rawType,
+          }),
+        };
+      }
+      return { compatible: true };
+    }
+
+    if (src.elementKind === "flags") {
+      if (!isSameEnumType(src, targetField)) {
+        return {
+          compatible: false,
+          reason: t("clipboard.flagsMismatch"),
         };
       }
       return { compatible: true };
@@ -976,7 +1011,7 @@ function applyEntryIntoDraftDoc(
   arrayIndex?: number,
   parentDictField?: GdFieldDef,
   dictEntryIndex?: number
-): { ok: boolean; reason?: string; dirtyFieldName?: string } {
+): { ok: boolean; reason?: string; dirtyFieldName?: string; needsSubGc?: boolean } {
   // Validate parent SubResource target BEFORE importing any ext/sub resources into `draft`
   let resolvedParentSubId: string | undefined;
   let needCreateParentSub = false;
@@ -1093,12 +1128,28 @@ function applyEntryIntoDraftDoc(
     if (!sub) {
       return { ok: false, reason: t("clipboard.subResourceNotFound") };
     }
+    const prevProp = sub.properties.find((p) => p.key === targetField.name);
+    let needsSubGc = false;
+    if (prevProp) {
+      const prevRefs = new Set<string>();
+      collectSubResourceRefsInValue(prevProp.value, prevRefs);
+      if (prevRefs.size > 0) needsSubGc = true;
+    }
     setPropertyInList(sub.properties, targetField.name, importedVal);
-    return { ok: true, dirtyFieldName: parentName };
+    return { ok: true, dirtyFieldName: parentName, needsSubGc };
   }
 
+  const prevProp = draft.resource.properties.find(
+    (p) => p.key === targetField.name
+  );
+  let needsSubGc = false;
+  if (prevProp) {
+    const prevRefs = new Set<string>();
+    collectSubResourceRefsInValue(prevProp.value, prevRefs);
+    if (prevRefs.size > 0) needsSubGc = true;
+  }
   setPropertyInList(draft.resource.properties, targetField.name, importedVal);
-  return { ok: true, dirtyFieldName: targetField.name };
+  return { ok: true, dirtyFieldName: targetField.name, needsSubGc };
 }
 
 /**
@@ -1150,6 +1201,10 @@ export function pasteCellFromClipboard(
     };
   }
 
+  if (applied.needsSubGc) {
+    draft.subResources = gcAndTopoSortSubResources(draft);
+  }
+
   return {
     ok: true,
     nextDoc: draft,
@@ -1171,6 +1226,7 @@ export function executeBatchPaste(
 ): BatchPasteResult {
   const workingDrafts = new Map<string, TresDocument>();
   const dirtyFieldsByRow = new Map<string, Set<string>>();
+  const rowsNeedingSubGc = new Set<string>();
   let pastedCount = 0;
   let skippedCount = 0;
   let clonedSubResourceCount = 0;
@@ -1226,6 +1282,10 @@ export function executeBatchPaste(
       continue;
     }
 
+    if (applied.needsSubGc) {
+      rowsNeedingSubGc.add(target.rowResPath);
+    }
+
     pastedCount++;
     clonedSubResourceCount += target.entry.bundle.subResources.length;
 
@@ -1235,6 +1295,13 @@ export function executeBatchPaste(
       dirtyFieldsByRow.set(target.rowResPath, dirtySet);
     }
     dirtySet.add(applied.dirtyFieldName);
+  }
+
+  for (const rowResPath of rowsNeedingSubGc) {
+    const draft = workingDrafts.get(rowResPath);
+    if (draft) {
+      draft.subResources = gcAndTopoSortSubResources(draft);
+    }
   }
 
   const updates: BatchPasteRowUpdate[] = [];

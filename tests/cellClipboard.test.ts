@@ -18,10 +18,12 @@ import {
   getVisualGridDimensions,
 } from "../src/utils/gridSelection";
 import {
+  buildTypedArrayValue,
   cloneTresDocument,
   createSubResourceForClass,
   setPropertyInList,
 } from "../src/godot/subResourceOps";
+import { setCurrentUiLocale } from "../src/i18n";
 import { parseTres } from "../src/godot/tresParser";
 import { serializeTres } from "../src/godot/tresSerializer";
 import { GdFieldDef, TresDocument } from "../src/godot/types";
@@ -104,6 +106,9 @@ extends Resource
 @export_enum("Alpha", "Beta") var phase: int = 0
 @export var icon: Texture2D
 @export var prefab: PackedScene
+@export var icon_list: Array[Texture2D] = []
+@export var prefab_list: Array[PackedScene] = []
+@export var generic_res_list: Array[Resource] = []
 @export var tags: Array[String] = []
 @export var int_list: Array[int] = []
 @export var float_list: Array[float] = []
@@ -111,6 +116,7 @@ extends Resource
 @export var factions: Array[GameDefs.Faction] = []
 @export var primary_action: SkillAction
 @export var damage_only: DamageAction
+@export var damage_list: Array[DamageAction] = []
 @export var cost_single: CostEntry
 @export var cost_list: Array[CostEntry] = []
 @export var actions: Array[SkillAction] = []
@@ -1057,5 +1063,420 @@ describe("cellClipboard — type compatibility, deep copy, SubResource cloning &
 
     runViewPaste("transposed");
     runViewPaste("classic");
+  });
+});
+
+describe("cellClipboard — array cells (single & multi-cell, ExtResource, SubResource GC & bilingual rejection)", () => {
+  const index = buildTestIndex();
+  const unitCls = index.classes["UnitData"];
+  const field = (name: string): GdFieldDef => {
+    const f = unitCls.allFields.find((x) => x.name === name);
+    if (!f) throw new Error(`Missing field ${name}`);
+    return f;
+  };
+
+  it("supports single-cell and multi-cell copy/paste for primitive arrays and Array[int] -> Array[float] promotion across Transposed & Classic views", () => {
+    const srcDoc = makeUnitDoc("1_unit");
+    const tagsVal = buildTypedArrayValue(
+      srcDoc,
+      field("tags"),
+      [
+        { kind: "string", value: "alpha" },
+        { kind: "string", value: "beta" },
+      ],
+      index
+    );
+    const intVal = buildTypedArrayValue(
+      srcDoc,
+      field("int_list"),
+      [
+        { kind: "int", value: 3 },
+        { kind: "int", value: 7 },
+      ],
+      index
+    );
+    setPropertyInList(srcDoc.resource.properties, "tags", tagsVal);
+    setPropertyInList(srcDoc.resource.properties, "int_list", intVal);
+
+    // Single-cell copy (works identically for collapsed array cells & flattened array header cells)
+    const tagsClip = copyCellToClipboard(srcDoc, field("tags"), tagsVal, index, "src.tres")!;
+    const intClip = copyCellToClipboard(srcDoc, field("int_list"), intVal, index, "src.tres")!;
+    expect(tagsClip).not.toBeNull();
+    expect(intClip).not.toBeNull();
+
+    // Single-cell paste: Array[int] -> Array[float] promotes items cleanly
+    const singleTarget = makeUnitDoc("1_unit");
+    const promoted = pasteCellFromClipboard(
+      singleTarget,
+      field("float_list"),
+      intClip,
+      index
+    );
+    expect(promoted.ok).toBe(true);
+    expect(
+      promoted.nextDoc!.resource.properties.find((p) => p.key === "float_list")?.value
+    ).toEqual({
+      kind: "typed_array",
+      elementType: { kind: "builtin", name: "float" },
+      items: [
+        { kind: "float", value: 3 },
+        { kind: "float", value: 7 },
+      ],
+    });
+
+    // Multi-cell broadcast + block paste in both Transposed and Classic views (including flattened __hdr__:field keys)
+    const rowResPaths = ["res://u1.tres", "res://u2.tres", "res://u3.tres"];
+    const fieldItems = [
+      { key: "__hdr__:tags", def: field("tags") },
+      { key: "float_list", def: field("float_list") },
+    ];
+    const fieldKeys = fieldItems.map((f) => f.key);
+
+    for (const viewMode of ["transposed", "classic"] as const) {
+      const docsMap = new Map<string, TresDocument>(
+        rowResPaths.map((p) => [p, makeUnitDoc("1_unit")])
+      );
+
+      // Copy 2 array cells from one file: [tags, int_list] -> paste into [__hdr__:tags, float_list] across 3 files
+      const clipRows = viewMode === "transposed" ? 2 : 1;
+      const clipCols = viewMode === "transposed" ? 1 : 2;
+      const clipMatrix: (CellClipboardEntry | null)[][] =
+        viewMode === "transposed"
+          ? [[tagsClip], [intClip]]
+          : [[tagsClip, intClip]];
+
+      const selectedKeys = new Set(
+        rowResPaths.map((rp) => cellKeyOf(rp, "__hdr__:tags"))
+      );
+      const analysis = analyzeRectangularSelection(
+        selectedKeys,
+        rowResPaths,
+        fieldKeys,
+        viewMode
+      )!;
+      const { visRowCount, visColCount } = getVisualGridDimensions(
+        rowResPaths.length,
+        fieldKeys.length,
+        viewMode
+      );
+      const { cells } = planBlockPasteCells(
+        clipRows,
+        clipCols,
+        analysis.minVisRow,
+        analysis.minVisCol,
+        analysis.rowCount,
+        analysis.colCount,
+        analysis.isRectangular,
+        visRowCount,
+        visColCount
+      );
+
+      const targets: BatchPasteTargetCell[] = cells.map((c) => {
+        const { rowIdx, fieldIdx } = fromVisualPos(c.visRow, c.visCol, viewMode);
+        return {
+          rowResPath: rowResPaths[rowIdx],
+          field: fieldItems[fieldIdx].def,
+          entry: clipMatrix[c.srcRow][c.srcCol]!,
+        };
+      });
+
+      const batch = executeBatchPaste(docsMap, targets, index);
+      expect(batch.pastedCount).toBe(6);
+      expect(batch.skippedCount).toBe(0);
+      expect(batch.updates.length).toBe(3);
+
+      for (const upd of batch.updates) {
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "tags")?.value
+        ).toEqual({
+          kind: "typed_array",
+          elementType: { kind: "builtin", name: "String" },
+          items: [
+            { kind: "string", value: "alpha" },
+            { kind: "string", value: "beta" },
+          ],
+        });
+        expect(
+          upd.nextDoc.resource.properties.find((p) => p.key === "float_list")?.value
+        ).toEqual({
+          kind: "typed_array",
+          elementType: { kind: "builtin", name: "float" },
+          items: [
+            { kind: "float", value: 3 },
+            { kind: "float", value: 7 },
+          ],
+        });
+      }
+    }
+  });
+
+  it("validates enum arrays strictly and reports clear bilingual skip reasons on mismatch", () => {
+    const srcDoc = makeUnitDoc("1_unit");
+    const enumArrVal = buildTypedArrayValue(
+      srcDoc,
+      field("res_types"),
+      [
+        { kind: "int", value: 0 },
+        { kind: "int", value: 2 },
+      ],
+      index
+    );
+    const clip = copyCellToClipboard(srcDoc, field("res_types"), enumArrVal, index)!;
+
+    // Matching enum array succeeds
+    const targetDoc = makeUnitDoc("1_unit");
+    const okRes = pasteCellFromClipboard(targetDoc, field("res_types"), clip, index);
+    expect(okRes.ok).toBe(true);
+    expect(
+      okRes.nextDoc!.resource.properties.find((p) => p.key === "res_types")?.value
+    ).toEqual({
+      kind: "typed_array",
+      elementType: { kind: "builtin", name: "int" },
+      items: [
+        { kind: "int", value: 0 },
+        { kind: "int", value: 2 },
+      ],
+    });
+
+    // Different enum array & scalar/wrong-element array rejected with clear bilingual reasons
+    try {
+      setCurrentUiLocale("zh");
+      const zhEnumErr = checkCellPasteCompatibility(clip, field("factions"), index);
+      expect(zhEnumErr.compatible).toBe(false);
+      expect(zhEnumErr.reason).toContain("枚举");
+
+      const zhElemErr = checkCellPasteCompatibility(clip, field("int_list"), index);
+      expect(zhElemErr.compatible).toBe(false);
+      expect(zhElemErr.reason).toContain("数组元素类型不匹配");
+
+      const zhScalarErr = checkCellPasteCompatibility(clip, field("res_type"), index);
+      expect(zhScalarErr.compatible).toBe(false);
+      expect(zhScalarErr.reason).toContain("类型不匹配");
+
+      setCurrentUiLocale("en");
+      const enEnumErr = checkCellPasteCompatibility(clip, field("factions"), index);
+      expect(enEnumErr.compatible).toBe(false);
+      expect(enEnumErr.reason).toContain("Array enum type mismatch");
+
+      const enElemErr = checkCellPasteCompatibility(clip, field("int_list"), index);
+      expect(enElemErr.compatible).toBe(false);
+      expect(enElemErr.reason).toContain("Array element type mismatch");
+    } finally {
+      setCurrentUiLocale("zh");
+    }
+  });
+
+  it("registers missing ExtResources across files for Array[Texture2D] and checks resource inheritance compatibility", () => {
+    const srcDoc = makeUnitDoc("1_unit");
+    srcDoc.extResources.push(
+      {
+        type: "Texture2D",
+        uid: "uid://iconwood",
+        path: "res://icons/wood.png",
+        id: "2_tex_a",
+      },
+      {
+        type: "Texture2D",
+        uid: "uid://icongold",
+        path: "res://icons/gold.png",
+        id: "3_tex_b",
+      }
+    );
+    const texArrVal = buildTypedArrayValue(
+      srcDoc,
+      field("icon_list"),
+      [
+        { kind: "ext_resource", id: "2_tex_a" },
+        { kind: "ext_resource", id: "3_tex_b" },
+      ],
+      index
+    );
+    setPropertyInList(srcDoc.resource.properties, "icon_list", texArrVal);
+    const clip = copyCellToClipboard(srcDoc, field("icon_list"), texArrVal, index)!;
+
+    // Target doc uses colliding ID "2_tex_a" for a DIFFERENT resource and lacks both icons
+    const targetDoc = makeUnitDoc("1_unit");
+    targetDoc.extResources.push({
+      type: "PackedScene",
+      uid: "uid://scntower",
+      path: "res://scenes/tower.tscn",
+      id: "2_tex_a",
+    });
+
+    // Cross-file paste into Array[Texture2D] auto-registers both missing ext_resources without ID collision
+    const pastedTex = pasteCellFromClipboard(targetDoc, field("icon_list"), clip, index);
+    expect(pastedTex.ok).toBe(true);
+    const nextTexDoc = pastedTex.nextDoc!;
+    const prop = nextTexDoc.resource.properties.find((p) => p.key === "icon_list")!;
+    expect(prop.value.kind).toBe("typed_array");
+    if (prop.value.kind === "typed_array") {
+      expect(prop.value.items.length).toBe(2);
+      const resolvedPaths = prop.value.items.map((it) => {
+        expect(it.kind).toBe("ext_resource");
+        const id = it.kind === "ext_resource" ? it.id : "";
+        expect(id).not.toBe("2_tex_a");
+        return nextTexDoc.extResources.find((e) => e.id === id)?.path;
+      });
+      expect(resolvedPaths).toEqual(["res://icons/wood.png", "res://icons/gold.png"]);
+    }
+
+    // Inheritance compatibility: Array[Texture2D] -> Array[Resource] succeeds and registers ext_resources
+    const pastedGeneric = pasteCellFromClipboard(
+      makeUnitDoc("1_unit"),
+      field("generic_res_list"),
+      clip,
+      index
+    );
+    expect(pastedGeneric.ok).toBe(true);
+    expect(
+      pastedGeneric.nextDoc!.extResources.map((e) => e.path)
+    ).toEqual(
+      expect.arrayContaining(["res://icons/wood.png", "res://icons/gold.png"])
+    );
+
+    // Incompatible resource arrays rejected
+    expect(
+      checkCellPasteCompatibility(clip, field("prefab_list"), index).compatible
+    ).toBe(false);
+    expect(
+      checkCellPasteCompatibility(clip, field("actions"), index).compatible
+    ).toBe(false);
+  });
+
+  it("deep-clones Array[SubResource] with unique IDs, GCs overwritten orphan SubResources, and keeps .tres roundtrip & Undo/Redo consistent", () => {
+    const srcDoc = makeUnitDoc("1_unit");
+    const srcNestedCost = createSubResourceForClass(srcDoc, "CostEntry", index);
+    setPropertyInList(srcNestedCost.properties, "amount", { kind: "int", value: 90 });
+
+    const srcDmg = createSubResourceForClass(srcDoc, "DamageAction", index);
+    setPropertyInList(srcDmg.properties, "label", { kind: "string", value: "Meteor" });
+    setPropertyInList(srcDmg.properties, "damage", { kind: "int", value: 150 });
+    setPropertyInList(srcDmg.properties, "extra_cost", {
+      kind: "sub_resource",
+      id: srcNestedCost.id,
+    });
+
+    const srcArrVal = buildTypedArrayValue(
+      srcDoc,
+      field("actions"),
+      [{ kind: "sub_resource", id: srcDmg.id }],
+      index
+    );
+    setPropertyInList(srcDoc.resource.properties, "actions", srcArrVal);
+
+    const clip = copyCellToClipboard(srcDoc, field("actions"), srcArrVal, index, "src.tres")!;
+    expect(clip.bundle.subResources.length).toBe(2);
+
+    // Target doc already holds an existing inline SubResource array + an unrelated retained SubResource
+    const targetBaseline = makeUnitDoc("1_unit");
+    const oldAction = createSubResourceForClass(targetBaseline, "StunAction", index);
+    setPropertyInList(oldAction.properties, "duration", { kind: "float", value: 3.0 });
+    const oldActionArr = buildTypedArrayValue(
+      targetBaseline,
+      field("actions"),
+      [{ kind: "sub_resource", id: oldAction.id }],
+      index
+    );
+    setPropertyInList(targetBaseline.resource.properties, "actions", oldActionArr);
+
+    const keepCost = createSubResourceForClass(targetBaseline, "CostEntry", index);
+    setPropertyInList(keepCost.properties, "amount", { kind: "int", value: 40 });
+    setPropertyInList(targetBaseline.resource.properties, "cost_single", {
+      kind: "sub_resource",
+      id: keepCost.id,
+    });
+
+    // 1. Single paste into Array[SkillAction] deep-clones & GCs oldAction immediately while preserving keepCost
+    const beforeUndo = cloneTresDocument(targetBaseline);
+    const pasted = pasteCellFromClipboard(
+      targetBaseline,
+      field("actions"),
+      clip,
+      index
+    );
+    expect(pasted.ok).toBe(true);
+    const nextDoc = pasted.nextDoc!;
+
+    // Old overwritten SubResource MUST be GC'd from in-memory doc.subResources immediately
+    expect(nextDoc.subResources.some((s) => s.id === oldAction.id)).toBe(false);
+    // Unrelated SubResource MUST stay intact
+    expect(nextDoc.subResources.some((s) => s.id === keepCost.id)).toBe(true);
+    // Exactly 3 reachable SubResources: keepCost + cloned DamageAction + cloned CostEntry
+    expect(nextDoc.subResources.length).toBe(3);
+
+    const actionsProp = nextDoc.resource.properties.find((p) => p.key === "actions")!;
+    expect(actionsProp.value.kind).toBe("typed_array");
+    if (actionsProp.value.kind === "typed_array") {
+      const clonedRef = actionsProp.value.items[0];
+      expect(clonedRef.kind).toBe("sub_resource");
+      const clonedId = clonedRef.kind === "sub_resource" ? clonedRef.id : "";
+      expect(clonedId).not.toBe(srcDmg.id);
+      expect(clonedId).not.toBe(oldAction.id);
+    }
+
+    // Serialization + re-parse roundtrip matches in-memory SubResources & topological order
+    const serialized = serializeTres(nextDoc);
+    expect(serialized).not.toContain(oldAction.id);
+    const reparsed = parseTres(serialized);
+    expect(reparsed.subResources.length).toBe(nextDoc.subResources.length);
+    expect(reparsed.header.loadSteps).toBe(
+      reparsed.extResources.length + reparsed.subResources.length + 1
+    );
+
+    // Undo / Redo consistency
+    expect(
+      computeRowDirtyState(targetBaseline, nextDoc, false, index, unitCls)
+    ).toEqual({ dirtyFields: ["actions"], isDirty: true });
+    expect(
+      computeRowDirtyState(targetBaseline, beforeUndo, false, index, unitCls)
+    ).toEqual({ dirtyFields: [], isDirty: false });
+
+    // 2. Batch paste into multiple target docs (including subtype target damage_list + incompatible target)
+    const batchDocA = cloneTresDocument(targetBaseline);
+    const batchDocB = cloneTresDocument(targetBaseline);
+    const batchRes = executeBatchPaste(
+      new Map([
+        ["res://a.tres", batchDocA],
+        ["res://b.tres", batchDocB],
+      ]),
+      [
+        { rowResPath: "res://a.tres", field: field("actions"), entry: clip },
+        { rowResPath: "res://b.tres", field: field("damage_list"), entry: clip },
+        { rowResPath: "res://b.tres", field: field("icon_list"), entry: clip }, // inline SubResource -> Array[Texture2D] rejected
+      ],
+      index
+    );
+    expect(batchRes.pastedCount).toBe(2);
+    expect(batchRes.skippedCount).toBe(1);
+
+    const updA = batchRes.updates.find((u) => u.rowResPath === "res://a.tres")!;
+    const updB = batchRes.updates.find((u) => u.rowResPath === "res://b.tres")!;
+    expect(updA.nextDoc.subResources.some((s) => s.id === oldAction.id)).toBe(false);
+    expect(updB.nextDoc.subResources.length).toBe(4); // keepCost + untouched oldAction + 2 newly cloned for damage_list
+
+    // 3. Pasting an empty Array[SkillAction] over populated actions GCs all old action SubResources
+    const emptyClip = copyCellToClipboard(
+      makeUnitDoc("1_unit"),
+      field("actions"),
+      { kind: "array", items: [] },
+      index
+    )!;
+    const cleared = pasteCellFromClipboard(nextDoc, field("actions"), emptyClip, index);
+    expect(cleared.ok).toBe(true);
+    expect(cleared.nextDoc!.subResources.map((s) => s.id)).toEqual([keepCost.id]);
+
+    // 4. Polymorphic mismatch: Array[SkillAction] containing StunAction -> Array[DamageAction] rejected
+    const stunDoc = makeUnitDoc("1_unit");
+    const stunSub = createSubResourceForClass(stunDoc, "StunAction", index);
+    const stunArrVal = buildTypedArrayValue(
+      stunDoc,
+      field("actions"),
+      [{ kind: "sub_resource", id: stunSub.id }],
+      index
+    );
+    const stunClip = copyCellToClipboard(stunDoc, field("actions"), stunArrVal, index)!;
+    expect(
+      checkCellPasteCompatibility(stunClip, field("damage_list"), index).compatible
+    ).toBe(false);
   });
 });
