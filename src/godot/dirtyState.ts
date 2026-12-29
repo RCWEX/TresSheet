@@ -5,6 +5,7 @@ import {
   TresDocument,
   TresValue,
 } from "./types";
+import { numericValuesEqual, numsEqual } from "./numericValue";
 import {
   resolveRootResourceClass,
   resolveSubResourceClass,
@@ -14,13 +15,6 @@ import {
   areDictKeysEqual,
   getEffectiveDictEntries,
 } from "./typedDictOps";
-
-function numsEqual(a: number, b: number): boolean {
-  const na = Object.is(a, -0) ? 0 : a;
-  const nb = Object.is(b, -0) ? 0 : b;
-  if (Number.isNaN(na) && Number.isNaN(nb)) return true;
-  return Math.abs(na - nb) <= 1e-9;
-}
 
 function isNullishValue(val: TresValue | undefined): boolean {
   return val === undefined || val.kind === "null";
@@ -125,7 +119,7 @@ export function tresValuesDeepEqual(
     (a.kind === "int" || a.kind === "float") &&
     (b.kind === "int" || b.kind === "float")
   ) {
-    return numsEqual(a.value, b.value);
+    return numericValuesEqual(a, b);
   }
 
   if (

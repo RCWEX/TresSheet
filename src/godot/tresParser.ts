@@ -7,6 +7,7 @@ import {
   TresTypedElement,
   TresValue,
 } from "./types";
+import { integerLiteral, numericText } from "./numericValue";
 
 /**
  * Unescapes a Godot .tres double-quoted string literal (contents between outer quotes).
@@ -210,7 +211,7 @@ class ValueParser {
           return { kind: "ext_resource", id: idVal.value };
         }
         if (idVal.kind === "int") {
-          return { kind: "ext_resource", id: String(idVal.value) };
+          return { kind: "ext_resource", id: numericText(idVal) };
         }
         throw new Error("Invalid ExtResource arg");
       }
@@ -225,7 +226,7 @@ class ValueParser {
           return { kind: "sub_resource", id: idVal.value };
         }
         if (idVal.kind === "int") {
-          return { kind: "sub_resource", id: String(idVal.value) };
+          return { kind: "sub_resource", id: numericText(idVal) };
         }
         throw new Error("Invalid SubResource arg");
       }
@@ -339,11 +340,10 @@ class ValueParser {
     const raw = m[0];
     this.pos += raw.length;
     const isFloat = raw.includes(".") || raw.includes("e") || raw.includes("E");
-    const num = Number(raw);
     if (isFloat) {
-      return { kind: "float", value: num, raw };
+      return { kind: "float", value: Number(raw), raw };
     }
-    return { kind: "int", value: num };
+    return integerLiteral(raw);
   }
 
   private parseArray(): TresValue {

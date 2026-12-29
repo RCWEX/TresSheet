@@ -31,6 +31,7 @@ import {
 } from "../godot/types";
 import { LocalizationEntry } from "../godot/localizationCsv";
 import { formatTresValue } from "../godot/tresSerializer";
+import { numericText } from "../godot/numericValue";
 import { isFieldValueEqualToDefault } from "../godot/dirtyState";
 import {
   buildTypedArrayValue,
@@ -257,7 +258,7 @@ export function summarizeSubResource(
       } else if (val.kind === "string" || val.kind === "string_name") {
         if (val.value) interesting.push(val.value.slice(0, 14));
       } else if (val.kind === "int" || val.kind === "float") {
-        interesting.push(String(val.value));
+        interesting.push(numericText(val));
       } else if (val.kind === "bool") {
         interesting.push(`${fDef.name}:${val.value ? "✓" : "✗"}`);
       }
@@ -280,7 +281,7 @@ export function summarizeSubResource(
     } else if (prop.value.kind === "string" || prop.value.kind === "string_name") {
       rendered = prop.value.value.slice(0, 14);
     } else if (prop.value.kind === "int" || prop.value.kind === "float") {
-      rendered = String(prop.value.value);
+      rendered = numericText(prop.value);
     } else if (prop.value.kind === "bool") {
       rendered = `${prop.key}:${prop.value.value ? "✓" : "✗"}`;
     } else if (prop.value.kind === "vector2" || prop.value.kind === "vector2i") {
@@ -301,7 +302,7 @@ export function summarizeSubResource(
         const hit = opts.find((o) => o.value === defVal);
         if (hit) interesting.push(hit.name);
       } else if (f.defaultValue?.kind === "int" || f.defaultValue?.kind === "float") {
-        interesting.push(`${f.defaultValue.value}`);
+        interesting.push(numericText(f.defaultValue));
       }
     }
   }
@@ -1494,7 +1495,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
       return it.value.split("/").pop() || it.value || '""';
     }
     if (it.kind === "bool") return it.value ? "true" : "false";
-    if (it.kind === "int" || it.kind === "float") return String(it.value);
+    if (it.kind === "int" || it.kind === "float") return numericText(it);
     if (it.kind === "vector2" || it.kind === "vector2i") return `(${it.x},${it.y})`;
     if (it.kind === "color") return rgbaToHex(it.r, it.g, it.b).toUpperCase();
     if (it.kind === "ext_resource") {
@@ -2019,7 +2020,7 @@ const PrimitiveOrPathArrayEditor: React.FC<PrimitiveOrPathArrayEditorProps> = ({
                           value={
                             it.kind === "int" || it.kind === "float" ? it.value : 0
                           }
-                          format={String}
+                          format={() => numericText(it)}
                           parse={
                             field.elementKind === "float"
                               ? parseStrictFloat
@@ -2797,7 +2798,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           }}
           className={`${baseInputCls} !hover:bg-transparent flex items-center font-mono tabular-nums select-none cursor-default truncate ${colorCls}`}
         >
-          <span className="truncate">{String(numVal)}</span>
+          <span className="truncate">{numericText(effective)}</span>
         </div>
       );
     }
@@ -2820,7 +2821,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           }}
           className={`${baseInputCls} flex items-center font-mono tabular-nums select-none cursor-default truncate ${colorCls}`}
         >
-          <span className="truncate">{String(numVal)}</span>
+          <span className="truncate">{numericText(effective)}</span>
         </div>
       );
     }
@@ -2829,7 +2830,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
       <DraftParsedInput
         key={gridManaged ? `edit_${editRequest?.token ?? 0}` : undefined}
         value={numVal}
-        format={String}
+        format={() => numericText(effective)}
         parse={field.kind === "int" ? parseStrictInt : parseStrictFloat}
         inputMode={field.kind === "int" ? "numeric" : "decimal"}
         tooltip={rangeTitle}
@@ -4573,7 +4574,7 @@ export const CellEditor: React.FC<CellEditorProps> = ({
           return it.value.split("/").pop() || it.value || '""';
         }
         if (it.kind === "bool") return it.value ? "true" : "false";
-        if (it.kind === "int" || it.kind === "float") return String(it.value);
+        if (it.kind === "int" || it.kind === "float") return numericText(it);
         if (it.kind === "vector2" || it.kind === "vector2i") {
           return `(${it.x},${it.y})`;
         }

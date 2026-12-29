@@ -119,7 +119,7 @@ export type TresTypedArrayElement = TresTypedElement;
 export type TresValue =
   | { kind: "null" }
   | { kind: "bool"; value: boolean }
-  | { kind: "int"; value: number }
+  | { kind: "int"; value: number; raw?: string }
   | { kind: "float"; value: number; raw?: string }
   | { kind: "string"; value: string }
   | { kind: "string_name"; value: string }

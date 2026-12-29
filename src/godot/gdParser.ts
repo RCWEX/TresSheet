@@ -9,6 +9,7 @@ import {
   GdScriptFileInput,
   TresValue,
 } from "./types";
+import { integerLiteral } from "./numericValue";
 
 const BUILTIN_EXT_RESOURCE_TYPES = new Set([
   "Texture",
@@ -738,6 +739,7 @@ function parseDefaultValue(
   if (t === "false") return { kind: "bool", value: false };
 
   if (kind === "int" || kind === "flags") {
+    if (/^[+-]?\d+$/.test(t)) return integerLiteral(t);
     const n = Number(t);
     if (Number.isFinite(n)) return { kind: "int", value: Math.trunc(n) };
   }

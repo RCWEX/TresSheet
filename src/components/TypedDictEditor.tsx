@@ -10,6 +10,7 @@ import {
   TresValue,
 } from "../godot/types";
 import { formatTresValue } from "../godot/tresSerializer";
+import { numericText } from "../godot/numericValue";
 import {
   buildTypedDictValue,
   createSubResourceForClass,
@@ -96,7 +97,7 @@ export function formatDictAtomChip(
     return val.value;
   }
   if (val.kind === "bool") return val.value ? "true" : "false";
-  if (val.kind === "int" || val.kind === "float") return String(val.value);
+  if (val.kind === "int" || val.kind === "float") return numericText(val);
   if (val.kind === "vector2" || val.kind === "vector2i") {
     return `(${val.x},${val.y})`;
   }
@@ -230,7 +231,7 @@ export const TypedDictKeyControl: React.FC<TypedDictKeyControlProps> = ({
   // Local text draft for String / StringName / int / float / flags keys
   const formatTextKey = (k: TresValue): string => {
     if (k.kind === "string" || k.kind === "string_name") return k.value;
-    if (k.kind === "int" || k.kind === "float") return String(k.value);
+    if (k.kind === "int" || k.kind === "float") return numericText(k);
     return "";
   };
   const [textDraft, setTextDraft] = useState<string>(() =>
@@ -1452,7 +1453,7 @@ const TypedDictSimpleValueControl: React.FC<
   return (
     <DraftParsedInput
       value={numVal}
-      format={String}
+      format={() => numericText(value)}
       parse={isFloat ? parseStrictFloat : parseStrictInt}
       inputMode={isFloat ? "decimal" : "numeric"}
       onCommit={(v) =>
