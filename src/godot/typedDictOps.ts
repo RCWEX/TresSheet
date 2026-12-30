@@ -6,6 +6,7 @@ import {
   TresDocument,
   TresValue,
 } from "./types";
+import { numericValuesEqual, numsEqual as dictNumsEqual } from "./numericValue";
 import { FLATTENABLE_ARRAY_ELEMENT_KINDS } from "./flattenedArrayOps";
 import {
   buildTypedDictValue,
@@ -302,13 +303,6 @@ export function getDictEntryDefaultValue(
   }
 }
 
-function dictNumsEqual(a: number, b: number): boolean {
-  const na = Object.is(a, -0) ? 0 : a;
-  const nb = Object.is(b, -0) ? 0 : b;
-  if (Number.isNaN(na) && Number.isNaN(nb)) return true;
-  return Math.abs(na - nb) <= 1e-9;
-}
-
 /**
  * Semantic equality comparison for two dictionary keys.
  * External resource keys (`ext_resource`) are compared strictly by resolved `res://` path
@@ -325,7 +319,7 @@ export function areDictKeysEqual(
     (keyA.kind === "int" || keyA.kind === "float") &&
     (keyB.kind === "int" || keyB.kind === "float")
   ) {
-    return dictNumsEqual(keyA.value, keyB.value);
+    return numericValuesEqual(keyA, keyB);
   }
   if (keyA.kind !== keyB.kind) return false;
 

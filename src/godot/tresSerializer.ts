@@ -62,7 +62,7 @@ export function formatTresValue(val: TresValue): string {
     case "bool":
       return val.value ? "true" : "false";
     case "int":
-      return String(Math.trunc(val.value));
+      return val.raw ?? String(Math.trunc(val.value));
     case "float":
       return val.raw !== undefined ? val.raw : formatFloat(val.value);
     case "string":
