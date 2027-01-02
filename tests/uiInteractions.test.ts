@@ -1,9 +1,20 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { buildGdProjectIndex } from "../src/godot/gdParser";
 import {
+  createSubResourceForClass,
   getSubResourceClassChoices,
   resolveSingleSubResourceCellMode,
+  resolveSubResourceClass,
 } from "../src/godot/subResourceOps";
+import { summarizeSubResource } from "../src/components/CellEditor";
+import {
+  isTresResourcePath,
+  resolveJumpableTresSheet,
+} from "../src/utils/sheetNavigation";
+import { LoadedTresRow, SheetConfig } from "../src/types/workspace";
 import { GdFieldDef } from "../src/godot/types";
 import {
   clampSidebarWidth,
@@ -859,5 +870,332 @@ extends Resource
     expect(removeSheetFlattenedFields(withTwoSheets, "sheet_a")).toEqual({
       sheet_b: { tags: true },
     });
+  });
+});
+
+function collectHookRuleViolations(filePath: string): string[] {
+  const sourceText = fs.readFileSync(filePath, "utf8");
+  const sf = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  );
+  const violations: string[] = [];
+
+  const isHookCallName = (name: string) => /^use[A-Z0-9_]/.test(name);
+
+  const getCalleeName = (expr: ts.Expression): string | null => {
+    if (ts.isIdentifier(expr)) return expr.text;
+    if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+    return null;
+  };
+
+  const inspectBlock = (
+    block: ts.Block,
+    ownerName: string,
+    isConditionalContext: boolean
+  ) => {
+    let seenReturn = false;
+
+    const visitExpr = (node: ts.Node, conditional: boolean) => {
+      // Do not descend into nested function declarations/arrows (they have their own hook scope)
+      if (
+        ts.isFunctionLike(node) &&
+        node !== block.parent
+      ) {
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const name = getCalleeName(node.expression);
+        if (name && isHookCallName(name)) {
+          if (conditional || seenReturn) {
+            const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            violations.push(
+              `${path.basename(filePath)}:${line + 1} (${ownerName}): ${name} called ${
+                seenReturn ? "after early return" : "conditionally"
+              }`
+            );
+          }
+        }
+      }
+      if (ts.isConditionalExpression(node)) {
+        visitExpr(node.condition, conditional);
+        visitExpr(node.whenTrue, true);
+        visitExpr(node.whenFalse, true);
+        return;
+      }
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+          node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+      ) {
+        visitExpr(node.left, conditional);
+        visitExpr(node.right, true);
+        return;
+      }
+      ts.forEachChild(node, (child) => visitExpr(child, conditional));
+    };
+
+    for (const stmt of block.statements) {
+      if (ts.isReturnStatement(stmt)) {
+        if (stmt.expression) {
+          visitExpr(stmt.expression, isConditionalContext);
+        }
+        seenReturn = true;
+        continue;
+      }
+      if (
+        ts.isIfStatement(stmt) ||
+        ts.isSwitchStatement(stmt) ||
+        ts.isForStatement(stmt) ||
+        ts.isForOfStatement(stmt) ||
+        ts.isForInStatement(stmt) ||
+        ts.isWhileStatement(stmt) ||
+        ts.isDoStatement(stmt)
+      ) {
+        visitExpr(stmt, true);
+        continue;
+      }
+      if (ts.isTryStatement(stmt)) {
+        inspectBlock(stmt.tryBlock, ownerName, isConditionalContext || seenReturn);
+        if (stmt.catchClause) {
+          inspectBlock(stmt.catchClause.block, ownerName, true);
+        }
+        if (stmt.finallyBlock) {
+          inspectBlock(stmt.finallyBlock, ownerName, isConditionalContext || seenReturn);
+        }
+        continue;
+      }
+      visitExpr(stmt, isConditionalContext || seenReturn);
+    }
+  };
+
+  const walk = (node: ts.Node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      /^(?:[A-Z]|use[A-Z])/.test(node.name.text) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) ||
+        ts.isFunctionExpression(node.initializer)) &&
+      ts.isBlock(node.initializer.body)
+    ) {
+      inspectBlock(node.initializer.body, node.name.text, false);
+    } else if (
+      ts.isFunctionDeclaration(node) &&
+      node.name &&
+      /^(?:[A-Z]|use[A-Z])/.test(node.name.text) &&
+      node.body
+    ) {
+      inspectBlock(node.body, node.name.text, false);
+    }
+    ts.forEachChild(node, walk);
+  };
+
+  walk(sf);
+  return violations;
+}
+
+describe("Task 1 regression: Rules of Hooks & SubResource creation resilience", () => {
+  it("contains zero conditional or post-early-return React hook calls in SubResourceDrawer and all components", () => {
+    const componentsDir = path.resolve(process.cwd(), "src/components");
+    const files = fs
+      .readdirSync(componentsDir)
+      .filter((f) => f.endsWith(".tsx"))
+      .map((f) => path.join(componentsDir, f));
+
+    expect(files.some((f) => f.endsWith("SubResourceDrawer.tsx"))).toBe(true);
+    const allViolations = files.flatMap((f) => collectHookRuleViolations(f));
+    expect(allViolations).toEqual([]);
+  });
+
+  it("safely resolves and summarizes newly created, unknown, and script-less SubResources without throwing", () => {
+    const index = buildGdProjectIndex(
+      [
+        {
+          resPath: "res://scripts/effect.gd",
+          uid: "uid://eff_base",
+          content: `
+class_name EffectData
+extends Resource
+@export var power: int = 10
+`,
+        },
+        {
+          resPath: "res://scripts/fire_effect.gd",
+          uid: "uid://eff_fire",
+          content: `
+class_name FireEffectData
+extends EffectData
+@export var burn_ticks: int = 3
+`,
+        },
+      ],
+      {
+        "res://scripts/effect.gd": "uid://eff_base",
+        "res://scripts/fire_effect.gd": "uid://eff_fire",
+      },
+      ["res://scripts/effect.gd", "res://scripts/fire_effect.gd"],
+      {}
+    );
+
+    const doc: TresDocument = {
+      header: { type: "Resource", format: 3, attrs: {} },
+      extResources: [],
+      subResources: [],
+      resource: { properties: [] },
+      rawTrailing: "",
+    };
+
+    const created = createSubResourceForClass(doc, "FireEffectData", index);
+    expect(resolveSubResourceClass(doc, created, index)?.className).toBe(
+      "FireEffectData"
+    );
+    expect(summarizeSubResource(doc, created, index).className).toBe(
+      "FireEffectData"
+    );
+
+    // Unknown class / missing script fallback must not throw
+    const unknownSub = createSubResourceForClass(doc, "NonExistentEffect", index);
+    expect(resolveSubResourceClass(doc, unknownSub, index)).toBeUndefined();
+    expect(() => summarizeSubResource(doc, unknownSub, index)).not.toThrow();
+  });
+});
+
+describe("Task 2: Drawer external .tres jump-to-sheet resolution", () => {
+  const index = buildGdProjectIndex(
+    [
+      {
+        resPath: "res://scripts/item.gd",
+        content: `
+class_name ItemData
+extends Resource
+@export var title: String = ""
+`,
+      },
+      {
+        resPath: "res://scripts/weapon.gd",
+        content: `
+class_name WeaponData
+extends ItemData
+@export var damage: int = 5
+`,
+      },
+      {
+        resPath: "res://scripts/other.gd",
+        content: `
+class_name OtherData
+extends Resource
+`,
+      },
+    ],
+    {},
+    [
+      "res://data/items/potion.tres",
+      "res://data/items/weapons/sword.tres",
+      "res://data/unmapped/misc.tres",
+      "res://icons/sword.png",
+      "res://scenes/hero.tscn",
+    ],
+    {
+      "res://data/items/potion.tres": "ItemData",
+      "res://data/items/weapons/sword.tres": "WeaponData",
+      "res://data/unmapped/misc.tres": "OtherData",
+    }
+  );
+
+  const sheets: SheetConfig[] = [
+    {
+      id: "sheet_items",
+      name: "Items",
+      className: "ItemData",
+      dirRelPath: "data/items",
+    },
+    {
+      id: "sheet_weapons",
+      name: "Weapons",
+      className: "ItemData",
+      dirRelPath: "data/items/weapons",
+    },
+  ];
+
+  const dummyDoc: TresDocument = {
+    header: { type: "Resource", scriptClass: "ItemData", format: 3, attrs: {} },
+    extResources: [],
+    subResources: [],
+    resource: { properties: [] },
+    rawTrailing: "",
+  };
+
+  const rowsBySheet: Record<string, LoadedTresRow[]> = {
+    sheet_items: [
+      {
+        resPath: "res://data/items/potion.tres",
+        absPath: "/proj/data/items/potion.tres",
+        relToDir: "potion.tres",
+        fileName: "potion.tres",
+        originalContent: "",
+        baselineDoc: dummyDoc,
+        doc: dummyDoc,
+        mtimeMs: 100,
+        dirtyFields: [],
+        isDirty: false,
+      },
+    ],
+  };
+
+  it("identifies only .tres paths as jumpable", () => {
+    expect(isTresResourcePath("res://data/items/potion.tres")).toBe(true);
+    expect(isTresResourcePath("res://data/items/POTION.TRES")).toBe(true);
+    expect(isTresResourcePath("res://icons/sword.png")).toBe(false);
+    expect(isTresResourcePath("res://scenes/hero.tscn")).toBe(false);
+    expect(isTresResourcePath("")).toBe(false);
+    expect(isTresResourcePath(null)).toBe(false);
+  });
+
+  it("resolves loaded rows, specific directory + subclass fallback, unmapped .tres, and non-.tres", () => {
+    // 1. Authoritative loaded row hit
+    expect(
+      resolveJumpableTresSheet(
+        "res://data/items/potion.tres",
+        sheets,
+        rowsBySheet,
+        index
+      )?.id
+    ).toBe("sheet_items");
+
+    // 2. Unloaded .tres matched via most-specific directory + class inheritance (WeaponData extends ItemData)
+    expect(
+      resolveJumpableTresSheet(
+        "res://data/items/weapons/sword.tres",
+        sheets,
+        rowsBySheet,
+        index
+      )?.id
+    ).toBe("sheet_weapons");
+
+    // 3. Unmapped .tres returns null
+    expect(
+      resolveJumpableTresSheet(
+        "res://data/unmapped/misc.tres",
+        sheets,
+        rowsBySheet,
+        index
+      )
+    ).toBeNull();
+
+    // 4. Non-.tres files always return null
+    expect(
+      resolveJumpableTresSheet("res://icons/sword.png", sheets, rowsBySheet, index)
+    ).toBeNull();
+    expect(
+      resolveJumpableTresSheet("res://scenes/hero.tscn", sheets, rowsBySheet, index)
+    ).toBeNull();
+    expect(
+      resolveJumpableTresSheet("", sheets, rowsBySheet, index)
+    ).toBeNull();
   });
 });

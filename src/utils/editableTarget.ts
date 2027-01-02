@@ -76,3 +76,39 @@ export function isEditableContextMenuTarget(target: EventTarget | null): boolean
   }
   return false;
 }
+
+/**
+ * Returns true if `activeEl` is currently an active text-editing control
+ * (text-like `<input>`, `<textarea>`, or `contenteditable`) where an automatic
+ * background refresh should be deferred.
+ *
+ * Crucially excludes DataGrid's hidden IME capture proxy (`[data-ime-proxy="true"]`)
+ * when idle (`value === ""`), since DataGrid keeps it focused whenever a cell is
+ * merely selected. If the IME proxy has buffered text (`value !== ""`), it is
+ * treated as active text editing.
+ */
+export function isActiveElementTextEditing(activeEl: Element | null): boolean {
+  if (!activeEl) return false;
+
+  const htmlEl = activeEl as HTMLElement;
+  if (htmlEl.dataset?.imeProxy === "true") {
+    const val = (activeEl as HTMLInputElement).value ?? "";
+    return val.length > 0;
+  }
+
+  const tag = (activeEl.tagName || "").toLowerCase();
+  if (tag === "textarea") {
+    return true;
+  }
+
+  if (tag === "input") {
+    const inputType = ((activeEl as HTMLInputElement).type || "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+
+  if (htmlEl.isContentEditable) {
+    return true;
+  }
+
+  return false;
+}

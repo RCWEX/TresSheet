@@ -1,4 +1,6 @@
 import React, {
+  createContext,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -8,6 +10,7 @@ import React, {
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
+  ArrowUpRight,
   FileCode2,
   FileImage,
   FolderOpen,
@@ -23,8 +26,21 @@ import {
   computeFixedPopoverLayout,
   shouldDismissPopoverOnScroll,
 } from "../utils/pickerLayout";
+import {
+  isTresResourcePath,
+  type ResourceJumpController,
+} from "../utils/sheetNavigation";
 import { ProjectImageThumb } from "./ProjectImageThumb";
 import { useI18n } from "../i18n";
+
+/**
+ * Optional context provided by `SubResourceDrawer` so any `ExtResourcePicker`
+ * inside the drawer (including nested cards and portal popovers) can jump to
+ * the owning sheet of a referenced external `.tres` resource.
+ */
+export const ResourceJumpContext = createContext<ResourceJumpController | null>(
+  null
+);
 
 interface ExtResourcePickerProps {
   projectRoot: string | null;
@@ -223,6 +239,7 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
   clearButtonMode = "always",
 }) => {
   const { t, tPlural } = useI18n();
+  const resourceJump = useContext(ResourceJumpContext);
   const [open, setOpen] = useState(Boolean(autoOpenOnMount));
   const prevOpenRef = useRef(Boolean(autoOpenOnMount));
   useEffect(() => {
@@ -383,6 +400,10 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
 
   const valueTextCls = isDefaultValue ? "text-[#71717a]" : "text-[#e4e4e7]";
   const useSelectOnlyMode = selectOnlyOnClick && !inlineCompact;
+  const showTresJumpButton = Boolean(resourceJump && isTresResourcePath(currentPath));
+  const jumpMatchedSheet = showTresJumpButton && resourceJump
+    ? resourceJump.resolveSheet(currentPath)
+    : null;
 
   return (
     <div
@@ -550,6 +571,44 @@ export const ExtResourcePicker: React.FC<ExtResourcePickerProps> = ({
           }`}
         >
           <FolderOpen className="w-3 h-3" />
+        </button>
+      )}
+
+      {showTresJumpButton && resourceJump && (
+        <button
+          type="button"
+          tabIndex={-1}
+          data-no-cell-select="true"
+          aria-disabled={!jumpMatchedSheet}
+          data-tooltip={
+            jumpMatchedSheet
+              ? t("grid.action.jumpToSheet", { name: jumpMatchedSheet.name })
+              : t("grid.action.unmappedSheet")
+          }
+          aria-label={
+            jumpMatchedSheet
+              ? t("grid.action.jumpToSheet", { name: jumpMatchedSheet.name })
+              : t("grid.action.unmappedSheet")
+          }
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.currentTarget.blur();
+            if (!jumpMatchedSheet) return;
+            setOpen(false);
+            if (document.activeElement instanceof HTMLElement) {
+              document.activeElement.blur();
+            }
+            resourceJump.onJump(jumpMatchedSheet.id, currentPath);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className={`p-0.5 rounded shrink-0 transition-colors ${
+            jumpMatchedSheet
+              ? "text-[#7ea1e8] hover:text-[#e4e4e7] hover:bg-[#303038] cursor-pointer"
+              : "text-[#52525b] opacity-45 cursor-not-allowed"
+          }`}
+        >
+          <ArrowUpRight className="w-3 h-3" />
         </button>
       )}
 

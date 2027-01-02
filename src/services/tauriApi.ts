@@ -6,10 +6,15 @@ import {
   BatchWriteResult,
   ConflictEntry,
   GodotProjectScanResult,
+  ProjectFileStamp,
   TresFileEntry,
   WorkspaceConfig,
   WriteFileRequest,
 } from "../types/workspace";
+import {
+  NATIVE_DIALOG_FOCUS_COOLDOWN_MS,
+  nativeDialogFocusGuard,
+} from "../utils/focusAutoRefresh";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -22,18 +27,23 @@ export async function pickDirectoryDialog(
   title: string,
   defaultPath?: string
 ): Promise<string | null> {
-  if (!isTauriRuntime()) {
-    const manual = window.prompt(title, defaultPath ?? "");
-    return manual && manual.trim() ? manual.trim() : null;
+  nativeDialogFocusGuard.beginNativeDialog();
+  try {
+    if (!isTauriRuntime()) {
+      const manual = window.prompt(title, defaultPath ?? "");
+      return manual && manual.trim() ? manual.trim() : null;
+    }
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title,
+      defaultPath,
+    });
+    if (typeof selected === "string") return selected;
+    return null;
+  } finally {
+    nativeDialogFocusGuard.endNativeDialog(NATIVE_DIALOG_FOCUS_COOLDOWN_MS);
   }
-  const selected = await open({
-    directory: true,
-    multiple: false,
-    title,
-    defaultPath,
-  });
-  if (typeof selected === "string") return selected;
-  return null;
 }
 
 let devFixtureCache: (GodotProjectScanResult & { tresFiles: TresFileEntry[] }) | null = null;
@@ -53,6 +63,17 @@ export async function scanGodotProject(
     return getDevFixtures();
   }
   return invoke<GodotProjectScanResult>("scan_godot_project", { projectRoot });
+}
+
+export async function fingerprintGodotProject(
+  projectRoot: string
+): Promise<ProjectFileStamp[] | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<ProjectFileStamp[]>("fingerprint_godot_project", {
+    projectRoot,
+  });
 }
 
 export async function readTresFilesInDir(

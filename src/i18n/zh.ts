@@ -35,6 +35,7 @@ export const zh = {
   "app.toast.zoomReset": "界面缩放已重置为 100%",
   "app.toast.zoomChanged": "界面缩放：{percent}%",
   "app.toast.externalReload": "检测到外部修改，已重新加载 {files}",
+  "app.toast.autoSyncedExternal": "已自动同步外部文件改动",
   "app.toast.listSeparator": "、",
   "app.toast.clonedNew": "已克隆新建 {fileName}（uid: {uid}）",
   "app.toast.copiedFullTres": "已复制 {fileName} 全文",
@@ -415,6 +416,14 @@ export const zh = {
   "backend.writeFileFailed": "写入文件失败 ({path}): {detail}",
   "backend.replaceFileFailed": "替换目标文件失败 ({path}): {detail}",
   "backend.backupFileFailed": "备份原文件失败 ({path}): {detail}",
+
+  // ErrorBoundary
+  "errorBoundary.title": "界面渲染发生异常",
+  "errorBoundary.description": "当前视图遇到了未预期的渲染错误。您可以重试恢复，或重新加载界面；未保存的数据不会自动覆写磁盘。",
+  "errorBoundary.copyDetails": "复制错误详情",
+  "errorBoundary.copied": "已复制",
+  "errorBoundary.retry": "重试",
+  "errorBoundary.reload": "重新加载",
 } as const;
 
 export type I18nKey = keyof typeof zh;

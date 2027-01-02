@@ -37,6 +37,7 @@ export const en: Record<I18nKey, string> = {
   "app.toast.zoomReset": "UI zoom reset to 100%",
   "app.toast.zoomChanged": "UI zoom: {percent}%",
   "app.toast.externalReload": "External changes detected, reloaded {files}",
+  "app.toast.autoSyncedExternal": "Auto-synced external file changes",
   "app.toast.listSeparator": ", ",
   "app.toast.clonedNew": "Cloned {fileName} (uid: {uid})",
   "app.toast.copiedFullTres": "Copied full text of {fileName}",
@@ -417,4 +418,12 @@ export const en: Record<I18nKey, string> = {
   "backend.writeFileFailed": "Failed to write file ({path}): {detail}",
   "backend.replaceFileFailed": "Failed to replace target file ({path}): {detail}",
   "backend.backupFileFailed": "Failed to back up original file ({path}): {detail}",
+
+  // ErrorBoundary
+  "errorBoundary.title": "Something went wrong",
+  "errorBoundary.description": "An unexpected rendering error occurred. You can retry or reload the window; unsaved edits will not overwrite disk files automatically.",
+  "errorBoundary.copyDetails": "Copy Error Details",
+  "errorBoundary.copied": "Copied",
+  "errorBoundary.retry": "Retry",
+  "errorBoundary.reload": "Reload",
 };

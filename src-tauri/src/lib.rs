@@ -40,6 +40,14 @@ pub struct ScannedCsvFile {
     pub mtime_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFileStamp {
+    pub res_path: String,
+    pub mtime_ms: u64,
+    pub size: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GodotProjectScanResult {
@@ -51,6 +59,8 @@ pub struct GodotProjectScanResult {
     pub tres_headers: Vec<ScannedTresHeader>,
     pub csv_files: Vec<ScannedCsvFile>,
     pub registered_translations: Vec<String>,
+    pub file_stamps: Vec<ProjectFileStamp>,
+    pub read_errors: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +103,7 @@ pub struct ConflictEntry {
 pub struct WrittenFileInfo {
     pub abs_path: String,
     pub mtime_ms: u64,
+    pub size: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,13 +133,42 @@ fn is_ignored_dir(entry: &DirEntry) -> bool {
     )
 }
 
+fn file_mtime_and_size(path: &Path) -> (u64, u64) {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (mtime, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
 fn file_mtime_ms(path: &Path) -> u64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    file_mtime_and_size(path).0
+}
+
+fn is_tracked_stamp_file(res_path: &str, ext: &str, size: u64) -> bool {
+    if res_path == "res://project.godot" {
+        return true;
+    }
+    match ext {
+        "gd" | "uid" | "tres" => true,
+        "csv" => size <= 16 * 1024 * 1024,
+        _ => false,
+    }
+}
+
+/// Returns true for transient I/O errors (e.g. Windows sharing/lock violations or
+/// mid-rename NotFound while Godot is writing), while excluding permanent UTF-8
+/// decoding errors (`ErrorKind::InvalidData`) so unrelated non-UTF-8 files never
+/// permanently block auto-refresh.
+fn is_transient_io_error(err: &std::io::Error) -> bool {
+    err.kind() != std::io::ErrorKind::InvalidData
 }
 
 fn to_res_path(root: &Path, full: &Path) -> Option<String> {
@@ -336,7 +376,7 @@ fn portable_config_path() -> Result<PathBuf, String> {
     Ok(data_dir.join("workspace.json"))
 }
 
-fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
+fn atomic_write_text(path: &Path, content: &str) -> Result<(u64, u64), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory ({}): {}", parent.display(), e))?;
@@ -380,7 +420,53 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<u64, String> {
         })?;
     }
 
-    Ok(file_mtime_ms(path))
+    Ok(file_mtime_and_size(path))
+}
+
+#[tauri::command]
+fn fingerprint_godot_project(project_root: String) -> Result<Vec<ProjectFileStamp>, String> {
+    let root = PathBuf::from(&project_root);
+    let project_file = root.join("project.godot");
+    if !project_file.is_file() {
+        return Err(format!(
+            "Not a valid Godot project (project.godot not found): {}",
+            project_root
+        ));
+    }
+
+    let mut file_stamps = Vec::new();
+    let walker = WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(res_path) = to_res_path(&root, path) else {
+            continue;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "import" {
+            continue;
+        }
+        let (mtime_ms, size) = file_mtime_and_size(path);
+        if is_tracked_stamp_file(&res_path, &ext, size) {
+            file_stamps.push(ProjectFileStamp {
+                res_path,
+                mtime_ms,
+                size,
+            });
+        }
+    }
+
+    file_stamps.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+    Ok(file_stamps)
 }
 
 #[tauri::command]
@@ -394,7 +480,16 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
         ));
     }
 
-    let project_godot_text = fs::read_to_string(&project_file).unwrap_or_default();
+    let mut read_errors = Vec::new();
+    let project_godot_text = match fs::read_to_string(&project_file) {
+        Ok(text) => text,
+        Err(err) => {
+            if is_transient_io_error(&err) {
+                read_errors.push("res://project.godot".to_string());
+            }
+            String::new()
+        }
+    };
     let project_name = parse_project_name(&project_godot_text);
     let registered_translations = parse_registered_translations(&project_godot_text);
 
@@ -403,6 +498,7 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
     let mut project_files = Vec::new();
     let mut tres_headers = Vec::new();
     let mut csv_files = Vec::new();
+    let mut file_stamps = Vec::new();
 
     let walker = WalkDir::new(&root)
         .into_iter()
@@ -422,62 +518,96 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        if ext == "import" {
+            continue;
+        }
+
+        let (mtime_ms, size) = file_mtime_and_size(path);
+        if is_tracked_stamp_file(&res_path, &ext, size) {
+            file_stamps.push(ProjectFileStamp {
+                res_path: res_path.clone(),
+                mtime_ms,
+                size,
+            });
+        }
+
         if ext == "uid" {
-            if let Ok(content) = fs::read_to_string(path) {
-                if let Some(uid) = extract_uid_from_text(&content) {
-                    if let Some(target_res) = res_path.strip_suffix(".uid") {
-                        uid_map.insert(target_res.to_string(), uid);
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    if let Some(uid) = extract_uid_from_text(&content) {
+                        if let Some(target_res) = res_path.strip_suffix(".uid") {
+                            uid_map.insert(target_res.to_string(), uid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if is_transient_io_error(&err) {
+                        read_errors.push(res_path);
                     }
                 }
             }
             continue;
         }
 
-        if ext == "import" {
-            continue;
-        }
-
         project_files.push(res_path.clone());
 
         if ext == "gd" {
-            if let Ok(content) = fs::read_to_string(path) {
-                gd_files.push(ScannedGdFile {
-                    res_path,
-                    abs_path: path.to_string_lossy().to_string(),
-                    content,
-                    mtime_ms: file_mtime_ms(path),
-                });
-            }
-        } else if ext == "tres" {
-            if let Ok(content) = fs::read_to_string(path) {
-                let first_line = content
-                    .trim_start_matches('\u{feff}')
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(uid) = extract_uid_from_text(&first_line) {
-                    uid_map.insert(res_path.clone(), uid);
-                }
-                tres_headers.push(ScannedTresHeader {
-                    res_path,
-                    abs_path: path.to_string_lossy().to_string(),
-                    first_line,
-                    mtime_ms: file_mtime_ms(path),
-                });
-            }
-        } else if ext == "csv" {
-            let too_large = fs::metadata(path)
-                .map(|m| m.len() > 16 * 1024 * 1024)
-                .unwrap_or(false);
-            if !too_large {
-                if let Ok(content) = fs::read_to_string(path) {
-                    csv_files.push(ScannedCsvFile {
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    gd_files.push(ScannedGdFile {
                         res_path,
                         abs_path: path.to_string_lossy().to_string(),
                         content,
-                        mtime_ms: file_mtime_ms(path),
+                        mtime_ms,
                     });
+                }
+                Err(err) => {
+                    if is_transient_io_error(&err) {
+                        read_errors.push(res_path);
+                    }
+                }
+            }
+        } else if ext == "tres" {
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    let first_line = content
+                        .trim_start_matches('\u{feff}')
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(uid) = extract_uid_from_text(&first_line) {
+                        uid_map.insert(res_path.clone(), uid);
+                    }
+                    tres_headers.push(ScannedTresHeader {
+                        res_path,
+                        abs_path: path.to_string_lossy().to_string(),
+                        first_line,
+                        mtime_ms,
+                    });
+                }
+                Err(err) => {
+                    if is_transient_io_error(&err) {
+                        read_errors.push(res_path);
+                    }
+                }
+            }
+        } else if ext == "csv" {
+            if size <= 16 * 1024 * 1024 {
+                match fs::read_to_string(path) {
+                    Ok(content) => {
+                        csv_files.push(ScannedCsvFile {
+                            res_path,
+                            abs_path: path.to_string_lossy().to_string(),
+                            content,
+                            mtime_ms,
+                        });
+                    }
+                    Err(err) => {
+                        if is_transient_io_error(&err) {
+                            read_errors.push(res_path);
+                        }
+                    }
                 }
             }
         }
@@ -487,6 +617,9 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
     gd_files.sort_by(|a, b| a.res_path.cmp(&b.res_path));
     tres_headers.sort_by(|a, b| a.res_path.cmp(&b.res_path));
     csv_files.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+    file_stamps.sort_by(|a, b| a.res_path.cmp(&b.res_path));
+    read_errors.sort();
+    read_errors.dedup();
 
     Ok(GodotProjectScanResult {
         project_root,
@@ -497,6 +630,8 @@ fn scan_godot_project(project_root: String) -> Result<GodotProjectScanResult, St
         tres_headers,
         csv_files,
         registered_translations,
+        file_stamps,
+        read_errors,
     })
 }
 
@@ -653,9 +788,10 @@ fn write_files_atomic(
     for req in files {
         let path = PathBuf::from(&req.abs_path);
         match atomic_write_text(&path, &req.content) {
-            Ok(new_mtime) => written.push(WrittenFileInfo {
+            Ok((new_mtime, new_size)) => written.push(WrittenFileInfo {
                 abs_path: req.abs_path,
                 mtime_ms: new_mtime,
+                size: new_size,
             }),
             Err(err) => {
                 return BatchWriteResult {
@@ -816,6 +952,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            fingerprint_godot_project,
             scan_godot_project,
             read_tres_files_in_dir,
             read_text_file,
@@ -879,6 +1016,64 @@ locale/translations=PackedStringArray("res://wrong_section.en.translation")
         assert!(validate_path_in_project(&base, &existing_csv).is_ok());
         assert!(validate_path_in_project(&base, &sub.join("new_sub/new.tres")).is_ok());
         assert!(validate_path_in_project(&base, &base.join("../outside.csv")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_filters_ignored_dirs_tracks_changes_and_matches_scan() {
+        let base = std::env::temp_dir().join(format!(
+            "tressheet_fp_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data/items")).unwrap();
+        fs::create_dir_all(base.join("scripts")).unwrap();
+        fs::create_dir_all(base.join("localization")).unwrap();
+        fs::create_dir_all(base.join(".godot")).unwrap();
+        fs::create_dir_all(base.join("addons/third_party")).unwrap();
+        fs::create_dir_all(base.join("legacy")).unwrap();
+
+        fs::write(base.join("project.godot"), "[application]\nconfig/name=\"FP\"\n").unwrap();
+        fs::write(base.join("scripts/item.gd"), "class_name ItemData\nextends Resource\n").unwrap();
+        fs::write(
+            base.join("data/items/sword.tres"),
+            "[gd_resource type=\"Resource\" script_class=\"ItemData\" format=3]\n\n[resource]\n",
+        )
+        .unwrap();
+        fs::write(base.join("localization/ui.csv"), "keys,en\nHELLO,Hello\n").unwrap();
+        // Ignored directories & ignored extensions
+        fs::write(base.join(".godot/cache.tres"), "[gd_resource]\n").unwrap();
+        fs::write(base.join("addons/third_party/ignored.gd"), "extends Node\n").unwrap();
+        fs::write(base.join("data/items/icon.png"), [0u8, 1, 2, 3]).unwrap();
+        // Non-UTF-8 CSV in unrelated dir must NOT populate read_errors
+        fs::write(base.join("legacy/gbk.csv"), [0xFFu8, 0xFE, 0xD6, 0xD0]).unwrap();
+
+        let root_str = base.to_string_lossy().to_string();
+        let fp1 = fingerprint_godot_project(root_str.clone()).unwrap();
+        let scan1 = scan_godot_project(root_str.clone()).unwrap();
+
+        let paths: Vec<&str> = fp1.iter().map(|s| s.res_path.as_str()).collect();
+        assert!(paths.contains(&"res://project.godot"));
+        assert!(paths.contains(&"res://scripts/item.gd"));
+        assert!(paths.contains(&"res://data/items/sword.tres"));
+        assert!(paths.contains(&"res://localization/ui.csv"));
+        assert!(paths.contains(&"res://legacy/gbk.csv"));
+        assert!(!paths.iter().any(|p| p.starts_with("res://.godot/")));
+        assert!(!paths.iter().any(|p| p.starts_with("res://addons/")));
+        assert!(!paths.iter().any(|p| p.ends_with(".png")));
+
+        assert_eq!(fp1, scan1.file_stamps);
+        assert!(scan1.read_errors.is_empty());
+
+        // Modify sword.tres size -> fingerprint changes
+        fs::write(
+            base.join("data/items/sword.tres"),
+            "[gd_resource type=\"Resource\" script_class=\"ItemData\" format=3]\n\n[resource]\nname = \"Sword\"\n",
+        )
+        .unwrap();
+        let fp2 = fingerprint_godot_project(root_str).unwrap();
+        assert_ne!(fp1, fp2);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -122,6 +122,12 @@ export interface ScannedTresHeader {
   mtimeMs: number;
 }
 
+export interface ProjectFileStamp {
+  resPath: string;
+  mtimeMs: number;
+  size: number;
+}
+
 export interface GodotProjectScanResult {
   projectRoot: string;
   projectName: string;
@@ -131,6 +137,8 @@ export interface GodotProjectScanResult {
   tresHeaders: ScannedTresHeader[];
   csvFiles?: ScannedCsvFile[];
   registeredTranslations?: string[];
+  fileStamps?: ProjectFileStamp[];
+  readErrors?: string[];
 }
 
 export interface TresFileEntry {
@@ -157,6 +165,7 @@ export interface ConflictEntry {
 export interface WrittenFileInfo {
   absPath: string;
   mtimeMs: number;
+  size?: number;
 }
 
 export interface BatchWriteResult {

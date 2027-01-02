@@ -30,6 +30,7 @@ import { GdProjectIndex, TresDocument } from "./godot/types";
 import {
   checkFileMtimes,
   clearImageCache,
+  fingerprintGodotProject,
   forceCloseWindow,
   listSubdirectories,
   listenCloseRequested,
@@ -51,6 +52,7 @@ import {
   DisplaySettings,
   LoadedLocalizationCsv,
   LoadedTresRow,
+  ProjectFileStamp,
   resolveSheetDisplayName,
   SheetConfig,
   SIDEBAR_DEFAULT_WIDTH,
@@ -61,9 +63,24 @@ import {
 } from "./types/workspace";
 import { computeReorderedFilePaths, sortTresRows } from "./utils/fileOrder";
 import {
+  isActiveElementTextEditing,
   isEditableContextMenuTarget,
   resolveGlobalUndoTargetAction,
 } from "./utils/editableTarget";
+import {
+  canRunFocusAutoRefresh,
+  createFocusRefreshScheduler,
+  diffProjectFingerprintChangedPaths,
+  FOCUS_AUTO_REFRESH_DEBOUNCE_MS,
+  hasBlockingDomOverlay,
+  hasProjectFingerprintChanged,
+  hasRelevantTransientReadError,
+  hasValidGdResourceHeader,
+  nativeDialogFocusGuard,
+  normalizeSheetDirResPrefix,
+  patchProjectFingerprint,
+  shouldInterceptInvalidTresFile,
+} from "./utils/focusAutoRefresh";
 import {
   removeSheetFlattenedFields,
   sanitizeFlattenedFieldsBySheet,
@@ -147,7 +164,12 @@ export const App: React.FC = () => {
   const [index, setIndex] = useState<GdProjectIndex | null>(null);
   const [subdirs, setSubdirs] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
+  scanningRef.current = scanning;
   const projectSessionRef = useRef(0);
+  const projectRootRef = useRef<string | null>(config.projectRoot);
+  projectRootRef.current = config.projectRoot;
+  const projectFingerprintRef = useRef<ProjectFileStamp[] | null>(null);
 
   const [rowsBySheet, setRowsBySheet] = useState<Record<string, LoadedTresRow[]>>(
     {}
@@ -163,7 +185,6 @@ export const App: React.FC = () => {
   const [locPopoverTarget, setLocPopoverTarget] =
     useState<LocalizationPopoverTarget | null>(null);
   const lastAppendCsvResPathRef = useRef<string | null>(null);
-  const focusReloadingCsvRef = useRef(false);
   const [externalTresCache, setExternalTresCache] = useState<
     Record<string, TresDocument | null>
   >({});
@@ -201,6 +222,13 @@ export const App: React.FC = () => {
   const [cloneSourceRow, setCloneSourceRow] = useState<LoadedTresRow | null>(
     null
   );
+  const hasOpenModalOrPopoverRef = useRef(false);
+  hasOpenModalOrPopoverRef.current =
+    diffModalOpen ||
+    closeConfirmOpen ||
+    addSheetModalState.open ||
+    Boolean(cloneSourceRow) ||
+    Boolean(locPopoverTarget);
 
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
@@ -224,6 +252,7 @@ export const App: React.FC = () => {
   const [quickSaveRequest, setQuickSaveRequest] = useState(0);
   const lastHandledSaveReqRef = useRef(0);
   const isQuickSavingRef = useRef(false);
+  const isSavingFilesRef = useRef(false);
 
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(
     null
@@ -327,10 +356,286 @@ export const App: React.FC = () => {
     async (
       projectRoot: string,
       sheetsToLoad: SheetConfig[],
-      options?: { preserveDirtyCsvs?: boolean }
+      options?: {
+        preserveDirtyCsvs?: boolean;
+        mode?: "manual" | "auto_focus";
+        changedResPaths?: ReadonlySet<string>;
+      }
     ) => {
-      const session = ++projectSessionRef.current;
+      const mode = options?.mode ?? "manual";
       const preserveDirtyCsvs = Boolean(options?.preserveDirtyCsvs);
+
+      if (mode === "auto_focus") {
+        // Staged atomic refresh: zero setState calls until every read, parse,
+        // integrity check, and post-async guard succeeds. On any failure, abort
+        // silently without mutating state or fingerprint so next focus retries.
+        const session = projectSessionRef.current;
+        const loadedSheetIds = new Set(Object.keys(rowsBySheetRef.current));
+        const sheetsToReload = sheetsToLoad.filter((s) =>
+          loadedSheetIds.has(s.id)
+        );
+        const loadedSheetDirPrefixes = sheetsToReload.map((s) =>
+          normalizeSheetDirResPrefix(s.dirRelPath)
+        );
+        const loadedRowResPaths = new Set<string>();
+        for (const rows of Object.values(rowsBySheetRef.current)) {
+          for (const r of rows) loadedRowResPaths.add(r.resPath);
+        }
+        const loadedCsvResPaths = new Set<string>(
+          Object.keys(localizationCsvsRef.current)
+        );
+
+        try {
+          const [scan, dirs, sheetFilesList] = await Promise.all([
+            scanGodotProject(projectRoot),
+            listSubdirectories(projectRoot),
+            Promise.all(
+              sheetsToReload.map(async (sheet) => ({
+                sheet,
+                files: await readTresFilesInDir(projectRoot, sheet.dirRelPath),
+              }))
+            ),
+          ]);
+          if (projectSessionRef.current !== session) return;
+
+          const effectiveChangedPaths =
+            options?.changedResPaths ??
+            diffProjectFingerprintChangedPaths(
+              projectFingerprintRef.current,
+              scan.fileStamps ?? []
+            );
+
+          if (
+            hasRelevantTransientReadError(scan.readErrors, {
+              loadedSheetDirPrefixes,
+              loadedCsvResPaths,
+              changedResPaths: effectiveChangedPaths,
+            })
+          ) {
+            return;
+          }
+
+          const tresScriptClasses: Record<string, string> = {};
+          const tresResourceTypes: Record<string, string> = {};
+          for (const hdr of scan.tresHeaders) {
+            const sc = parseScriptClassFromHeaderLine(hdr.firstLine);
+            if (sc) tresScriptClasses[hdr.resPath] = sc;
+            const rt = parseResourceTypeFromHeaderLine(hdr.firstLine);
+            if (rt) tresResourceTypes[hdr.resPath] = rt;
+          }
+
+          const gdIndex = buildGdProjectIndex(
+            scan.gdFiles.map((g) => ({
+              resPath: g.resPath,
+              content: g.content,
+              uid: scan.uidMap[g.resPath],
+            })),
+            scan.uidMap,
+            scan.projectFiles,
+            tresScriptClasses,
+            tresResourceTypes
+          );
+
+          const priorityMap = buildRegisteredCsvPriorityMap(
+            scan.registeredTranslations ?? []
+          );
+          const prevCsvMap = preserveDirtyCsvs
+            ? localizationCsvsRef.current
+            : {};
+          const nextCsvMap: Record<string, LoadedLocalizationCsv> = {};
+          const reloadedCleanPaths = new Set<string>();
+
+          for (const csvFile of scan.csvFiles ?? []) {
+            const parsed = detectAndParseLocalizationCsv(csvFile, priorityMap);
+            if (!parsed) continue;
+            const prev = prevCsvMap[csvFile.resPath];
+            if (preserveDirtyCsvs && prev && prev.isDirty) {
+              nextCsvMap[csvFile.resPath] = {
+                ...prev,
+                doc: {
+                  ...prev.doc,
+                  isRegistered: parsed.isRegistered,
+                  priority: parsed.priority,
+                },
+                baselineDoc: {
+                  ...prev.baselineDoc,
+                  isRegistered: parsed.isRegistered,
+                  priority: parsed.priority,
+                },
+              };
+              continue;
+            }
+            if (
+              preserveDirtyCsvs &&
+              prev &&
+              !prev.isDirty &&
+              prev.mtimeMs !== csvFile.mtimeMs
+            ) {
+              reloadedCleanPaths.add(csvFile.resPath);
+            }
+            nextCsvMap[csvFile.resPath] = {
+              resPath: csvFile.resPath,
+              absPath: csvFile.absPath,
+              fileName: parsed.fileName,
+              originalContent: csvFile.content,
+              baselineDoc: cloneParsedLocalizationCsv(parsed),
+              doc: parsed,
+              mtimeMs: csvFile.mtimeMs,
+              isDirty: false,
+              dirtyLocalesByKey: {},
+            };
+          }
+
+          const stagedRowsBySheet: Record<string, LoadedTresRow[]> = {};
+          for (const { sheet, files } of sheetFilesList) {
+            const rows: LoadedTresRow[] = [];
+            for (const f of files) {
+              if (
+                shouldInterceptInvalidTresFile(f.resPath, f.content, {
+                  loadedRowResPaths,
+                  changedResPaths: effectiveChangedPaths,
+                })
+              ) {
+                return;
+              }
+              if (!hasValidGdResourceHeader(f.content)) {
+                continue;
+              }
+              let doc: TresDocument;
+              try {
+                doc = parseTres(f.content);
+              } catch {
+                if (
+                  loadedRowResPaths.has(f.resPath) ||
+                  effectiveChangedPaths.has(f.resPath)
+                ) {
+                  return;
+                }
+                continue;
+              }
+              const rootCls = resolveRootResourceClass(doc, gdIndex);
+              const candidateClass =
+                rootCls?.className ?? doc.header.scriptClass;
+              if (!isSubclassOrSame(gdIndex, candidateClass, sheet.className)) {
+                continue;
+              }
+              rows.push({
+                resPath: f.resPath,
+                absPath: f.absPath,
+                relToDir: f.relToDir,
+                fileName: f.fileName,
+                originalContent: f.content,
+                baselineDoc: cloneTresDocument(doc),
+                doc,
+                mtimeMs: f.mtimeMs,
+                isNew: false,
+                dirtyFields: [],
+                isDirty: false,
+              });
+            }
+            stagedRowsBySheet[sheet.id] = rows;
+          }
+
+          // Re-verify session and all live guards right before atomic commit
+          if (projectSessionRef.current !== session) return;
+          const stillSafe = canRunFocusAutoRefresh({
+            hasProject: Boolean(projectRootRef.current && indexRef.current),
+            isScanning: scanningRef.current,
+            isSaving: isQuickSavingRef.current || isSavingFilesRef.current,
+            dirtyRowCount: allDirtyRowsRef.current.length,
+            dirtyCsvCount: allDirtyCsvsRef.current.length,
+            isTextEditing: isActiveElementTextEditing(document.activeElement),
+            hasOpenModalOrPopover:
+              hasOpenModalOrPopoverRef.current ||
+              hasBlockingDomOverlay(document),
+            isNativeDialogSuppressed: nativeDialogFocusGuard.isSuppressed(),
+          });
+          if (!stillSafe) return;
+
+          // Atomic commit
+          clearImageCache();
+          loadingExternalTresRef.current.clear();
+          setExternalTresCache({});
+          setExtInlineBaselines({});
+          setProjectName(scan.projectName);
+          setIndex(gdIndex);
+          registeredCsvPriorityRef.current = priorityMap;
+          localizationCsvsRef.current = nextCsvMap;
+          setLocalizationCsvs(nextCsvMap);
+
+          if (reloadedCleanPaths.size > 0) {
+            const nextUndo = invalidateCsvHistoryEntries(
+              undoStackRef.current,
+              reloadedCleanPaths
+            );
+            const nextRedo = invalidateCsvHistoryEntries(
+              redoStackRef.current,
+              reloadedCleanPaths
+            );
+            if (nextUndo !== undoStackRef.current) {
+              undoStackRef.current = nextUndo;
+              setUndoStack(nextUndo);
+            }
+            if (nextRedo !== redoStackRef.current) {
+              redoStackRef.current = nextRedo;
+              setRedoStack(nextRedo);
+            }
+            if (coalescedRedoBackupRef.current) {
+              coalescedRedoBackupRef.current = {
+                ...coalescedRedoBackupRef.current,
+                redoStack: invalidateCsvHistoryEntries(
+                  coalescedRedoBackupRef.current.redoStack,
+                  reloadedCleanPaths
+                ),
+              };
+            }
+          }
+
+          const nextLocIndex = buildProjectLocalizationIndex(
+            Object.values(nextCsvMap).map((c) => c.doc)
+          );
+          const projKey = normalizeProjectPathKey(projectRoot);
+          setConfig((prev) => {
+            const savedLoc = prev.activeLocaleByProject?.[projKey];
+            if (
+              savedLoc &&
+              !nextLocIndex.availableLocales.includes(savedLoc)
+            ) {
+              return {
+                ...prev,
+                activeLocaleByProject: {
+                  ...(prev.activeLocaleByProject ?? {}),
+                  [projKey]: null,
+                },
+              };
+            }
+            return prev;
+          });
+
+          setSubdirs(dirs);
+          setRowsBySheet((prev) => {
+            const next: Record<string, LoadedTresRow[]> = {};
+            for (const [sid, rows] of Object.entries(prev)) {
+              next[sid] = Object.prototype.hasOwnProperty.call(
+                stagedRowsBySheet,
+                sid
+              )
+                ? stagedRowsBySheet[sid]
+                : rows;
+            }
+            rowsBySheetRef.current = next;
+            return next;
+          });
+
+          projectFingerprintRef.current = scan.fileStamps ?? null;
+          notify(i18nT("app.toast.autoSyncedExternal"));
+        } catch {
+          // Silent discard on transient I/O or parse errors
+        }
+        return;
+      }
+
+      const session = ++projectSessionRef.current;
       setScanning(true);
       clearImageCache();
       loadingExternalTresRef.current.clear();
@@ -341,6 +646,7 @@ export const App: React.FC = () => {
       try {
         const scan = await scanGodotProject(projectRoot);
         if (projectSessionRef.current !== session) return;
+        projectFingerprintRef.current = scan.fileStamps ?? null;
         setProjectName(scan.projectName);
 
         const tresScriptClasses: Record<string, string> = {};
@@ -637,6 +943,7 @@ export const App: React.FC = () => {
         };
       });
       if (!isSame) {
+        projectFingerprintRef.current = null;
         setRowsBySheet({});
         localizationCsvsRef.current = {};
         setLocalizationCsvs({});
@@ -687,6 +994,7 @@ export const App: React.FC = () => {
 
   const executeCloseProject = useCallback(() => {
     projectSessionRef.current += 1;
+    projectFingerprintRef.current = null;
     clearImageCache();
     setConfig((prev) => {
       const nextSnapshots = { ...(prev.projectSnapshots ?? {}) };
@@ -1639,129 +1947,199 @@ export const App: React.FC = () => {
   allDirtyCsvsRef.current = allDirtyCsvs;
   const isClosingRef = useRef(false);
 
-  // Lightweight external-change hot-reload for clean localization CSVs on window focus
+  // Unified window focus auto-refresh:
+  // - Debounced (150ms) with strict concurrency mutex & native-dialog suppression
+  // - Clean workspace: metadata-only disk fingerprint comparison (strict no-op if unchanged),
+  //   staged atomic refresh on real external changes
+  // - Dirty workspace: skip full project refresh and only hot-reload clean localization CSVs
   useEffect(() => {
-    const onWindowFocus = () => {
-      if (focusReloadingCsvRef.current) return;
+    const reloadCleanLocalizationCsvs = async () => {
       const cleanCsvs = Object.values(localizationCsvsRef.current).filter(
         (c) => !c.isDirty
       );
       if (cleanCsvs.length === 0) return;
 
       const session = projectSessionRef.current;
-      focusReloadingCsvRef.current = true;
-      checkFileMtimes(
+      const changed = await checkFileMtimes(
         cleanCsvs.map((c) => ({
           absPath: c.absPath,
           expectedMtimeMs: c.mtimeMs,
         }))
-      )
-        .then(async (changed) => {
-          if (projectSessionRef.current !== session || changed.length === 0) {
-            return;
-          }
-          const changedAbsSet = new Set(changed.map((c) => c.absPath));
-          const toReload = cleanCsvs.filter((c) => changedAbsSet.has(c.absPath));
-          if (toReload.length === 0) return;
+      );
+      if (projectSessionRef.current !== session || changed.length === 0) {
+        return;
+      }
+      const changedAbsSet = new Set(changed.map((c) => c.absPath));
+      const toReload = cleanCsvs.filter((c) => changedAbsSet.has(c.absPath));
+      if (toReload.length === 0) return;
 
-          const reloadedEntries = await Promise.all(
-            toReload.map(async (csv) => {
-              try {
-                const fileRes = await readTextFile(csv.absPath);
-                const parsed = detectAndParseLocalizationCsv(
-                  {
-                    resPath: csv.resPath,
-                    absPath: csv.absPath,
-                    content: fileRes.content,
-                    mtimeMs: fileRes.mtimeMs,
-                  },
-                  registeredCsvPriorityRef.current
-                );
-                if (!parsed) return null;
-                return {
-                  resPath: csv.resPath,
-                  fileName: parsed.fileName,
-                  loaded: {
-                    resPath: csv.resPath,
-                    absPath: csv.absPath,
-                    fileName: parsed.fileName,
-                    originalContent: fileRes.content,
-                    baselineDoc: cloneParsedLocalizationCsv(parsed),
-                    doc: parsed,
-                    mtimeMs: fileRes.mtimeMs,
-                    isDirty: false,
-                    dirtyLocalesByKey: {},
-                  } satisfies LoadedLocalizationCsv,
-                };
-              } catch {
-                return null;
-              }
-            })
-          );
-
-          if (projectSessionRef.current !== session) return;
-
-          const reloadedPaths = new Set<string>();
-          const reloadedNames: string[] = [];
-          const nextMap = { ...localizationCsvsRef.current };
-
-          for (const item of reloadedEntries) {
-            if (!item) continue;
-            const cur = nextMap[item.resPath];
-            // Never overwrite if the file became dirty while async read was in flight
-            if (!cur || cur.isDirty) continue;
-            nextMap[item.resPath] = item.loaded;
-            reloadedPaths.add(item.resPath);
-            reloadedNames.push(item.fileName);
-          }
-
-          if (reloadedPaths.size === 0) return;
-
-          localizationCsvsRef.current = nextMap;
-          setLocalizationCsvs(nextMap);
-
-          // Invalidate undo/redo entries referencing reloaded CSVs so Ctrl+Z never overwrites external edits
-          const nextUndo = invalidateCsvHistoryEntries(
-            undoStackRef.current,
-            reloadedPaths
-          );
-          const nextRedo = invalidateCsvHistoryEntries(
-            redoStackRef.current,
-            reloadedPaths
-          );
-          if (nextUndo !== undoStackRef.current) {
-            undoStackRef.current = nextUndo;
-            setUndoStack(nextUndo);
-          }
-          if (nextRedo !== redoStackRef.current) {
-            redoStackRef.current = nextRedo;
-            setRedoStack(nextRedo);
-          }
-          if (coalescedRedoBackupRef.current) {
-            coalescedRedoBackupRef.current = {
-              ...coalescedRedoBackupRef.current,
-              redoStack: invalidateCsvHistoryEntries(
-                coalescedRedoBackupRef.current.redoStack,
-                reloadedPaths
-              ),
+      const reloadedEntries = await Promise.all(
+        toReload.map(async (csv) => {
+          try {
+            const fileRes = await readTextFile(csv.absPath);
+            const parsed = detectAndParseLocalizationCsv(
+              {
+                resPath: csv.resPath,
+                absPath: csv.absPath,
+                content: fileRes.content,
+                mtimeMs: fileRes.mtimeMs,
+              },
+              registeredCsvPriorityRef.current
+            );
+            if (!parsed) return null;
+            return {
+              resPath: csv.resPath,
+              fileName: parsed.fileName,
+              loaded: {
+                resPath: csv.resPath,
+                absPath: csv.absPath,
+                fileName: parsed.fileName,
+                originalContent: fileRes.content,
+                baselineDoc: cloneParsedLocalizationCsv(parsed),
+                doc: parsed,
+                mtimeMs: fileRes.mtimeMs,
+                isDirty: false,
+                dirtyLocalesByKey: {},
+              } satisfies LoadedLocalizationCsv,
             };
+          } catch {
+            return null;
           }
-
-          notify(
-            i18nT("app.toast.externalReload", {
-              files: reloadedNames.join(i18nT("app.toast.listSeparator")),
-            })
-          );
         })
-        .catch(() => {})
-        .finally(() => {
-          focusReloadingCsvRef.current = false;
+      );
+
+      if (projectSessionRef.current !== session) return;
+
+      const reloadedPaths = new Set<string>();
+      const reloadedNames: string[] = [];
+      const nextMap = { ...localizationCsvsRef.current };
+
+      for (const item of reloadedEntries) {
+        if (!item) continue;
+        const cur = nextMap[item.resPath];
+        // Never overwrite if the file became dirty while async read was in flight
+        if (!cur || cur.isDirty) continue;
+        nextMap[item.resPath] = item.loaded;
+        reloadedPaths.add(item.resPath);
+        reloadedNames.push(item.fileName);
+      }
+
+      if (reloadedPaths.size === 0) return;
+
+      localizationCsvsRef.current = nextMap;
+      setLocalizationCsvs(nextMap);
+
+      // Invalidate undo/redo entries referencing reloaded CSVs so Ctrl+Z never overwrites external edits
+      const nextUndo = invalidateCsvHistoryEntries(
+        undoStackRef.current,
+        reloadedPaths
+      );
+      const nextRedo = invalidateCsvHistoryEntries(
+        redoStackRef.current,
+        reloadedPaths
+      );
+      if (nextUndo !== undoStackRef.current) {
+        undoStackRef.current = nextUndo;
+        setUndoStack(nextUndo);
+      }
+      if (nextRedo !== redoStackRef.current) {
+        redoStackRef.current = nextRedo;
+        setRedoStack(nextRedo);
+      }
+      if (coalescedRedoBackupRef.current) {
+        coalescedRedoBackupRef.current = {
+          ...coalescedRedoBackupRef.current,
+          redoStack: invalidateCsvHistoryEntries(
+            coalescedRedoBackupRef.current.redoStack,
+            reloadedPaths
+          ),
+        };
+      }
+
+      notify(
+        i18nT("app.toast.externalReload", {
+          files: reloadedNames.join(i18nT("app.toast.listSeparator")),
+        })
+      );
+    };
+
+    const scheduler = createFocusRefreshScheduler({
+      debounceMs: FOCUS_AUTO_REFRESH_DEBOUNCE_MS,
+      run: async () => {
+        const projectRoot = projectRootRef.current;
+        const hasProject = Boolean(projectRoot && indexRef.current);
+        if (!hasProject || !projectRoot) return;
+        if (nativeDialogFocusGuard.isSuppressed()) return;
+        if (scanningRef.current || isQuickSavingRef.current || isSavingFilesRef.current) return;
+        if (isActiveElementTextEditing(document.activeElement)) return;
+        if (
+          hasOpenModalOrPopoverRef.current ||
+          hasBlockingDomOverlay(document)
+        ) {
+          return;
+        }
+
+        const dirtyRowCount = allDirtyRowsRef.current.length;
+        const dirtyCsvCount = allDirtyCsvsRef.current.length;
+
+        if (dirtyRowCount > 0 || dirtyCsvCount > 0) {
+          await reloadCleanLocalizationCsvs();
+          return;
+        }
+
+        if (
+          !canRunFocusAutoRefresh({
+            hasProject,
+            isScanning: scanningRef.current,
+            isSaving: isQuickSavingRef.current || isSavingFilesRef.current,
+            dirtyRowCount,
+            dirtyCsvCount,
+            isTextEditing: isActiveElementTextEditing(document.activeElement),
+            hasOpenModalOrPopover:
+              hasOpenModalOrPopoverRef.current ||
+              hasBlockingDomOverlay(document),
+            isNativeDialogSuppressed: nativeDialogFocusGuard.isSuppressed(),
+          })
+        ) {
+          return;
+        }
+
+        const session = projectSessionRef.current;
+        const nextFingerprint = await fingerprintGodotProject(projectRoot);
+        if (!nextFingerprint || projectSessionRef.current !== session) {
+          return;
+        }
+        if (
+          !hasProjectFingerprintChanged(
+            projectFingerprintRef.current,
+            nextFingerprint
+          )
+        ) {
+          return;
+        }
+
+        const changedResPaths = diffProjectFingerprintChangedPaths(
+          projectFingerprintRef.current,
+          nextFingerprint
+        );
+        await scanAndIndexProject(projectRoot, sheetsRef.current, {
+          preserveDirtyCsvs: true,
+          mode: "auto_focus",
+          changedResPaths,
         });
+      },
+    });
+
+    const onWindowFocus = () => {
+      scheduler.trigger();
     };
 
     window.addEventListener("focus", onWindowFocus);
-    return () => window.removeEventListener("focus", onWindowFocus);
-  }, [notify]);
+    return () => {
+      scheduler.cancel();
+      window.removeEventListener("focus", onWindowFocus);
+    };
+  }, [notify, scanAndIndexProject]);
 
   // Native Tauri window close interception (X / Alt+F4 / System Menu Close)
   useEffect(() => {
@@ -1957,6 +2335,7 @@ export const App: React.FC = () => {
       files: BatchSaveFilePayload[],
       forceOverwrite: boolean
     ): Promise<boolean> => {
+      isSavingFilesRef.current = true;
       let res;
       try {
         res = await writeFilesAtomic(
@@ -1969,6 +2348,7 @@ export const App: React.FC = () => {
           config.projectRoot
         );
       } catch (err) {
+        isSavingFilesRef.current = false;
         notify(
           i18nT("app.toast.writeFailedDetail", {
             error: localizeBackendError(err),
@@ -1979,6 +2359,7 @@ export const App: React.FC = () => {
       }
 
       if (!res.ok) {
+        isSavingFilesRef.current = false;
         notify(
           res.conflicts.length > 0
             ? i18nT("backend.externalConflict")
@@ -1994,6 +2375,29 @@ export const App: React.FC = () => {
       }
 
       const mtimeByAbs = new Map(res.written.map((w) => [w.absPath, w.mtimeMs]));
+      if (projectFingerprintRef.current && res.written.length > 0) {
+        const fileByAbs = new Map(files.map((f) => [f.absPath, f]));
+        const writtenStamps: ProjectFileStamp[] = [];
+        for (const w of res.written) {
+          const payload = fileByAbs.get(w.absPath);
+          if (!payload) continue;
+          const byteSize =
+            typeof w.size === "number"
+              ? w.size
+              : new TextEncoder().encode(payload.content).byteLength;
+          writtenStamps.push({
+            resPath: payload.resPath,
+            mtimeMs: w.mtimeMs,
+            size: byteSize,
+          });
+        }
+        if (writtenStamps.length > 0) {
+          projectFingerprintRef.current = patchProjectFingerprint(
+            projectFingerprintRef.current,
+            writtenStamps
+          );
+        }
+      }
       const tresFiles = files.filter((f) => f.kind === "tres");
       const csvFilesSaved = files.filter((f) => f.kind === "csv");
 
@@ -2116,6 +2520,7 @@ export const App: React.FC = () => {
       } else {
         notify(i18nT("app.toast.saved"));
       }
+      isSavingFilesRef.current = false;
       return true;
     },
     [notify, config.projectRoot]
@@ -2753,6 +3158,7 @@ export const App: React.FC = () => {
                   context={
                     drawerContext
                       ? {
+                          rowResPath: drawerContext.row.resPath,
                           fileName: drawerContext.row.fileName,
                           field: drawerContext.field,
                           doc: drawerContext.row.doc,
@@ -2762,6 +3168,10 @@ export const App: React.FC = () => {
                   }
                   index={index}
                   sheetDocs={activeSheetDocs}
+                  sheets={config.sheets}
+                  rowsBySheet={rowsBySheet}
+                  externalTresCache={externalTresCache}
+                  onNavigateToExternalResource={handleNavigateToExternalResource}
                   fieldAliases={fieldAliases}
                   aliasDisplayMode={displaySettings.aliasDisplayMode}
                   width={drawerWidth}

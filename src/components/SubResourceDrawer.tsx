@@ -55,14 +55,19 @@ import {
   updateFlattenedDictEntryValue,
 } from "../godot/typedDictOps";
 import { CellEditor, CellValueUpdater, summarizeSubResource } from "./CellEditor";
-import { ExtResourcePicker } from "./ExtResourcePicker";
+import { ExtResourcePicker, ResourceJumpContext } from "./ExtResourcePicker";
 import { formatDictAtomChip, TypedDictKeyControl } from "./TypedDictEditor";
+import {
+  resolveJumpableTresSheet,
+  type ResourceJumpController,
+} from "../utils/sheetNavigation";
 
-import { AliasDisplayMode } from "../types/workspace";
+import { AliasDisplayMode, LoadedTresRow, SheetConfig } from "../types/workspace";
 
 interface SubResourceDrawerProps {
   projectRoot: string | null;
   context: {
+    rowResPath?: string;
     fileName: string;
     field: GdFieldDef;
     doc: TresDocument;
@@ -72,6 +77,11 @@ interface SubResourceDrawerProps {
   index: GdProjectIndex;
   /** Loaded documents in the active sheet (used for sheet-wide String/StringName dict key autocomplete) */
   sheetDocs?: readonly TresDocument[];
+  /** Optional sheet navigation dependencies so external `.tres` pickers inside the drawer can jump to their owning sheet */
+  sheets?: readonly SheetConfig[];
+  rowsBySheet?: Record<string, LoadedTresRow[]>;
+  externalTresCache?: Record<string, TresDocument | null>;
+  onNavigateToExternalResource?: (sheetId: string, resPath: string) => void;
   fieldAliases: Record<string, Record<string, string>>;
   aliasDisplayMode: AliasDisplayMode;
   width: number;
@@ -231,6 +241,7 @@ const SubResourceCardEditor: React.FC<SubResourceCardEditorProps> = ({
               {isExpanded && (
                 <div className="p-2.5 border-t border-[#303036]">
                   <SubResourceFieldBody
+                    key={`${sub.id}::${f.name}`}
                     projectRoot={projectRoot}
                     field={f}
                     ownerProps={sub.properties}
@@ -327,7 +338,15 @@ interface SubResourceFieldBodyProps {
   onMutateDoc: (mutator: (draft: TresDocument) => void) => void;
 }
 
-const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
+function getDrawerTargetProps(
+  draft: TresDocument,
+  ownerSubId?: string
+): TresProperty[] | undefined {
+  if (!ownerSubId) return draft.resource.properties;
+  return draft.subResources.find((s) => s.id === ownerSubId)?.properties;
+}
+
+const DictFieldDrawerBody: React.FC<SubResourceFieldBodyProps> = ({
   projectRoot,
   field,
   ownerProps,
@@ -341,124 +360,111 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
   onMutateDoc,
 }) => {
   const { t, tPlural } = useI18n();
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
-  const [classFilter, setClassFilter] = useState("");
   const [collapsedCards, setCollapsedCards] = useState<Record<number, boolean>>({});
 
-  const choices = getPolymorphicChoices(field.resourceType, index);
-  const filteredChoices = classFilter.trim()
-    ? choices.filter((c) =>
-        c.toLowerCase().includes(classFilter.trim().toLowerCase())
-      )
-    : choices;
   const prop = ownerProps.find((p) => p.key === field.name);
+  const getTargetProps = (draft: TresDocument) =>
+    getDrawerTargetProps(draft, ownerSubId);
 
-  const getTargetProps = (draft: TresDocument): TresProperty[] | undefined => {
-    if (!ownerSubId) return draft.resource.properties;
-    return draft.subResources.find((s) => s.id === ownerSubId)?.properties;
+  const entries: { key: TresValue; value: TresValue }[] =
+    prop?.value.kind === "typed_dict" || prop?.value.kind === "dict"
+      ? prop.value.entries
+      : field.defaultValue?.kind === "typed_dict" ||
+        field.defaultValue?.kind === "dict"
+      ? field.defaultValue.entries
+      : [];
+  const valueField = createDictValueFieldDef(field);
+  const valSubChoices =
+    field.valueKind === "sub_resource"
+      ? getSubResourceClassChoices(field.valueResourceType, index)
+      : [];
+  const nextKeyCandidate = generateNextUniqueDictKey(field, entries, doc, index);
+  const canAddEntry = nextKeyCandidate.key !== null;
+  const missingEnumOpts =
+    field.keyKind === "enum"
+      ? getMissingEnumDictKeysInEntries(entries, field, doc, index)
+      : [];
+
+  const getCurEntriesInDraft = (
+    draft: TresDocument
+  ): { key: TresValue; value: TresValue }[] => {
+    const curProp = getTargetProps(draft)?.find((p) => p.key === field.name);
+    const val = curProp?.value ?? field.defaultValue;
+    if (val && (val.kind === "typed_dict" || val.kind === "dict")) {
+      return val.entries.map((e) => ({
+        key: structuredClone(e.key),
+        value: structuredClone(e.value),
+      }));
+    }
+    return [];
   };
 
-  // --- STRONGLY-TYPED DICTIONARY[K, V] (Complex Value Drawer Editor) ---
-  if (field.kind === "dictionary") {
-    const entries: { key: TresValue; value: TresValue }[] =
-      prop?.value.kind === "typed_dict" || prop?.value.kind === "dict"
-        ? prop.value.entries
-        : field.defaultValue?.kind === "typed_dict" ||
-          field.defaultValue?.kind === "dict"
-        ? field.defaultValue.entries
-        : [];
-    const valueField = createDictValueFieldDef(field);
-    const valSubChoices =
-      field.valueKind === "sub_resource"
-        ? getSubResourceClassChoices(field.valueResourceType, index)
-        : [];
-    const nextKeyCandidate = generateNextUniqueDictKey(field, entries, doc, index);
-    const canAddEntry = nextKeyCandidate.key !== null;
-    const missingEnumOpts =
-      field.keyKind === "enum"
-        ? getMissingEnumDictKeysInEntries(entries, field, doc, index)
-        : [];
+  const setDictEntries = (
+    draft: TresDocument,
+    nextEntries: { key: TresValue; value: TresValue }[],
+    gcSubResources = false
+  ) => {
+    const tp = getTargetProps(draft);
+    if (!tp) return;
+    const typedVal = buildTypedDictValue(draft, field, nextEntries, index);
+    setPropertyInList(tp, field.name, typedVal);
+    if (gcSubResources) {
+      draft.subResources = gcAndTopoSortSubResources(draft);
+    }
+  };
 
-    const getCurEntriesInDraft = (
-      draft: TresDocument
-    ): { key: TresValue; value: TresValue }[] => {
-      const curProp = getTargetProps(draft)?.find((p) => p.key === field.name);
-      const val = curProp?.value ?? field.defaultValue;
-      if (val && (val.kind === "typed_dict" || val.kind === "dict")) {
-        return val.entries.map((e) => ({
-          key: structuredClone(e.key),
-          value: structuredClone(e.value),
-        }));
-      }
-      return [];
-    };
+  const gcIfRemovedHasSubRefs = (
+    draft: TresDocument,
+    removedVals: TresValue[]
+  ) => {
+    const refs = new Set<string>();
+    for (const rv of removedVals) {
+      collectSubResourceRefsInValue(rv, refs);
+    }
+    if (refs.size > 0) {
+      draft.subResources = gcAndTopoSortSubResources(draft);
+    }
+  };
 
-    const setDictEntries = (
-      draft: TresDocument,
-      nextEntries: { key: TresValue; value: TresValue }[],
-      gcSubResources = false
-    ) => {
-      const tp = getTargetProps(draft);
-      if (!tp) return;
-      const typedVal = buildTypedDictValue(draft, field, nextEntries, index);
-      setPropertyInList(tp, field.name, typedVal);
-      if (gcSubResources) {
-        draft.subResources = gcAndTopoSortSubResources(draft);
-      }
-    };
+  const handleAddDictEntry = () => {
+    if (!nextKeyCandidate.key) return;
+    onMutateDoc((draft) => {
+      const cur = getCurEntriesInDraft(draft);
+      cur.push({
+        key: structuredClone(nextKeyCandidate.key!),
+        value: getDictEntryDefaultValue(field, index),
+      });
+      setDictEntries(draft, cur);
+    });
+  };
 
-    const gcIfRemovedHasSubRefs = (
-      draft: TresDocument,
-      removedVals: TresValue[]
-    ) => {
-      const refs = new Set<string>();
-      for (const rv of removedVals) {
-        collectSubResourceRefsInValue(rv, refs);
-      }
-      if (refs.size > 0) {
-        draft.subResources = gcAndTopoSortSubResources(draft);
-      }
-    };
-
-    const handleAddDictEntry = () => {
-      if (!nextKeyCandidate.key) return;
-      onMutateDoc((draft) => {
-        const cur = getCurEntriesInDraft(draft);
+  const handleFillAllEnumDictKeys = () => {
+    if (missingEnumOpts.length === 0) return;
+    onMutateDoc((draft) => {
+      const cur = getCurEntriesInDraft(draft);
+      const missing = getMissingEnumDictKeysInEntries(cur, field, draft, index);
+      if (missing.length === 0) return;
+      for (const opt of missing) {
         cur.push({
-          key: structuredClone(nextKeyCandidate.key!),
-          value: getDictEntryDefaultValue(field, index),
+          key: { kind: "int", value: opt.value },
+          value: structuredClone(getDictValueDefaultForKind(field, index)),
         });
-        setDictEntries(draft, cur);
-      });
-    };
+      }
+      setDictEntries(draft, cur);
+    });
+  };
 
-    const handleFillAllEnumDictKeys = () => {
-      if (missingEnumOpts.length === 0) return;
-      onMutateDoc((draft) => {
-        const cur = getCurEntriesInDraft(draft);
-        const missing = getMissingEnumDictKeysInEntries(cur, field, draft, index);
-        if (missing.length === 0) return;
-        for (const opt of missing) {
-          cur.push({
-            key: { kind: "int", value: opt.value },
-            value: structuredClone(getDictValueDefaultForKind(field, index)),
-          });
-        }
-        setDictEntries(draft, cur);
-      });
-    };
+  const handleDeleteDictEntry = (idx: number) => {
+    onMutateDoc((draft) => {
+      const cur = getCurEntriesInDraft(draft);
+      if (idx < 0 || idx >= cur.length) return;
+      const [removed] = cur.splice(idx, 1);
+      setDictEntries(draft, cur);
+      gcIfRemovedHasSubRefs(draft, [removed.key, removed.value]);
+    });
+  };
 
-    const handleDeleteDictEntry = (idx: number) => {
-      onMutateDoc((draft) => {
-        const cur = getCurEntriesInDraft(draft);
-        if (idx < 0 || idx >= cur.length) return;
-        const [removed] = cur.splice(idx, 1);
-        setDictEntries(draft, cur);
-        gcIfRemovedHasSubRefs(draft, [removed.key, removed.value]);
-      });
-    };
-
-    return (
+  return (
       <div className="flex flex-col gap-2.5">
         {entries.length === 0 && (
           <div className="rounded-md border border-[#303036] bg-[#1a1a1e] py-5 text-center text-xs text-[#71717a] font-mono">
@@ -779,21 +785,44 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
         </div>
       </div>
     );
-  }
+};
 
-  // --- SINGLE SUB_RESOURCE ---
-  if (field.kind === "sub_resource") {
-    const val = prop?.value;
-    const sub =
-      val?.kind === "sub_resource"
-        ? doc.subResources.find((s) => s.id === val.id)
-        : undefined;
-    const ext =
-      val?.kind === "ext_resource"
-        ? doc.extResources.find((e) => e.id === val.id)
-        : undefined;
+const SingleSubResourceDrawerBody: React.FC<SubResourceFieldBodyProps> = ({
+  projectRoot,
+  field,
+  ownerProps,
+  ownerSubId,
+  doc,
+  index,
+  fieldAliases,
+  aliasDisplayMode,
+  depth,
+  onMutateDoc,
+}) => {
+  const { t } = useI18n();
+  const [classFilter, setClassFilter] = useState("");
 
-    return (
+  const choices = getPolymorphicChoices(field.resourceType, index);
+  const filteredChoices = classFilter.trim()
+    ? choices.filter((c) =>
+        c.toLowerCase().includes(classFilter.trim().toLowerCase())
+      )
+    : choices;
+  const prop = ownerProps.find((p) => p.key === field.name);
+  const getTargetProps = (draft: TresDocument) =>
+    getDrawerTargetProps(draft, ownerSubId);
+
+  const val = prop?.value;
+  const sub =
+    val?.kind === "sub_resource"
+      ? doc.subResources.find((s) => s.id === val.id)
+      : undefined;
+  const ext =
+    val?.kind === "ext_resource"
+      ? doc.extResources.find((e) => e.id === val.id)
+      : undefined;
+
+  return (
       <div className="flex flex-col gap-3">
         {sub ? (
           <div className="rounded-md border border-[#32323a] bg-[#212126] overflow-hidden">
@@ -938,9 +967,35 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
         )}
       </div>
     );
-  }
+};
 
-  // --- ARRAY[SUB_RESOURCE] ---
+const ArraySubResourceDrawerBody: React.FC<SubResourceFieldBodyProps> = ({
+  projectRoot,
+  field,
+  ownerProps,
+  ownerSubId,
+  doc,
+  index,
+  fieldAliases,
+  aliasDisplayMode,
+  depth,
+  onMutateDoc,
+}) => {
+  const { t } = useI18n();
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [classFilter, setClassFilter] = useState("");
+  const [collapsedCards, setCollapsedCards] = useState<Record<number, boolean>>({});
+
+  const choices = getPolymorphicChoices(field.resourceType, index);
+  const filteredChoices = classFilter.trim()
+    ? choices.filter((c) =>
+        c.toLowerCase().includes(classFilter.trim().toLowerCase())
+      )
+    : choices;
+  const prop = ownerProps.find((p) => p.key === field.name);
+  const getTargetProps = (draft: TresDocument) =>
+    getDrawerTargetProps(draft, ownerSubId);
+
   const items: TresValue[] =
     prop?.value.kind === "typed_array" || prop?.value.kind === "array"
       ? prop.value.items
@@ -952,6 +1007,23 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
     const typedVal = buildTypedArrayValue(draft, field, nextItems, index);
     setPropertyInList(tp, field.name, typedVal);
   };
+
+  const handleReorder = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    onMutateDoc((draft) => {
+      const curProp = getTargetProps(draft)?.find((p) => p.key === field.name);
+      const curItems =
+        curProp?.value.kind === "typed_array" || curProp?.value.kind === "array"
+          ? [...curProp.value.items]
+          : [];
+      if (fromIdx >= curItems.length || toIdx >= curItems.length) return;
+      const [moved] = curItems.splice(fromIdx, 1);
+      curItems.splice(toIdx, 0, moved);
+      setArrayItems(draft, curItems);
+    });
+  };
+
+  const drawerReorder = usePointerListReorder(items.length, handleReorder);
 
   const handleAddSub = (clsName: string) => {
     onMutateDoc((draft) => {
@@ -991,23 +1063,6 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
     if (targetIdx < 0 || targetIdx >= items.length) return;
     handleReorder(idx, targetIdx);
   };
-
-  const handleReorder = (fromIdx: number, toIdx: number) => {
-    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
-    onMutateDoc((draft) => {
-      const curProp = getTargetProps(draft)?.find((p) => p.key === field.name);
-      const curItems =
-        curProp?.value.kind === "typed_array" || curProp?.value.kind === "array"
-          ? [...curProp.value.items]
-          : [];
-      if (fromIdx >= curItems.length || toIdx >= curItems.length) return;
-      const [moved] = curItems.splice(fromIdx, 1);
-      curItems.splice(toIdx, 0, moved);
-      setArrayItems(draft, curItems);
-    });
-  };
-
-  const drawerReorder = usePointerListReorder(items.length, handleReorder);
 
   const handleDuplicate = (idx: number) => {
     onMutateDoc((draft) => {
@@ -1336,6 +1391,16 @@ const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = ({
   );
 };
 
+const SubResourceFieldBody: React.FC<SubResourceFieldBodyProps> = (props) => {
+  if (props.field.kind === "dictionary") {
+    return <DictFieldDrawerBody {...props} />;
+  }
+  if (props.field.kind === "sub_resource") {
+    return <SingleSubResourceDrawerBody {...props} />;
+  }
+  return <ArraySubResourceDrawerBody {...props} />;
+};
+
 interface SingleDictEntryDrawerBodyProps {
   projectRoot: string | null;
   parentDictField: GdFieldDef;
@@ -1641,6 +1706,10 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
   context,
   index,
   sheetDocs,
+  sheets,
+  rowsBySheet,
+  externalTresCache,
+  onNavigateToExternalResource,
   fieldAliases,
   aliasDisplayMode,
   width,
@@ -1651,6 +1720,28 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
   onClose,
 }) => {
   const { t } = useI18n();
+  const resourceJump = useMemo<ResourceJumpController | null>(() => {
+    if (!sheets || !rowsBySheet || !onNavigateToExternalResource) {
+      return null;
+    }
+    return {
+      resolveSheet: (resPath: string) =>
+        resolveJumpableTresSheet(
+          resPath,
+          sheets,
+          rowsBySheet,
+          index,
+          externalTresCache
+        ),
+      onJump: onNavigateToExternalResource,
+    };
+  }, [
+    sheets,
+    rowsBySheet,
+    index,
+    externalTresCache,
+    onNavigateToExternalResource,
+  ]);
   const handleStartResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
@@ -1787,34 +1878,41 @@ export const SubResourceDrawer: React.FC<SubResourceDrawerProps> = ({
       </div>
 
       {/* Drawer Body — completely clean blank when unselected */}
-      <div className="flex-1 overflow-y-auto p-3.5">
-        {context &&
-          (singleDictEntryInfo ? (
-            <SingleDictEntryDrawerBody
-              projectRoot={projectRoot}
-              parentDictField={context.field}
-              entryIndex={singleDictEntryInfo.entryIndex}
-              doc={context.doc}
-              index={index}
-              fieldAliases={fieldAliases}
-              aliasDisplayMode={aliasDisplayMode}
-              onMutateDoc={handleMutate}
-            />
-          ) : (
-            <SubResourceFieldBody
-              projectRoot={projectRoot}
-              field={context.field}
-              ownerProps={context.doc.resource.properties}
-              doc={context.doc}
-              index={index}
-              dictKeySuggestions={drawerDictKeySuggestions}
-              fieldAliases={fieldAliases}
-              aliasDisplayMode={aliasDisplayMode}
-              depth={0}
-              onMutateDoc={handleMutate}
-            />
-          ))}
-      </div>
+      <ResourceJumpContext.Provider value={resourceJump}>
+        <div className="flex-1 overflow-y-auto p-3.5">
+          {context &&
+            (() => {
+              const bodyKey = `${context.rowResPath ?? context.fileName}::${context.field.name}::${context.dictEntryIndex ?? ""}`;
+              return singleDictEntryInfo ? (
+                <SingleDictEntryDrawerBody
+                  key={bodyKey}
+                  projectRoot={projectRoot}
+                  parentDictField={context.field}
+                  entryIndex={singleDictEntryInfo.entryIndex}
+                  doc={context.doc}
+                  index={index}
+                  fieldAliases={fieldAliases}
+                  aliasDisplayMode={aliasDisplayMode}
+                  onMutateDoc={handleMutate}
+                />
+              ) : (
+                <SubResourceFieldBody
+                  key={bodyKey}
+                  projectRoot={projectRoot}
+                  field={context.field}
+                  ownerProps={context.doc.resource.properties}
+                  doc={context.doc}
+                  index={index}
+                  dictKeySuggestions={drawerDictKeySuggestions}
+                  fieldAliases={fieldAliases}
+                  aliasDisplayMode={aliasDisplayMode}
+                  depth={0}
+                  onMutateDoc={handleMutate}
+                />
+              );
+            })()}
+        </div>
+      </ResourceJumpContext.Provider>
     </aside>
   );
 };

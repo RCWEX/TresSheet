@@ -12,6 +12,33 @@ function normalizeSheetDirPrefix(dirRelPath: string): string {
   return clean ? `res://${clean}/` : "res://";
 }
 
+export interface ResourceJumpController {
+  resolveSheet: (resPath: string) => SheetConfig | null;
+  onJump: (sheetId: string, resPath: string) => void;
+}
+
+export function isTresResourcePath(resPath: string | null | undefined): boolean {
+  if (!resPath) return false;
+  return resPath.trim().toLowerCase().endsWith(".tres");
+}
+
+/**
+ * Resolves the target configured sheet for an external `.tres` resource path.
+ * Non-`.tres` resources (textures, scenes, audio, empty paths) return `null` immediately.
+ */
+export function resolveJumpableTresSheet(
+  resPath: string | null | undefined,
+  sheets: readonly SheetConfig[],
+  rowsBySheet: Record<string, LoadedTresRow[]>,
+  index: GdProjectIndex,
+  externalTresCache?: Record<string, TresDocument | null>
+): SheetConfig | null {
+  if (!resPath || !isTresResourcePath(resPath)) return null;
+  const trimmed = resPath.trim();
+  const extDoc = externalTresCache ? externalTresCache[trimmed] ?? null : null;
+  return findMatchingSheetForTres(trimmed, sheets, rowsBySheet, index, extDoc);
+}
+
 /**
  * Finds the configured sheet that owns an external `.tres` resource path.
  * 1. First checks already-loaded rows across all configured sheets (authoritative).
